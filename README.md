@@ -22,10 +22,11 @@ to run all of it.
 | **Pay on Account** | A `business-credit` payment handler and a `business-credit-eligibility` checker. The method is offered only when the signed-in customer has an active account with enough available credit and nothing overdue; paying settles the order immediately and issues the invoice. A Vendure refund becomes a credit note against that invoice. |
 | **Invoices with net terms** | `INV-000042`-style numbering per channel, `dueAt = issued + terms`, open / part-paid / paid / overdue / written-off / void, PO number, late fees, pay-link reference. Customers see their own invoices under `/business-credit/my`. |
 | **Settlements & allocation** | Record bank transfer, card, direct debit, cheque, cash, credit note or write-off. Money is allocated oldest-due-first (or exactly as you say); anything left over is held as credit on the account and applied to the next invoice. Refund a settlement, void or write off an invoice, add a fee. |
-| **Stripe pay links** | A signed Stripe Checkout Session per invoice set, from the admin or from the storefront ("pay now"), and a webhook (`POST /business-credit/stripe-webhook`) that records the card settlement exactly once. |
+| **Prepaid funds** | Money held on the account *before* any invoice — an admin deposit (bank transfer, cheque, cash…) or a card top-up the customer pays from the storefront. Held funds raise `available` and settle every invoice automatically the moment it is issued, so an order placed on account against funds is paid at once. Withdraw funds back to the customer; an account with a zero limit can trade on funds alone. |
+| **Stripe pay links** | A signed Stripe Checkout Session per invoice set, from the admin or from the storefront ("pay now"), a top-up session for funds, and a webhook (`POST /business-credit/stripe-webhook`) that records the card settlement exactly once. |
 | **Statements & aging** | Opening balance, running lines, closing balance and a 1–30 / 31–60 / 61–90 / 90+ aging for any period; JSON and HTML for the admin and the customer; monthly statement emails. |
 | **Dunning** | A daily pass that marks invoices overdue, sends reminders on a schedule relative to the due date, charges a monthly late fee, auto-suspends accounts past a threshold, applies held credit and emails statements. |
-| **Admin dashboard** | *Sales → Business credit*: Overview (exposure, overdue, credit held, due in 7 days, aging, top exposures), Accounts (detail with invoices, ledger, record settlement, statement, events), Applications, Invoices, Settlements, Settings, plus the Licence & billing card. |
+| **Admin dashboard** | *Sales → Business credit*: Overview (exposure, overdue, credit held, due in 7 days, aging, top exposures), Accounts (detail with invoices, ledger, record settlement, funds, statement, events), Applications, Invoices, Settlements, Settings, plus the Licence & billing card. |
 
 ## Install
 
@@ -179,6 +180,58 @@ more), `payment`, `credit_note` and `write_off` negative, `refund` positive,
 `adjustment` either. The account balance is the plain sum, so statements are
 a running total of the table.
 
+## Prepaid funds
+
+Funds are settlement money that is not (yet) allocated to an invoice: the
+`unallocatedMinor` of completed settlements, summed per account. The plugin
+already held such money as "credit on account"; in 0.2.0 it becomes a
+first-class feature:
+
+- **Deposit** — `POST /business-credit/accounts/:id/deposit` (or *Accounts →
+  Funds → Record a deposit*) records money received with no invoice to pay:
+  `{ method, amountMinor, reference?, receivedAt?, note? }`. `method` must
+  be a real payment method (`bank_transfer`, `card`, `direct_debit`,
+  `cheque`, `cash`, `other`; `credit_note` / `write_off` are refused with
+  400 `invalid_method`). The deposit is applied at once to any open invoice,
+  oldest first, and whatever remains is held. The response is the settlement
+  plus `applied: { appliedMinor, allocations }`.
+- **Card top-up** — the customer pays an arbitrary amount through Stripe
+  Checkout: `POST /business-credit/my/top-up { amountMinor, successUrl?,
+  cancelUrl? }` → `{ url, sessionId, amountMinor, currencyCode }` (premium
+  `card_pay_links`, like pay links; 409 `stripe_not_configured` without a
+  Stripe key in the channel, `card_settlements_disabled` when switched off,
+  `account_closed` on a closed account). The admin can create the same link
+  to send to the customer with `POST /business-credit/accounts/:id/top-up-link
+  { amountMinor, successUrl?, cancelUrl? }`. The return URLs default to
+  `<storefront>/account/credit?topup=success` / `?topup=cancelled`.
+- **Automatic settlement** — the moment an invoice is issued (a new order
+  paid on account, `invoice.issued`) the plugin applies held funds to it, so
+  the invoice is `paid` immediately and the customer's `exposure` stays at
+  zero. The ledger shows the usual net-zero `adjustment` + `payment` pair
+  per invoice, the settlement's `allocations` grow, and
+  `settlement.credit_applied` / `invoice.paid` (with `viaCredit: true`) are
+  logged. This happens on the event bus right after the payment handler
+  returns, so allow a moment before reading the invoice back.
+- **Eligibility** — `available = limit − exposure + funds`, so funds count
+  towards Pay-on-Account eligibility. An account with `creditLimitMinor: 0`
+  and 200.00 of funds can place a 120.00 order (settled from the funds) but
+  not a 300.00 one — a pure **prepaid** account, with no credit extended.
+- **Withdraw** — `POST /business-credit/accounts/:id/withdraw { amountMinor,
+  note? }` → `{ ok, withdrawnMinor, settlements }` books the return of funds
+  on the ledger (as a settlement refund, most recent deposit first) and
+  refuses more than is held with 409 `insufficient_funds { availableMinor }`.
+  The money itself goes back through your bank or a Stripe refund.
+- **Reading the balance** — `GET /business-credit/accounts/:id/funds` →
+  `{ accountId, fundsHeldMinor }`; the customer sees it as
+  `funds: { heldMinor, currencyCode }` on `GET /business-credit/my/account`
+  and as `fundsHeldMinor` on `GET /business-credit/my/settlements`, which
+  lists their deposits and top-ups. The dashboard's `creditBalanceHeldMinor`
+  ("Funds held") is the total across accounts.
+
+The daily pass still applies held funds to anything open (a safety net if
+the event was missed), and `POST /business-credit/accounts/:id/apply-credit`
+does it on demand.
+
 ## Stripe pay links + webhook
 
 Card settlements use Stripe Checkout with no Stripe SDK. The plugin reads
@@ -209,10 +262,18 @@ customer to `url`. The storefront route must send `successUrl` and
 `<storefront>/account/credit?paid=1&session={CHECKOUT_SESSION_ID}` and
 `<storefront>/account/credit?cancelled=1`.
 
+A **funds top-up** is a Checkout Session with a single line item and the
+metadata `{ business_credit: '1', topup: '1', accountId, channelId,
+amountMinor }` (and `client_reference_id: 'BC-<accountId>-TOPUP'`). The
+same webhook handles it: the payment is recorded as a `card` settlement
+with no allocations — held as funds — then applied to anything open, and
+the outcome carries `topUp: true` with an empty `invoiceIds`.
+
 The webhook verifies the signature against the raw body (timestamp
 tolerance 300 s, never a fallback), ignores events that are not ours,
 records a `card` settlement for `amount_total` allocated to the linked
-invoices, and answers `{ handled, duplicate, settlementId, invoiceIds }`.
+invoices (or held as funds for a top-up), and answers
+`{ handled, duplicate, settlementId, invoiceIds, topUp? }`.
 Bad signatures get 400; an internal failure after a good signature gets
 5xx so Stripe retries. Retries of the same `payment_intent` are duplicates
 and book nothing. The plugin registers its own raw-body middleware for
@@ -364,11 +425,15 @@ accepts `all` on listings.
 | POST | `settlements` | `{ accountId, method, amountMinor, reference?, providerRef?, receivedAt?, allocations?: [{ invoiceId, amountMinor }] \| 'auto', note? }` → 201 `{ ok, settlement, duplicate, paidInvoiceIds }` (200 when `duplicate`) |
 | POST | `settlements/:id/refund` | `{ amountMinor, note? }` → `{ ok, settlement }` |
 | POST | `accounts/:id/apply-credit` | → `{ ok, appliedMinor, allocations }` |
+| POST | `accounts/:id/deposit` | `{ method, amountMinor, reference?, receivedAt?, note? }` → 201 `{ ok, settlement, duplicate, paidInvoiceIds, applied: { appliedMinor, allocations } }` — money held as funds and applied to open invoices (400 `invalid_method` for `credit_note` / `write_off`) |
+| POST | `accounts/:id/withdraw` | `{ amountMinor, note? }` → `{ ok, withdrawnMinor, settlements }` (409 `insufficient_funds { availableMinor }`) |
+| POST | `accounts/:id/top-up-link` | `{ amountMinor, successUrl?, cancelUrl? }` → `{ ok, url, sessionId, amountMinor, currencyCode }` — Stripe Checkout link that adds funds (premium; 409 `stripe_not_configured`) |
+| GET | `accounts/:id/funds` | `{ accountId, fundsHeldMinor }` |
 | GET | `accounts/:id/ledger?page&pageSize` | `{ items: LedgerRow[], total, page, pageSize, balanceMinor }` |
 | GET | `accounts/:id/statement?from&to` | `{ account, from, to, openingBalanceMinor, lines: [{ date, type, reference, description, debitMinor, creditMinor, balanceMinor, invoiceId, settlementId }], closingBalanceMinor, totals: { debitMinor, creditMinor }, aging, openInvoices, currencyCode, generatedAt }` |
 | GET | `accounts/:id/statement.html?from&to` | the rendered statement (`text/html`) |
 | GET | `export/invoices.csv` · `export/settlements.csv` · `export/ledger.csv?accountId=` | CSV download, same filters as the listings (premium) |
-| POST | `stripe-webhook` | Stripe (signed, public) → `{ handled, duplicate?, settlementId?, invoiceIds?, reason? }` |
+| POST | `stripe-webhook` | Stripe (signed, public) → `{ handled, duplicate?, settlementId?, invoiceIds?, topUp?, reason? }` |
 
 `InvoiceRow` is `{ id, accountId, channelId, customerId, orderId, orderCode, invoiceNumber, currencyCode, amountMinor, paidMinor, lateFeeMinor, balanceMinor, status, issuedAt, dueAt, paidAt, daysOverdue, purchaseOrder, remindersSent, lastReminderAt, lastFeeAppliedAt, payLinkRef, notes, createdAt, updatedAt, companyName?, customerName?, customerEmail? }`.
 `SettlementRow` is `{ id, accountId, channelId, method, status, amountMinor, currencyCode, reference, providerRef, receivedAt, allocations: [{ invoiceId, amountMinor, refundedMinor? }], unallocatedMinor, refundedMinor, note, actorName, createdAt, updatedAt }`.
@@ -390,13 +455,15 @@ accepts `all` on listings.
 
 | Method | Path | Body / query → response |
 |---|---|---|
-| GET | `account` | `{ account, availability, canApply, pendingApplication }` — `account` is `null` without one; otherwise `{ id, accountRef, status, currencyCode, creditLimitMinor, effectiveLimitMinor, tempLimitExpiresAt, termsDays, requirePurchaseOrder, companyName, companyNumber, vatNumber, billingEmail, holdReason, approvedAt, suspendedAt, createdAt }` |
+| GET | `account` | `{ account, availability, funds: { heldMinor, currencyCode }, canApply, pendingApplication }` — `account` is `null` without one; otherwise `{ id, accountRef, status, currencyCode, creditLimitMinor, effectiveLimitMinor, tempLimitExpiresAt, termsDays, requirePurchaseOrder, companyName, companyNumber, vatNumber, billingEmail, holdReason, approvedAt, suspendedAt, createdAt }` |
 | POST | `apply` | `{ companyName, companyNumber?, vatNumber?, contactName?, phone?, website?, requestedLimitMinor?, requestedTermsDays?, tradingSince?, tradeReferences?, message? }` → 201 `{ application }` (402 without a licence, 403 `applications_disabled`, 409 `account_exists` / `application_pending`) |
 | GET | `application` | `{ application }` — the latest, or `null` |
 | POST | `application/withdraw` | `{ id? }` → `{ application }` |
 | GET | `invoices?status&page&pageSize` | `{ items, total, page, pageSize, cardPayLinks }` (`{ account: null, items: [] }` without an account) |
 | GET | `invoices/:id` | `{ invoice, ledger, settlements, cardPayLinks }` — admin-only fields stripped; 404 for another customer's invoice |
 | POST | `invoices/pay-link` | `{ invoiceIds, successUrl, cancelUrl }` → `{ ok, url, sessionId, amountMinor, currencyCode, invoiceIds }` (premium) |
+| POST | `top-up` | `{ amountMinor, successUrl?, cancelUrl? }` → `{ ok, url, sessionId, amountMinor, currencyCode }` — Stripe Checkout that adds prepaid funds (premium; 404 `no_account`, 409 `stripe_not_configured`) |
+| GET | `settlements?page&pageSize` | `{ items, total, page, pageSize, fundsHeldMinor }` — the customer's payments, deposits and top-ups (admin-only fields stripped) |
 | GET | `statement?from&to&format=html` | the statement (JSON, or the rendered page) |
 | GET | `ledger?page&pageSize` | `{ items, total, page, pageSize, balanceMinor }` |
 
@@ -422,10 +489,11 @@ instead.
 
 ```ts
 const res = await fetch(`${API}/business-credit/my/account`, { headers: { authorization: `Bearer ${token}` } });
-const { account, availability, canApply, pendingApplication } = await res.json();
+const { account, availability, funds, canApply, pendingApplication } = await res.json();
 if (account) {
     // "Credit available: £3,800.00 of £5,000.00 · 30-day terms"
     // availability.availableMinor / availability.effectiveLimitMinor / account.termsDays
+    // funds.heldMinor → "Funds on account: £200.00" (counts towards availableMinor)
     // account.status === 'suspended' → show account.holdReason
     // availability.overdueHold → "settle your overdue invoices to order on account"
 } else if (canApply) {
@@ -486,6 +554,20 @@ const link = await (await fetch(`${API}/business-credit/my/invoices/pay-link`, {
 })).json();
 window.location.href = link.url;
 // After Stripe redirects back, re-fetch the invoices: the webhook has marked them paid.
+```
+
+**Top up funds** (card, premium) — the customer pays an amount in advance;
+the webhook holds it as funds and every later order on account settles from
+it immediately:
+
+```ts
+const topUp = await (await fetch(`${API}/business-credit/my/top-up`, {
+    method: 'POST', headers: { ...headers, 'content-type': 'application/json' },
+    body: JSON.stringify({ amountMinor: 20000, successUrl: `${SHOP}/account/credit?topup=success`, cancelUrl: `${SHOP}/account/credit?topup=cancelled` }),
+})).json();
+window.location.href = topUp.url;
+// Back from Stripe: GET /business-credit/my/account → funds.heldMinor is up by the amount,
+// GET /business-credit/my/settlements lists the top-up (method 'card') with fundsHeldMinor.
 ```
 
 Serve `/account/credit` and `/account/credit/invoices/:id` (or point

@@ -7,7 +7,7 @@ import { NotificationService, ModalService, DataService } from '@vendure/admin-u
 const API = '/business-credit';
 
 type Tab = 'overview' | 'accounts' | 'applications' | 'invoices' | 'settlements' | 'settings';
-type Pane = 'summary' | 'invoices' | 'ledger' | 'settle' | 'statement' | 'events';
+type Pane = 'summary' | 'invoices' | 'ledger' | 'settle' | 'funds' | 'statement' | 'events';
 
 interface ChannelOpt { id: number | string; code: string; }
 
@@ -76,7 +76,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                 </div>
                 <div class="hulo-hero-text">
                     <h2 class="hulo-hero-title">Business credit</h2>
-                    <p class="hulo-hero-sub">Trade credit for B2B customers: credit applications and approvals, per-customer limits with temporary increases and a full audit trail, Pay-on-Account invoices with net terms, settlements with automatic allocation, statements with aging, reminders, late fees and auto-suspend.</p>
+                    <p class="hulo-hero-sub">Trade credit for B2B customers: credit applications and approvals, per-customer limits with temporary increases and a full audit trail, Pay-on-Account invoices with net terms, settlements with automatic allocation, prepaid funds held on account, statements with aging, reminders, late fees and auto-suspend.</p>
                 </div>
                 <div class="hulo-hero-actions">
                     <button class="gbtn gbtn-hero" (click)="helpOpen = !helpOpen" [attr.aria-expanded]="helpOpen">
@@ -105,7 +105,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                     <div class="hulo-help-card">
                         <div class="hulo-help-num">3</div>
                         <h4>Settle and chase</h4>
-                        <p>Record bank transfers, cheques or credit notes against invoices (oldest first, or per invoice). Card pay links settle through Stripe automatically. The daily run marks overdue invoices, sends reminders, applies late fees and suspends accounts that stop paying.</p>
+                        <p>Record bank transfers, cheques or credit notes against invoices (oldest first, or per invoice). Card pay links settle through Stripe automatically. Prepaid funds — deposits or card top-ups held on the account — settle each new invoice the moment it is issued. The daily run marks overdue invoices, sends reminders, applies late fees and suspends accounts that stop paying.</p>
                     </div>
                 </div>
                 <div class="hulo-help-links">
@@ -229,9 +229,9 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                         <div class="kpi-sub"><a href="javascript:void(0)" (click)="goOverdue()">see overdue invoices →</a></div>
                     </div>
                     <div class="kpi">
-                        <div class="kpi-label">Credit held</div>
+                        <div class="kpi-label">Funds held</div>
                         <div class="kpi-num">{{ fmt(kpiNum('creditBalanceMinor'), dashCurrency()) }}</div>
-                        <div class="kpi-sub">unallocated settlements</div>
+                        <div class="kpi-sub">prepaid funds and unallocated credit</div>
                     </div>
                     <div class="kpi">
                         <div class="kpi-label">Due in 7 days</div>
@@ -287,7 +287,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                             <ul class="feature-list">
                                 <li><span class="status-dot on"></span> Accounts, limits with temporary increases, audit trail</li>
                                 <li><span class="status-dot on"></span> Pay-on-Account payment method + eligibility checker, invoices with net terms</li>
-                                <li><span class="status-dot on"></span> Manual settlements with automatic allocation, ledger, statements</li>
+                                <li><span class="status-dot on"></span> Manual settlements with automatic allocation, prepaid funds (deposits, withdrawals), ledger, statements</li>
                                 <li><span class="status-dot" [class.on]="!premiumLocked"></span> Card pay links via Stripe <span class="mini-chip" *ngIf="premiumLocked">licence required</span></li>
                                 <li><span class="status-dot" [class.on]="!premiumLocked"></span> Reminders and dunning emails, late fees, auto-suspend, statement emails <span class="mini-chip" *ngIf="premiumLocked">licence required</span></li>
                                 <li><span class="status-dot" [class.on]="!premiumLocked"></span> CSV exports, storefront credit applications <span class="mini-chip" *ngIf="premiumLocked">licence required</span></li>
@@ -400,7 +400,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                                 <div class="gauge-wrap">
                                     <div class="gauge-labels">
                                         <span><strong>{{ fmt(avail().exposureMinor, acct().currencyCode) }}</strong> used of <strong>{{ fmt(avail().effectiveLimitMinor, acct().currencyCode) }}</strong><span *ngIf="tempActive(acct())" class="mini-chip">temporary limit until {{ acct().tempLimitExpiresAt | date: 'd MMM y' }}</span></span>
-                                        <span><strong>{{ fmt(avail().availableMinor, acct().currencyCode) }}</strong> available<span *ngIf="num(avail().creditBalanceMinor) > 0"> · {{ fmt(avail().creditBalanceMinor, acct().currencyCode) }} credit held</span></span>
+                                        <span><strong>{{ fmt(avail().availableMinor, acct().currencyCode) }}</strong> available<span *ngIf="num(avail().creditBalanceMinor) > 0"> · {{ fmt(avail().creditBalanceMinor, acct().currencyCode) }} funds held</span></span>
                                     </div>
                                     <div class="gauge"><div class="gauge-fill" [class.gauge-warn]="usedPct() >= 80" [class.gauge-bad]="usedPct() >= 100" [style.width.%]="usedPct()"></div></div>
                                     <div class="gauge-labels small muted">
@@ -574,6 +574,71 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                             </ng-container>
                             <div class="picker">
                                 <button class="gbtn gbtn-primary" (click)="submitSettlement()" [disabled]="busyKey === 'settlement:create' || toMinor(settleForm.amount) <= 0 || (settleForm.mode === 'explicit' && allocTotalMinor() > toMinor(settleForm.amount))">{{ busyKey === 'settlement:create' ? 'Recording…' : 'Record settlement' }}</button>
+                            </div>
+                        </div>
+                    </div>
+                </vdr-page-block>
+
+                <!-- ── Funds pane: prepaid money held on the account -->
+                <vdr-page-block *ngIf="acct() && pane === 'funds'">
+                    <div class="card" style="margin-bottom:16px">
+                        <div class="card-block">
+                            <div class="row-between">
+                                <h3 class="step-title">Prepaid funds <small>money held on the account before any invoice</small></h3>
+                                <button class="gbtn gbtn-outline gbtn-sm" (click)="loadFunds()" [disabled]="fundsLoading">{{ fundsLoading ? 'Loading…' : 'Refresh' }}</button>
+                            </div>
+                            <div class="kpi-row" style="margin-bottom:12px">
+                                <div class="kpi"><div class="kpi-label">Funds held</div><div class="kpi-num">{{ fmt(fundsHeld(), acct().currencyCode) }}</div><div class="kpi-sub">settles the next invoice automatically</div></div>
+                                <div class="kpi"><div class="kpi-label">Available to spend</div><div class="kpi-num">{{ fmt(avail().availableMinor, acct().currencyCode) }}</div><div class="kpi-sub">limit − exposure + funds</div></div>
+                                <div class="kpi"><div class="kpi-label">Open balance</div><div class="kpi-num">{{ fmt(avail().exposureMinor, acct().currencyCode) }}</div><div class="kpi-sub">a deposit is applied to this first</div></div>
+                            </div>
+                            <p class="hint">Funds are settlement money not yet allocated to an invoice. A deposit or card top-up pays any open invoice at once (oldest first); whatever remains is held, and every new invoice — including orders placed on account — is settled from it the moment it is issued. An account with a zero credit limit can trade on prepaid funds alone.</p>
+                            <div class="update-banner" *ngIf="lastTopUpLink" style="margin-bottom:12px">
+                                <div><strong>💳 Top-up link for {{ fmt(lastTopUpLink.amountMinor, acct().currencyCode) }}</strong> — <a [href]="lastTopUpLink.url" target="_blank" class="mono small">{{ lastTopUpLink.url }}</a></div>
+                                <div class="actions">
+                                    <button class="gbtn gbtn-outline gbtn-sm" (click)="copyText(lastTopUpLink.url)">Copy</button>
+                                    <button class="gbtn gbtn-outline gbtn-sm" (click)="lastTopUpLink = null">Dismiss</button>
+                                </div>
+                            </div>
+                            <div class="picker">
+                                <input class="form-input" type="number" step="0.01" min="0" style="max-width:160px" placeholder="Amount" [(ngModel)]="topUpAmount">
+                                <button class="gbtn gbtn-outline gbtn-sm" (click)="topUpLink()" [disabled]="busyKey === 'topup:link' || toMinor(topUpAmount) <= 0" title="Create a Stripe Checkout link the customer pays to add funds">{{ busyKey === 'topup:link' ? 'Creating…' : 'Card top-up link' }}<span class="lock" *ngIf="premiumLocked">🔒</span></button>
+                                <span class="small muted">Send the link to the customer — the Stripe webhook records the payment as a card settlement held as funds.<span *ngIf="premiumLocked" class="warn-inline"> Card top-up links need a licence.</span></span>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="two-col">
+                        <div class="card">
+                            <div class="card-block">
+                                <h3 class="step-title">Record a deposit</h3>
+                                <p class="hint">Money received with no invoice to pay — bank transfer, cheque, cash, direct debit or a card payment taken by hand. Credit notes and write-offs belong on the Record settlement tab.</p>
+                                <div class="form-grid">
+                                    <div class="form-row"><label>Method</label>
+                                        <select class="form-select" [(ngModel)]="depositForm.method">
+                                            <option *ngFor="let m of depositMethods" [value]="m.key">{{ m.label }}</option>
+                                        </select>
+                                    </div>
+                                    <div class="form-row"><label>Amount ({{ acct().currencyCode }})</label><input class="form-input" type="number" step="0.01" min="0" [(ngModel)]="depositForm.amount"></div>
+                                    <div class="form-row"><label>Reference <small>(bank reference, cheque number…)</small></label><input class="form-input" type="text" [(ngModel)]="depositForm.reference"></div>
+                                    <div class="form-row"><label>Received on</label><input class="form-input" type="date" [(ngModel)]="depositForm.receivedAt"></div>
+                                    <div class="form-row wide"><label>Note</label><input class="form-input" type="text" [(ngModel)]="depositForm.note" placeholder="Funds deposit"></div>
+                                </div>
+                                <div class="picker">
+                                    <button class="gbtn gbtn-primary" (click)="submitDeposit()" [disabled]="busyKey === 'funds:deposit' || toMinor(depositForm.amount) <= 0">{{ busyKey === 'funds:deposit' ? 'Recording…' : 'Record deposit' }}</button>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="card">
+                            <div class="card-block">
+                                <h3 class="step-title">Withdraw funds</h3>
+                                <p class="hint">Returns held funds to the customer on the ledger (most recent deposit first) so they no longer settle invoices. Send the money back yourself — by bank transfer, or a refund in Stripe for a card top-up — this does not move it.</p>
+                                <div class="form-grid">
+                                    <div class="form-row"><label>Amount ({{ acct().currencyCode }})</label><input class="form-input" type="number" step="0.01" min="0" [(ngModel)]="withdrawForm.amount"><div class="hint">Up to {{ fmt(fundsHeld(), acct().currencyCode) }} held</div></div>
+                                    <div class="form-row wide"><label>Note</label><input class="form-input" type="text" [(ngModel)]="withdrawForm.note" placeholder="Funds withdrawal"></div>
+                                </div>
+                                <div class="picker">
+                                    <button class="gbtn gbtn-danger" (click)="submitWithdraw()" [disabled]="busyKey === 'funds:withdraw' || toMinor(withdrawForm.amount) <= 0 || toMinor(withdrawForm.amount) > fundsHeld()">{{ busyKey === 'funds:withdraw' ? 'Withdrawing…' : 'Withdraw funds' }}</button>
+                                </div>
                             </div>
                         </div>
                     </div>
@@ -820,7 +885,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                                 <button class="gbtn gbtn-outline gbtn-sm" (click)="loadSettlements(false)" [disabled]="settlementsLoading">{{ settlementsLoading ? 'Loading…' : 'Refresh' }}</button>
                             </div>
                         </div>
-                        <p class="hint">Money received against accounts — recorded by hand, or automatically when a customer pays a card link. Refunding reverses the allocations proportionally and reopens the invoices.</p>
+                        <p class="hint">Money received against accounts — recorded by hand, or automatically when a customer pays a card link or tops up their funds. A row with no invoice allocations is money held as funds. Refunding reverses the allocations proportionally and reopens the invoices.</p>
 
                         <div class="inline-form" *ngIf="refundTarget">
                             <h4 class="inline-form-title">Refund settlement #{{ refundTarget.id }} <span class="muted small">· {{ fmt(refundTarget.amountMinor, refundTarget.currencyCode) }} by {{ methodLabel(refundTarget.method) }}</span></h4>
@@ -841,7 +906,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                                 <tr *ngFor="let s of settlements">
                                     <td class="nowrap">{{ s.receivedAt | date: 'd MMM y' }}</td>
                                     <td><a href="javascript:void(0)" (click)="openAccount(s.accountId)">{{ s.companyName || s.accountRef || ('#' + s.accountId) }}</a></td>
-                                    <td>{{ methodLabel(s.method) }}</td>
+                                    <td>{{ methodLabel(s.method) }}<div class="small muted" *ngIf="isFundsRow(s)">Funds top-up / deposit</div></td>
                                     <td class="mono small">{{ s.reference || '—' }}<div class="muted" *ngIf="s.providerRef">{{ s.providerRef }}</div><div class="muted" *ngIf="s.note">{{ s.note }}</div></td>
                                     <td class="num-col">{{ fmt(s.amountMinor, s.currencyCode) }}<div class="small muted" *ngIf="allocationCount(s)">{{ allocationCount(s) }} invoice{{ allocationCount(s) === 1 ? '' : 's' }}</div></td>
                                     <td class="num-col">{{ num(s.unallocatedMinor) > 0 ? fmt(s.unallocatedMinor, s.currencyCode) : '—' }}</td>
@@ -987,7 +1052,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                             <ul class="feature-list">
                                 <li><span class="status-dot on"></span> Create a payment method with the <code class="mono">business-credit</code> handler and the <code class="mono">business-credit-eligibility</code> checker for each channel.</li>
                                 <li><span class="status-dot" [class.on]="!!serverSettings?.smtpConfigured"></span> SMTP for reminders, statements and application decisions.</li>
-                                <li><span class="status-dot" [class.on]="!!serverSettings?.stripeWebhookSecretConfigured"></span> Point a Stripe webhook at <code class="mono">{{ webhookUrl() }}</code> for <code class="mono">checkout.session.completed</code> so card pay links settle invoices automatically.</li>
+                                <li><span class="status-dot" [class.on]="!!serverSettings?.stripeWebhookSecretConfigured"></span> Point a Stripe webhook at <code class="mono">{{ webhookUrl() }}</code> for <code class="mono">checkout.session.completed</code> so card pay links and funds top-ups settle automatically.</li>
                                 <li><span class="status-dot" [class.on]="!!(cfg && cfg.storefrontBaseUrl) || !!serverSettings?.storefrontBaseUrl"></span> Storefront URL so emails can link to invoices and statements.</li>
                             </ul>
                         </div>
@@ -1002,9 +1067,11 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                         <table class="table">
                             <thead><tr><th>Route</th><th>Who</th><th>Purpose</th></tr></thead>
                             <tbody>
-                                <tr><td class="mono small">POST /business-credit/stripe-webhook</td><td>Stripe</td><td>Signed webhook — records card settlements from pay links</td></tr>
+                                <tr><td class="mono small">POST /business-credit/stripe-webhook</td><td>Stripe</td><td>Signed webhook — records card settlements from pay links and funds top-ups</td></tr>
                                 <tr><td class="mono small">GET /business-credit/my/account · POST …/apply · GET …/application</td><td>Storefront</td><td>Customer's account, availability and credit application</td></tr>
                                 <tr><td class="mono small">GET /business-credit/my/invoices · POST …/invoices/pay-link · GET …/statement · GET …/ledger</td><td>Storefront</td><td>Customer's invoices, card payment, statements</td></tr>
+                                <tr><td class="mono small">POST /business-credit/my/top-up · GET …/settlements</td><td>Storefront</td><td>Card top-up of prepaid funds; payments and funds held</td></tr>
+                                <tr><td class="mono small">POST /business-credit/accounts/:id/deposit · …/withdraw · …/top-up-link · GET …/funds</td><td>Admin</td><td>Prepaid funds (Accounts → Funds)</td></tr>
                                 <tr><td class="mono small">GET /business-credit/accounts · /applications · /invoices · /settlements</td><td>Admin</td><td>This page</td></tr>
                                 <tr><td class="mono small">GET /business-credit/export/invoices.csv · settlements.csv · ledger.csv</td><td>Admin</td><td>CSV exports (licence)</td></tr>
                             </tbody>
@@ -1349,6 +1416,7 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
         { key: 'invoices', label: 'Invoices' },
         { key: 'ledger', label: 'Ledger' },
         { key: 'settle', label: 'Record settlement' },
+        { key: 'funds', label: 'Funds' },
         { key: 'statement', label: 'Statement' },
         { key: 'events', label: 'Events' },
     ];
@@ -1365,6 +1433,14 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
     settlementMethods = SETTLEMENT_METHODS;
     settleForm: any = this.blankSettleForm();
     settleAlloc: Record<string, string> = {};
+    // Prepaid funds
+    fundsHeldMinor: number | null = null;
+    fundsLoading = false;
+    depositMethods = SETTLEMENT_METHODS.filter(m => m.key !== 'credit_note' && m.key !== 'write_off');
+    depositForm: any = this.blankDepositForm();
+    withdrawForm: any = { amount: '', note: '' };
+    topUpAmount = '';
+    lastTopUpLink: { url: string; amountMinor: number } | null = null;
     statementMonth = this.currentMonth();
     statement: any = null;
     statementHtml: SafeHtml | null = null;
@@ -1616,6 +1692,11 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
         this.acctEvents = [];
         this.settleForm = this.blankSettleForm();
         this.settleAlloc = {};
+        this.fundsHeldMinor = null;
+        this.depositForm = this.blankDepositForm();
+        this.withdrawForm = { amount: '', note: '' };
+        this.topUpAmount = '';
+        this.lastTopUpLink = null;
         this.statusReason = '';
         this.limitForm = { newLimit: '', kind: 'permanent', expiresAt: '', reason: '' };
         this.invAction = null;
@@ -1636,6 +1717,7 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
         if (p === 'invoices' && !this.acctInvoices.length) this.loadAcctInvoices();
         else if (p === 'ledger' && !this.ledger.length) this.loadLedger();
         else if (p === 'settle') this.loadAcctInvoices();
+        else if (p === 'funds') this.loadFunds();
         else if (p === 'statement' && !this.statement) this.loadStatement();
         else if (p === 'events') this.loadAcctEvents();
         this.cdr.markForCheck();
@@ -1767,6 +1849,95 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
                 this.setPane('invoices');
             });
         });
+    }
+
+    // ── Prepaid funds ────────────────────────────────────────────────
+
+    /** Funds held = unallocated settlement money. The detail's availability carries it; `GET accounts/:id/funds` is the fresh figure once the pane is open. */
+    fundsHeld(): number {
+        return this.fundsHeldMinor != null ? this.fundsHeldMinor : this.num(this.avail().creditBalanceMinor);
+    }
+
+    loadFunds() {
+        if (this.selectedId == null) return;
+        this.fundsLoading = true;
+        this.http.get<any>(`${API}/accounts/${this.selectedId}/funds`).subscribe({
+            next: r => { this.fundsHeldMinor = this.num(r?.fundsHeldMinor); this.fundsLoading = false; this.cdr.markForCheck(); },
+            error: e => { this.fundsLoading = false; this.notification.error(this.errMsg(e, 'Could not load the funds balance')); this.cdr.markForCheck(); },
+        });
+    }
+
+    submitDeposit() {
+        if (this.selectedId == null) return;
+        const amountMinor = this.toMinor(this.depositForm.amount);
+        if (amountMinor <= 0) return;
+        const body: any = {
+            method: this.depositForm.method, amountMinor, reference: this.depositForm.reference || null,
+            receivedAt: this.depositForm.receivedAt ? new Date(this.depositForm.receivedAt + 'T12:00:00').toISOString() : undefined,
+            note: this.depositForm.note || null,
+        };
+        const a = this.acct();
+        this.confirm('Record this deposit?', `${this.fmt(amountMinor, a?.currencyCode)} by ${this.methodLabel(this.depositForm.method)}${this.depositForm.reference ? ' (' + this.depositForm.reference + ')' : ''} pays any open invoice first; the rest is held as funds on the account.`, 'Record deposit', 'primary').then(ok => {
+            if (!ok) return;
+            this.post(`${API}/accounts/${this.selectedId}/deposit`, body, 'funds:deposit', 'Deposit recorded', () => {
+                this.depositForm = this.blankDepositForm();
+                this.afterFundsChange();
+            });
+        });
+    }
+
+    submitWithdraw() {
+        if (this.selectedId == null) return;
+        const amountMinor = this.toMinor(this.withdrawForm.amount);
+        if (amountMinor <= 0) return;
+        const a = this.acct();
+        this.confirm('Withdraw these funds?', `${this.fmt(amountMinor, a?.currencyCode)} of held funds is booked as refunded on the ledger and no longer settles invoices. Send the money back to the customer yourself — this does not move it.`, 'Withdraw', 'danger').then(ok => {
+            if (!ok) return;
+            this.post(`${API}/accounts/${this.selectedId}/withdraw`, { amountMinor, note: this.withdrawForm.note || null }, 'funds:withdraw', 'Funds withdrawn', () => {
+                this.withdrawForm = { amount: '', note: '' };
+                this.afterFundsChange();
+            }, e => {
+                if (e?.status === 409 && e?.error?.error === 'insufficient_funds') {
+                    this.notification.error(`Only ${this.fmt(e.error.availableMinor, a?.currencyCode)} is held on this account.`);
+                    this.loadFunds();
+                    return true;
+                }
+                return false;
+            });
+        });
+    }
+
+    /** Stripe Checkout link that adds funds to the account — same flow as an invoice pay link (premium). */
+    topUpLink() {
+        if (this.selectedId == null || this.busyKey) return;
+        const amountMinor = this.toMinor(this.topUpAmount);
+        if (amountMinor <= 0) return;
+        this.busyKey = 'topup:link';
+        this.cdr.markForCheck();
+        this.http.post<any>(`${API}/accounts/${this.selectedId}/top-up-link`, { amountMinor }).subscribe({
+            next: r => {
+                this.busyKey = '';
+                if (r?.url) {
+                    this.lastTopUpLink = { url: r.url, amountMinor: this.num(r.amountMinor) || amountMinor };
+                    this.copyText(r.url, 'Top-up link created and copied to the clipboard');
+                } else this.notification.error(r?.message || 'No link was returned');
+                this.cdr.markForCheck();
+            },
+            error: e => { this.busyKey = ''; this.notification.error(this.errMsg(e, 'Could not create the top-up link — is the channel\'s Stripe payment method configured?')); this.cdr.markForCheck(); },
+        });
+    }
+
+    private afterFundsChange() {
+        this.acctInvoices = [];
+        this.ledger = [];
+        this.loadDetail();
+        this.loadFunds();
+        this.loadDashboard();
+    }
+
+    /** A settlement with no invoice allocations and money left over is a deposit or top-up held as funds. */
+    isFundsRow(s: any): boolean {
+        return !!s && this.allocationCount(s) === 0 && this.num(s.unallocatedMinor) > 0;
     }
 
     loadStatement() {
@@ -2458,6 +2629,10 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
 
     private blankSettleForm(): any {
         return { method: 'bank_transfer', amount: '', reference: '', receivedAt: this.isoDay(new Date()), note: '', mode: 'auto' };
+    }
+
+    private blankDepositForm(): any {
+        return { method: 'bank_transfer', amount: '', reference: '', receivedAt: this.isoDay(new Date()), note: '' };
     }
 
     private currentMonth(): string {

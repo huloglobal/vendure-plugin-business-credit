@@ -197,6 +197,16 @@ run('@huloglobal/vendure-plugin-business-credit (MariaDB)', () => {
         }
     }`;
 
+    /** Empties the signed-in customer's active cart (earlier tests leave carts in AddingItems / ArrangingPayment). */
+    async function clearCart(): Promise<void> {
+        try {
+            await shopClient.query(gql`mutation { transitionOrderToState(state: "AddingItems") { ... on Order { id } ... on ErrorResult { errorCode } } }`);
+        } catch { /* no active order, or already adding items */ }
+        try {
+            await shopClient.query(gql`mutation { removeAllOrderLines { ... on Order { id totalWithTax } ... on ErrorResult { errorCode message } } }`);
+        } catch { /* no active order */ }
+    }
+
     async function eligibility(): Promise<{ isEligible: boolean; eligibilityMessage: string | null } | undefined> {
         const { eligiblePaymentMethods } = await shop('eligiblePaymentMethods', gql`{ eligiblePaymentMethods { code isEligible eligibilityMessage } }`);
         return eligiblePaymentMethods.find((m: any) => m.code === 'business-credit');
@@ -815,5 +825,296 @@ run('@huloglobal/vendure-plugin-business-credit (MariaDB)', () => {
         expect(noInvoices.body.total).toBe(0);
         const notMine = await mine('GET', `invoices/${invoice1Id}`);
         expect(notMine.status).toBe(404);
+    });
+
+    // ── Prepaid funds ──────────────────────────────────────────────────
+    let depositSettlementId: number;
+    let fundsInvoiceId: number;
+    let heldBeforeDeposit: number;
+
+    it('an admin deposit with no open invoices is held as funds and raises the available credit', async () => {
+        await shopClient.asUserWithCredentials(CUSTOMER_EMAIL, CUSTOMER_PASSWORD);
+        const before = await mine('GET', 'account');
+        expect(before.body.availability.exposureMinor).toBe(0);
+        heldBeforeDeposit = before.body.funds.heldMinor; // the 1000 credit note left over from the refund
+        expect(heldBeforeDeposit).toBe(before.body.availability.creditBalanceMinor);
+        const availableBefore = before.body.availability.availableMinor;
+
+        const bad = await admin('POST', `accounts/${accountId}/deposit`, { method: 'credit_note', amountMinor: 5000 });
+        expect(bad.status).toBe(400);
+        expect(bad.body.error).toBe('invalid_method');
+        const zero = await admin('POST', `accounts/${accountId}/deposit`, { method: 'bank_transfer', amountMinor: 0 });
+        expect(zero.status).toBe(400);
+
+        const dep = await admin('POST', `accounts/${accountId}/deposit`, { method: 'bank_transfer', amountMinor: 20000, reference: 'BACS PREPAY 1', note: 'Prepayment for the season' });
+        expect(dep.status).toBe(201);
+        expect(dep.body.ok).toBe(true);
+        expect(dep.body.duplicate).toBe(false);
+        expect(dep.body.settlement.method).toBe('bank_transfer');
+        expect(dep.body.settlement.allocations).toEqual([]);
+        expect(dep.body.settlement.unallocatedMinor).toBe(20000);
+        expect(dep.body.applied).toEqual({ appliedMinor: 0, allocations: [] });
+        depositSettlementId = dep.body.settlement.id;
+
+        const funds = await admin('GET', `accounts/${accountId}/funds`);
+        expect(funds.status).toBe(200);
+        expect(funds.body).toEqual({ accountId, fundsHeldMinor: heldBeforeDeposit + 20000 });
+
+        const my = await mine('GET', 'account');
+        expect(my.body.funds).toEqual({ heldMinor: heldBeforeDeposit + 20000, currencyCode: currency });
+        expect(my.body.availability.creditBalanceMinor).toBe(heldBeforeDeposit + 20000);
+        expect(my.body.availability.availableMinor).toBe(availableBefore + 20000);
+        expect(my.body.availability.exposureMinor).toBe(0);
+
+        const detail = await admin('GET', `accounts/${accountId}`);
+        expect(detail.body.availability.availableMinor).toBe(availableBefore + 20000);
+        expect(detail.body.events.map((e: any) => e.type)).toContain('settlement.recorded');
+        const ledger = await admin('GET', `accounts/${accountId}/ledger`);
+        expect(ledger.body.balanceMinor).toBe(-(heldBeforeDeposit + 20000));
+        const dash = await admin('GET', 'dashboard');
+        expect(dash.body.creditBalanceHeldMinor).toBe(heldBeforeDeposit + 20000);
+    });
+
+    it('an order placed on account is settled from the held funds the moment its invoice is issued', async () => {
+        await clearCart();
+        const order = await startOrder(variant12000);
+        expect(order.totalWithTax).toBe(12000);
+        const elig = await eligibility();
+        expect(elig?.isEligible).toBe(true);
+        const paid = await shop('addPaymentToOrder', PAY_ON_ACCOUNT, { po: 'PO-PREPAID' });
+        expect(paid.addPaymentToOrder.state).toBe('PaymentSettled');
+        expect(paid.addPaymentToOrder.payments[0].transactionId).toBe('INV-000003');
+
+        // The invoice.issued event applies held funds asynchronously; give it a moment.
+        const inv = await waitFor(async () => {
+            const r = await admin('GET', `invoices?accountId=${accountId}&search=INV-000003`);
+            const row = (r.body.items || []).find((i: any) => i.invoiceNumber === 'INV-000003');
+            return row && row.status === 'paid' ? row : null;
+        }, 'INV-000003 to be settled from funds');
+        fundsInvoiceId = inv.id;
+        expect(inv.amountMinor).toBe(12000);
+        expect(inv.paidMinor).toBe(12000);
+        expect(inv.balanceMinor).toBe(0);
+        expect(inv.purchaseOrder).toBe('PO-PREPAID');
+
+        const detail = await admin('GET', `invoices/${fundsInvoiceId}`);
+        expect(detail.body.invoice.status).toBe('paid');
+        expect(detail.body.invoice.paidAt).toBeTruthy();
+        // Oldest held money first: the 1000 credit note, then the deposit.
+        expect(detail.body.settlements.map((s: any) => s.method).sort()).toEqual(['bank_transfer', 'credit_note']);
+        const payments = detail.body.ledger.filter((l: any) => l.kind === 'payment').map((l: any) => l.amountMinor);
+        expect(payments.reduce((a: number, b: number) => a + b, 0)).toBe(-12000);
+        const [row] = await raw().query('SELECT state FROM `order` WHERE id = ?', [num(paid.addPaymentToOrder.id)]);
+        expect(row.state).toBe('PaymentSettled');
+
+        const funds = await admin('GET', `accounts/${accountId}/funds`);
+        expect(funds.body.fundsHeldMinor).toBe(heldBeforeDeposit + 20000 - 12000);
+        const my = await mine('GET', 'account');
+        expect(my.body.funds.heldMinor).toBe(heldBeforeDeposit + 20000 - 12000);
+        expect(my.body.availability.exposureMinor).toBe(0);
+        expect(my.body.availability.availableMinor).toBe(50000 + heldBeforeDeposit + 20000 - 12000);
+        const dep = await admin('GET', `settlements?accountId=${accountId}&method=bank_transfer`);
+        const depositRow = dep.body.items.find((s: any) => s.id === depositSettlementId);
+        expect(depositRow.unallocatedMinor).toBe(20000 - (12000 - heldBeforeDeposit));
+        expect(depositRow.allocations).toEqual([{ invoiceId: fundsInvoiceId, amountMinor: 12000 - heldBeforeDeposit }]);
+        const events = await admin('GET', `accounts/${accountId}/events?limit=50`);
+        expect(events.body.items.map((e: any) => e.type)).toEqual(expect.arrayContaining(['invoice.issued', 'settlement.credit_applied', 'invoice.paid']));
+    });
+
+    it('a signed top-up checkout.session.completed is held as card funds exactly once', async () => {
+        const heldBefore = (await admin('GET', `accounts/${accountId}/funds`)).body.fundsHeldMinor;
+        const event = {
+            id: 'evt_e2e_topup_1', object: 'event', type: 'checkout.session.completed', created: Math.floor(Date.now() / 1000),
+            data: {
+                object: {
+                    id: 'cs_test_e2e_topup_1', object: 'checkout.session', mode: 'payment', payment_status: 'paid',
+                    payment_intent: 'pi_e2e_topup_1', amount_total: 5000, currency: currency.toLowerCase(), client_reference_id: `BC-${accountId}-TOPUP`,
+                    created: Math.floor(Date.now() / 1000),
+                    metadata: { business_credit: '1', topup: '1', accountId: String(accountId), channelId: '1', amountMinor: '5000' },
+                },
+            },
+        };
+        const body = JSON.stringify(event);
+        const post = () => fetch(`${BASE}/business-credit/stripe-webhook`, {
+            method: 'POST', headers: { 'content-type': 'application/json', 'stripe-signature': buildStripeSignatureHeader(body, WEBHOOK_SECRET) }, body,
+        });
+        const ok = await post();
+        expect(ok.status).toBe(200);
+        const outcome = await ok.json();
+        expect(outcome.handled).toBe(true);
+        expect(outcome.duplicate).toBe(false);
+        expect(outcome.topUp).toBe(true);
+        expect(outcome.invoiceIds).toEqual([]);
+        const settlementId = outcome.settlementId;
+
+        const s = await admin('GET', `settlements?accountId=${accountId}&method=card`);
+        const topUp = s.body.items.find((x: any) => x.id === settlementId);
+        expect(topUp).toBeTruthy();
+        expect(topUp.providerRef).toBe('pi_e2e_topup_1');
+        expect(topUp.reference).toBe('cs_test_e2e_topup_1');
+        expect(topUp.amountMinor).toBe(5000);
+        expect(topUp.allocations).toEqual([]);
+        expect(topUp.unallocatedMinor).toBe(5000);
+        expect(topUp.actorName).toBe('stripe');
+        expect(topUp.note).toMatch(/Funds top-up/);
+
+        const funds = await admin('GET', `accounts/${accountId}/funds`);
+        expect(funds.body.fundsHeldMinor).toBe(heldBefore + 5000);
+
+        // Stripe retries: the same payment_intent is never booked twice.
+        const dupe = await post();
+        expect(dupe.status).toBe(200);
+        const dupeOutcome = await dupe.json();
+        expect(dupeOutcome.handled).toBe(true);
+        expect(dupeOutcome.duplicate).toBe(true);
+        expect(dupeOutcome.settlementId).toBe(settlementId);
+        const count = await raw().query(`SELECT COUNT(*) AS n FROM business_credit_settlement WHERE providerRef = 'pi_e2e_topup_1'`);
+        expect(Number(count[0].n)).toBe(1);
+        expect((await admin('GET', `accounts/${accountId}/funds`)).body.fundsHeldMinor).toBe(heldBefore + 5000);
+        const my = await mine('GET', 'account');
+        expect(my.body.funds.heldMinor).toBe(heldBefore + 5000);
+    });
+
+    it('withdrawing funds reduces what is held and refuses more than the balance', async () => {
+        const heldBefore = (await admin('GET', `accounts/${accountId}/funds`)).body.fundsHeldMinor;
+        expect(heldBefore).toBeGreaterThan(3000);
+
+        const tooMuch = await admin('POST', `accounts/${accountId}/withdraw`, { amountMinor: heldBefore + 1, note: 'too much' });
+        expect(tooMuch.status).toBe(409);
+        expect(tooMuch.body.error).toBe('insufficient_funds');
+        expect(tooMuch.body.availableMinor).toBe(heldBefore);
+        const zero = await admin('POST', `accounts/${accountId}/withdraw`, { amountMinor: 0 });
+        expect(zero.status).toBe(400);
+
+        const w = await admin('POST', `accounts/${accountId}/withdraw`, { amountMinor: 3000, note: 'Returned by BACS' });
+        expect([200, 201]).toContain(w.status);
+        expect(w.body.ok).toBe(true);
+        expect(w.body.withdrawnMinor).toBe(3000);
+        expect(w.body.settlements.length).toBeGreaterThan(0);
+
+        const funds = await admin('GET', `accounts/${accountId}/funds`);
+        expect(funds.body.fundsHeldMinor).toBe(heldBefore - 3000);
+        const my = await mine('GET', 'account');
+        expect(my.body.funds.heldMinor).toBe(heldBefore - 3000);
+        const detail = await admin('GET', `accounts/${accountId}`);
+        expect(detail.body.availability.creditBalanceMinor).toBe(heldBefore - 3000);
+        expect(detail.body.availability.availableMinor).toBe(50000 + heldBefore - 3000);
+        expect(detail.body.events.map((e: any) => e.type)).toContain('funds.withdrawn');
+        const ledger = await admin('GET', `accounts/${accountId}/ledger`);
+        expect(ledger.body.items.some((l: any) => l.kind === 'refund' && l.amountMinor === 3000)).toBe(true);
+        expect(ledger.body.balanceMinor).toBe(-(heldBefore - 3000));
+
+        // Everything held can go; then there is nothing left to withdraw.
+        const rest = await admin('POST', `accounts/${accountId}/withdraw`, { amountMinor: heldBefore - 3000 });
+        expect([200, 201]).toContain(rest.status);
+        expect(rest.body.withdrawnMinor).toBe(heldBefore - 3000);
+        expect((await admin('GET', `accounts/${accountId}/funds`)).body.fundsHeldMinor).toBe(0);
+        const none = await admin('POST', `accounts/${accountId}/withdraw`, { amountMinor: 1 });
+        expect(none.status).toBe(409);
+        expect(none.body.availableMinor).toBe(0);
+    });
+
+    it('the customer sees their deposits and top-ups with the funds held', async () => {
+        const list = await mine('GET', 'settlements');
+        expect(list.status).toBe(200);
+        expect(list.body.fundsHeldMinor).toBe(0);
+        expect(list.body.total).toBeGreaterThanOrEqual(4); // bank transfer, card, credit note, deposit, top-up
+        const deposit = list.body.items.find((s: any) => s.id === depositSettlementId);
+        expect(deposit).toBeTruthy();
+        expect(deposit.method).toBe('bank_transfer');
+        expect(deposit.reference).toBe('BACS PREPAY 1');
+        expect(deposit.amountMinor).toBe(20000);
+        // 11000 of it paid INV-000003; the 9000 that was still held went back on withdrawal.
+        expect(deposit.allocations).toEqual([expect.objectContaining({ invoiceId: fundsInvoiceId, amountMinor: 12000 - heldBeforeDeposit })]);
+        expect(deposit.unallocatedMinor).toBe(0);
+        expect(deposit.refundedMinor).toBe(20000 - (12000 - heldBeforeDeposit));
+        expect(deposit.status).toBe('completed');
+        const topUpRow = list.body.items.find((s: any) => s.method === 'card' && s.reference === 'cs_test_e2e_topup_1');
+        expect(topUpRow).toBeTruthy();
+        expect(topUpRow.status).toBe('refunded');
+        expect(topUpRow.refundedMinor).toBe(5000);
+        for (const s of list.body.items) {
+            expect(s.providerRef).toBeUndefined();
+            expect(s.actorName).toBeUndefined();
+            expect(s.note).toBeUndefined();
+        }
+
+        // Top-up needs a Stripe key in the channel; without one the storefront gets a clear 409, not a 500.
+        const topUp = await mine('POST', 'top-up', { amountMinor: 5000 });
+        expect(topUp.status).toBe(409);
+        expect(topUp.body.error).toBe('stripe_not_configured');
+        const badAmount = await mine('POST', 'top-up', { amountMinor: 0 });
+        expect(badAmount.status).toBe(400);
+        expect(badAmount.body.error).toBe('invalid_amount');
+        const adminLink = await admin('POST', `accounts/${accountId}/top-up-link`, { amountMinor: 5000 });
+        expect(adminLink.status).toBe(409);
+        expect(adminLink.body.error).toBe('stripe_not_configured');
+
+        // Deposits and top-ups reach the customer's ledger and statement too.
+        const myLedger = await mine('GET', 'ledger');
+        expect(myLedger.body.items.some((l: any) => l.kind === 'payment' && l.amountMinor === -20000)).toBe(true);
+        expect(myLedger.body.balanceMinor).toBe(0);
+        const noAccount = await rest(undefined, 'GET', 'my/settlements');
+        expect(noAccount.status).toBe(401);
+    });
+
+    it('an account with no credit limit trades on prepaid funds alone', async () => {
+        await adminClient.asSuperAdmin();
+        const { customers } = await adminClient.query(gql`query ($email: String!) { customers(options: { filter: { emailAddress: { eq: $email } } }) { items { id } } }`, { email: SECOND_EMAIL });
+        const secondCustomerId = num(customers.items[0].id);
+        const created = await admin('POST', 'accounts', { customerId: secondCustomerId, creditLimitMinor: 0, termsDays: 30, companyName: 'Second Co (prepaid)' });
+        expect(created.status).toBe(201);
+        expect(created.body.account.status).toBe('active');
+        expect(created.body.account.creditLimitMinor).toBe(0);
+        const prepaidId = created.body.account.id;
+
+        await shopClient.asUserWithCredentials(SECOND_EMAIL, CUSTOMER_PASSWORD);
+        const empty = await mine('GET', 'account');
+        expect(empty.body.account.creditLimitMinor).toBe(0);
+        expect(empty.body.funds.heldMinor).toBe(0);
+        expect(empty.body.availability.availableMinor).toBe(0);
+
+        const dep = await admin('POST', `accounts/${prepaidId}/deposit`, { method: 'cheque', amountMinor: 20000, reference: 'CHQ 100200' });
+        expect(dep.status).toBe(201);
+        const my = await mine('GET', 'account');
+        expect(my.body.funds.heldMinor).toBe(20000);
+        expect(my.body.availability.availableMinor).toBe(20000);
+
+        // 40000 does not fit into 20000 of funds …
+        const big = await startOrder(variant40000, { arrange: false });
+        expect(big.totalWithTax).toBe(40000);
+        const notEligible = await eligibility();
+        expect(notEligible?.isEligible).toBe(false);
+        expect(notEligible?.eligibilityMessage).toMatch(/exceeds your available credit of \S*200\.00/);
+        const cleared = await shop('removeAllOrderLines', gql`mutation { removeAllOrderLines { ... on Order { id totalWithTax } ... on ErrorResult { errorCode message } } }`);
+        expect(cleared.removeAllOrderLines.totalWithTax).toBe(0);
+
+        // … 12000 does, and settles from the funds at once.
+        const small = await startOrder(variant12000);
+        expect(small.totalWithTax).toBe(12000);
+        const eligible = await eligibility();
+        expect(eligible?.isEligible).toBe(true);
+        const paid = await shop('addPaymentToOrder', PAY_ON_ACCOUNT, { po: null });
+        expect(paid.addPaymentToOrder.state).toBe('PaymentSettled');
+        const invoiceNumber = paid.addPaymentToOrder.payments[0].transactionId;
+        const inv = await waitFor(async () => {
+            const r = await admin('GET', `invoices?accountId=${prepaidId}`);
+            const row = (r.body.items || []).find((i: any) => i.invoiceNumber === invoiceNumber);
+            return row && row.status === 'paid' ? row : null;
+        }, `${invoiceNumber} to be settled from funds`);
+        expect(inv.balanceMinor).toBe(0);
+        const after = await mine('GET', 'account');
+        expect(after.body.funds.heldMinor).toBe(8000);
+        expect(after.body.availability.exposureMinor).toBe(0);
+        expect(after.body.availability.availableMinor).toBe(8000);
+        const settlements = await mine('GET', 'settlements');
+        expect(settlements.body.fundsHeldMinor).toBe(8000);
+        expect(settlements.body.items[0].method).toBe('cheque');
+
+        // A further 12000 no longer fits.
+        await startOrder(variant12000, { arrange: false });
+        const again = await eligibility();
+        expect(again?.isEligible).toBe(false);
+        expect(again?.eligibilityMessage).toMatch(/exceeds your available credit of \S*80\.00/);
     });
 });

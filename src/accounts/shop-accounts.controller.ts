@@ -75,9 +75,11 @@ export class ShopAccountsController {
             try { applicationsOpen = (await this.config.getConfig(channelId)).allowStorefrontApplications; } catch { /* default off */ }
             const canApply = hasPremium() && applicationsOpen && !pending && (!account || account.status === 'closed');
             if (!account) return { account: null, availability: null, canApply, pendingApplication: pending };
+            const availability = this.accounts.availabilityFor(account);
             return {
                 account: publicAccount(account),
-                availability: this.accounts.availabilityFor(account),
+                availability,
+                funds: { heldMinor: availability.creditBalanceMinor, currencyCode: availability.currencyCode },
                 canApply,
                 pendingApplication: pending,
             };

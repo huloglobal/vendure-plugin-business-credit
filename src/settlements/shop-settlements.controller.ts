@@ -60,6 +60,38 @@ export class ShopSettlementsController {
     }
 
     /** Declared before `invoices/:id` so Nest does not treat `pay-link` as an id. */
+    /** Prepaid funds: a Stripe Checkout Session for an arbitrary amount (premium `card_pay_links`). */
+    @Post('top-up')
+    async topUp(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body?: { amountMinor?: number; successUrl?: string; cancelUrl?: string }) {
+        const who = await this.resolveAccount(ctx, res);
+        if (!who) return;
+        if (!hasPremium()) {
+            noteLocked('card_pay_links');
+            return res.status(402).json({ error: 'licence_required', feature: 'card_pay_links' });
+        }
+        if (!who.accountId) return res.status(404).json({ error: 'no_account' });
+        try {
+            const base = await this.config.resolveStorefrontBaseUrl(Number(ctx.channelId));
+            const link = await this.settlements.createTopUpLink(who.accountId, Number(body?.amountMinor), {
+                successUrl: String(body?.successUrl || `${base}/account/credit?topup=success`), cancelUrl: String(body?.cancelUrl || `${base}/account/credit?topup=cancelled`), actor: 'customer',
+            });
+            return res.json({ ok: true, ...link });
+        } catch (e) { sendError(res, e); }
+    }
+
+    /** Payments and top-ups on my account, newest first. */
+    @Get('settlements')
+    async mySettlements(@Ctx() ctx: RequestContext, @Res() res: Response, @Query('page') page?: string, @Query('pageSize') pageSize?: string) {
+        const who = await this.resolveAccount(ctx, res);
+        if (!who) return;
+        if (!who.accountId) return res.json({ account: null, items: [], total: 0, page: 1, pageSize: 50, fundsHeldMinor: 0 });
+        try {
+            const r = await this.settlements.listSettlements({ accountId: who.accountId, page: Number(page) || 1, pageSize: Math.min(200, Number(pageSize) || 50) });
+            const items = (r.items as any[]).map(({ providerRef, actorName, notes, note, ...rest }) => rest);
+            return res.json({ ...r, items, fundsHeldMinor: await this.settlements.fundsHeld(who.accountId) });
+        } catch (e) { sendError(res, e); }
+    }
+
     @Post('invoices/pay-link')
     async payLink(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body?: { invoiceIds?: number[]; successUrl?: string; cancelUrl?: string }) {
         const who = await this.resolveAccount(ctx, res);

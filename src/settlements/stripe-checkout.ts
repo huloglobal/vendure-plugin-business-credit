@@ -186,6 +186,34 @@ export function buildCheckoutSessionParams(input: BuildCheckoutParamsInput): Rec
     return params;
 }
 
+/** The form body for a prepaid **funds top-up**: one line item for the
+ *  amount, metadata flags it as a top-up so the webhook holds the money as
+ *  account funds (and applies it to any open invoices) instead of routing it
+ *  to specific invoices. */
+export function buildTopUpSessionParams(input: {
+    accountId: number; channelId: number; amountMinor: number; currencyCode: string;
+    successUrl: string; cancelUrl: string; customerEmail?: string | null; businessName?: string | null;
+}): Record<string, unknown> {
+    const amount = Math.floor(Number(input.amountMinor));
+    if (!Number.isInteger(amount) || amount <= 0) throw new Error('Top-up amount must be a positive integer');
+    const currency = String(input.currencyCode || 'GBP').toLowerCase();
+    const meta = { business_credit: '1', topup: '1', accountId: String(input.accountId), channelId: String(input.channelId), amountMinor: String(amount) };
+    const params: Record<string, unknown> = {
+        mode: 'payment',
+        line_items: [{
+            quantity: 1,
+            price_data: { currency, unit_amount: toStripeAmount(amount, currency), product_data: { name: 'Account funds top-up', description: `Prepaid funds held on your ${input.businessName ? `${input.businessName} ` : ''}business credit account` } },
+        }],
+        success_url: input.successUrl,
+        cancel_url: input.cancelUrl,
+        client_reference_id: `BC-${input.accountId}-TOPUP`,
+        metadata: meta,
+        payment_intent_data: { description: `${input.businessName ? `${input.businessName} — ` : ''}account funds top-up`.slice(0, 1000), metadata: meta },
+    };
+    if (input.customerEmail) params.customer_email = input.customerEmail;
+    return params;
+}
+
 export function createCheckoutSession(apiKey: string, params: Record<string, unknown>, opts: StripeRequestOptions = {}): Promise<StripeCheckoutSessionLike> {
     return stripeRequest<StripeCheckoutSessionLike>(apiKey, 'POST', 'v1/checkout/sessions', params, opts);
 }
@@ -196,14 +224,15 @@ export function retrieveCheckoutSession(apiKey: string, id: string, opts: Stripe
 
 /** Session metadata written by `buildCheckoutSessionParams`, or null when
  *  the session is not one of ours. */
-export function parseBusinessCreditMetadata(meta: unknown): { invoiceIds: number[]; accountId: number; channelId: number } | null {
+export function parseBusinessCreditMetadata(meta: unknown): { invoiceIds: number[]; accountId: number; channelId: number; topUp: boolean } | null {
     const m = (meta && typeof meta === 'object' ? meta : null) as Record<string, string> | null;
     if (!m || String(m.business_credit) !== '1') return null;
+    const topUp = String(m.topup) === '1';
     const invoiceIds = String(m.invoiceIds || '').split(',').map(s => Number(s.trim())).filter(n => Number.isInteger(n) && n > 0);
     const accountId = Number(m.accountId);
     const channelId = Number(m.channelId);
-    if (!invoiceIds.length || !Number.isInteger(accountId) || !Number.isInteger(channelId)) return null;
-    return { invoiceIds, accountId, channelId };
+    if ((!invoiceIds.length && !topUp) || !Number.isInteger(accountId) || !Number.isInteger(channelId)) return null;
+    return { invoiceIds, accountId, channelId, topUp };
 }
 
 /** Env name for a channel-specific webhook secret:

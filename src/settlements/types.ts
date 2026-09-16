@@ -154,6 +154,8 @@ export interface WebhookOutcome {
     settlementId?: number;
     duplicate?: boolean;
     invoiceIds?: number[];
+    /** True when the session was a prepaid funds top-up rather than invoice payment. */
+    topUp?: boolean;
 }
 
 export type ExportKind = 'invoices' | 'settlements' | 'ledger';

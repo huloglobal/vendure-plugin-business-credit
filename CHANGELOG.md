@@ -5,6 +5,16 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and this project
 adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-09-16
+
+### Added
+- **Prepaid funds.** Money held on an account before any invoice exists. An admin **deposit** (`POST /business-credit/accounts/:id/deposit { method, amountMinor, reference?, receivedAt?, note? }`; real payment methods only) or a customer **card top-up** through Stripe Checkout (`POST /business-credit/my/top-up`, admin-generated link via `POST /business-credit/accounts/:id/top-up-link`; premium `card_pay_links`) is applied to any open invoice at once and the remainder held as funds, raising the available credit. **Withdraw** (`POST /business-credit/accounts/:id/withdraw`, 409 `insufficient_funds` above the balance) books the return on the ledger. `GET /business-credit/accounts/:id/funds` → `{ fundsHeldMinor }`.
+- **Automatic settlement from funds.** The settlements service subscribes to `invoice.issued` and applies held funds the moment an invoice is raised, so an order placed on account against funds is `paid` immediately (`settlement.credit_applied` + `invoice.paid` with `viaCredit`). Funds count towards eligibility, so an account with a zero credit limit can trade prepaid only.
+- **Top-up webhook.** Checkout Sessions carrying `{ business_credit: '1', topup: '1', accountId, channelId, amountMinor }` (`client_reference_id` `BC-<id>-TOPUP`) are recorded by the existing signed webhook as a `card` settlement with no allocations, then applied to open invoices; the outcome carries `topUp: true`. Replays of the same `payment_intent` remain duplicates. `parseBusinessCreditMetadata` now returns `topUp`; new `buildTopUpSessionParams`.
+- **Storefront.** `GET /business-credit/my/account` includes `funds: { heldMinor, currencyCode }`; new `GET /business-credit/my/settlements` lists the customer's payments, deposits and top-ups with `fundsHeldMinor`.
+- **Admin UI.** A *Funds* pane on the account detail: funds held, available and open balance, a card top-up link (premium-locked like pay links, copied to the clipboard), *Record a deposit* (method limited to real payment methods, amount, reference, date, note) and *Withdraw funds* (amount, note, confirmation). The Overview KPI is now *Funds held*; settlement rows with no invoice allocations are labelled *Funds top-up / deposit*.
+- E2E coverage for deposits, settlement of a new on-account order from funds, the top-up webhook (with replay), withdrawals and the 409 refusal, the customer's settlement list, and a prepaid-only account (limit 0, funds 200.00: a 120.00 order is eligible and settles, 400.00 is not).
+
 ## [0.1.0] — 2026-09-16
 
 ### Added

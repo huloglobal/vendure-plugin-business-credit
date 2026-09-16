@@ -204,6 +204,50 @@ export class SettlementsController {
         } catch (e) { sendError(res, e); }
     }
 
+    // ── Prepaid funds ───────────────────────────────────────────────
+    @Post('accounts/:id/deposit')
+    async deposit(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try {
+            const r = await this.settlements.depositFunds(Number(id), {
+                method: body?.method || 'bank_transfer', amountMinor: Number(body?.amountMinor), reference: body?.reference ?? null,
+                receivedAt: body?.receivedAt ?? null, note: body?.note ?? null,
+            }, await this.actor(ctx));
+            return res.status(r.duplicate ? 200 : 201).json({ ok: true, ...r });
+        } catch (e) { sendError(res, e); }
+    }
+
+    @Post('accounts/:id/withdraw')
+    async withdraw(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try {
+            return res.json({ ok: true, ...(await this.settlements.withdrawFunds(Number(id), Number(body?.amountMinor), body?.note?.toString().slice(0, 500), await this.actor(ctx))) });
+        } catch (e) { sendError(res, e); }
+    }
+
+    @Post('accounts/:id/top-up-link')
+    async topUpLink(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try {
+            const accountId = Number(id);
+            let base = '';
+            try {
+                const channelId = await this.settlements.channelIdForAccount(accountId);
+                base = String((await this.config.resolveStorefrontBaseUrl(channelId)) || '').replace(/\/+$/, '');
+            } catch { base = ''; }
+            const link = await this.settlements.createTopUpLink(accountId, Number(body?.amountMinor), {
+                successUrl: String(body?.successUrl || `${base}/account/credit?topup=success`), cancelUrl: String(body?.cancelUrl || `${base}/account/credit?topup=cancelled`), actor: await this.actor(ctx),
+            });
+            return res.json({ ok: true, ...link });
+        } catch (e) { sendError(res, e); }
+    }
+
+    @Get('accounts/:id/funds')
+    async funds(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        try { return res.json({ accountId: Number(id), fundsHeldMinor: await this.settlements.fundsHeld(Number(id)) }); } catch (e) { sendError(res, e); }
+    }
+
     // ── Ledger + statements ─────────────────────────────────────────
     @Get('accounts/:id/ledger')
     async ledger(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Query('page') page?: string, @Query('pageSize') pageSize?: string) {

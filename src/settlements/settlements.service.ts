@@ -10,6 +10,7 @@ import { StripeSignatureError, verifyStripeSignature } from '../stripe-signature
 import { daysOverdue } from './aging';
 import { AllocationError, allocateExplicit, allocateOldestFirst, reverseProportionally } from './allocation';
 import {
+    buildTopUpSessionParams,
     FetchLike, buildCheckoutSessionParams, createCheckoutSession, fromStripeAmount, parseBusinessCreditMetadata, resolveWebhookSecret,
 } from './stripe-checkout';
 import {
@@ -159,6 +160,13 @@ export class SettlementsService implements OnModuleInit {
         } catch (e: any) {
             Logger.error(`business-credit schema init failed: ${e?.message || e}`, loggerCtx);
         }
+        // Prepaid funds settle a new invoice the moment it is issued, so an
+        // order paid "on account" against held funds is paid immediately.
+        this.eventBus.ofType(BusinessCreditEvent).subscribe((event: any) => {
+            if (event?.type !== 'invoice.issued' || !event.accountId) return;
+            this.applyCreditBalance(Number(event.accountId), 'system').catch((e: any) =>
+                Logger.warn(`applyCreditBalance after invoice.issued failed for account ${event.accountId}: ${e?.message || e}`, loggerCtx));
+        });
     }
 
     // ── Reads ───────────────────────────────────────────────────────
@@ -657,6 +665,81 @@ export class SettlementsService implements OnModuleInit {
         return { url: session.url, sessionId: session.id, amountMinor, currencyCode: account.currencyCode, invoiceIds: ids };
     }
 
+    // ── Prepaid funds (money held on the account before any invoice) ──
+
+    /** Stripe Checkout Session that adds prepaid funds to the account. */
+    async createTopUpLink(accountId: number, amountMinor: number, opts: { successUrl: string; cancelUrl: string; actor?: string }): Promise<{ url: string; sessionId: string; amountMinor: number; currencyCode: string }> {
+        this.premiumOr402('card_pay_links');
+        const amount = Math.floor(num(amountMinor, NaN));
+        if (!Number.isInteger(amount) || amount <= 0) throw new SettlementsError('invalid_amount', 'amountMinor must be a positive integer', 400);
+        if (amount > 50_000_00 * 20) throw new SettlementsError('invalid_amount', 'Top-up amount too large', 400);
+        if (!opts?.successUrl || !opts?.cancelUrl) throw new SettlementsError('missing_urls', 'successUrl and cancelUrl are required', 400);
+        const account = await this.loadAccount(accountId);
+        if (account.status === 'closed') throw new SettlementsError('account_closed', 'This account is closed', 409);
+        const cfg: any = await this.config.getConfig(account.channelId);
+        if (cfg && cfg.cardSettlements !== undefined && cfg.cardSettlements !== null && !Number(cfg.cardSettlements)) {
+            throw new SettlementsError('card_settlements_disabled', 'Card settlements are switched off for this channel', 409);
+        }
+        const apiKey = await getStripeKeyForChannelId(this.connection, account.channelId);
+        if (!apiKey) throw new SettlementsError('stripe_not_configured', 'No Stripe payment method with an API key in this channel', 409);
+        const params = buildTopUpSessionParams({
+            accountId, channelId: account.channelId, amountMinor: amount, currencyCode: account.currencyCode,
+            successUrl: opts.successUrl, cancelUrl: opts.cancelUrl,
+            customerEmail: account.billingEmail || account.customerEmail, businessName: cfg?.businessName || null,
+        });
+        let session;
+        try {
+            session = await createCheckoutSession(apiKey, params, { fetchImpl: this.fetchImpl });
+        } catch (e: any) {
+            Logger.error(`Stripe top-up session failed for account ${accountId}: ${e?.message || e}`, loggerCtx);
+            throw new SettlementsError('stripe_error', e?.message || 'Stripe request failed', 502);
+        }
+        if (!session?.id || !session.url) throw new SettlementsError('stripe_error', 'Stripe returned no checkout URL', 502);
+        await this.publish('topup.created', account.channelId, accountId, { sessionId: session.id, amountMinor: amount }, opts.actor || 'customer');
+        return { url: session.url, sessionId: session.id, amountMinor: amount, currencyCode: account.currencyCode };
+    }
+
+    /** Record money received without an invoice (bank transfer, cheque, ...):
+     *  held as account funds and immediately applied to anything open. */
+    async depositFunds(accountId: number, input: { method: SettlementMethod; amountMinor: number; reference?: string | null; receivedAt?: Date | string | null; note?: string | null }, actor = 'admin'): Promise<RecordSettlementResult & { applied: ApplyCreditResult }> {
+        if (input.method === 'credit_note' || input.method === 'write_off') throw new SettlementsError('invalid_method', 'A deposit must be a real payment method', 400);
+        const result = await this.recordSettlement(accountId, { ...input, allocations: [], note: input.note ?? 'Funds deposit' }, actor);
+        const applied = result.duplicate ? { appliedMinor: 0, allocations: [] } : await this.applyCreditBalance(accountId, actor);
+        return { ...result, applied };
+    }
+
+    /** Return unallocated funds to the customer (booked in the ledger; the
+     *  money itself is sent back out of band or through the provider). */
+    async withdrawFunds(accountId: number, amountMinor: number, note: string | undefined, actor = 'admin'): Promise<{ withdrawnMinor: number; settlements: number[] }> {
+        const amount = Math.floor(num(amountMinor, NaN));
+        if (!Number.isInteger(amount) || amount <= 0) throw new SettlementsError('invalid_amount', 'amountMinor must be a positive integer', 400);
+        const rows: any[] = await this.db.query(
+            `SELECT id, unallocatedMinor FROM ${T.settlement} WHERE accountId = ? AND status = 'completed' AND unallocatedMinor > 0 ORDER BY receivedAt DESC, id DESC`, [accountId],
+        );
+        const available = (rows || []).reduce((s, r) => s + num(r.unallocatedMinor), 0);
+        if (amount > available) throw new SettlementsError('insufficient_funds', `Only ${available} is held as funds on this account`, 409, { availableMinor: available });
+        let remaining = amount; const touched: number[] = [];
+        for (const r of rows || []) {
+            if (remaining <= 0) break;
+            const take = Math.min(remaining, num(r.unallocatedMinor));
+            await this.refundSettlement(Number(r.id), take, note || 'Funds withdrawal', actor);
+            touched.push(Number(r.id)); remaining -= take;
+        }
+        await this.publish('funds.withdrawn', (await this.loadAccount(accountId)).channelId, accountId, { amountMinor: amount, settlementIds: touched, note: note || null }, actor);
+        return { withdrawnMinor: amount, settlements: touched };
+    }
+
+    /** Channel of an account (404 when the account does not exist). */
+    async channelIdForAccount(accountId: number): Promise<number> {
+        return (await this.loadAccount(accountId)).channelId;
+    }
+
+    /** Funds currently held (unallocated settlement money) on an account. */
+    async fundsHeld(accountId: number): Promise<number> {
+        const [r] = await this.db.query(`SELECT COALESCE(SUM(unallocatedMinor), 0) AS held FROM ${T.settlement} WHERE accountId = ? AND status = 'completed'`, [accountId]);
+        return num(r?.held);
+    }
+
     /** Env `BUSINESS_CREDIT_STRIPE_WEBHOOK_SECRET_<CHANNELCODE>` → plugin option `stripeWebhookSecret`. */
     async resolveWebhookSecretForChannel(channelId: number | null | undefined): Promise<string | undefined> {
         let code: string | undefined;
@@ -732,6 +815,17 @@ export class SettlementsService implements OnModuleInit {
         const currency = String(object.currency || '').toUpperCase();
         const amountMinor = fromStripeAmount(num(object.amount_total), currency);
         if (amountMinor <= 0) return { handled: false, reason: 'zero_amount', eventType: type };
+        if (meta.topUp) {
+            // Prepaid funds: hold the whole amount as account credit, then let
+            // it settle whatever is currently open (oldest first).
+            const held = await this.recordSettlement(meta.accountId, {
+                method: 'card', amountMinor, reference: String(object.id || ''), providerRef,
+                receivedAt: object.created ? new Date(num(object.created) * 1000) : new Date(),
+                allocations: [], note: `Funds top-up via Stripe Checkout ${object.id || ''}`.trim(),
+            }, 'stripe');
+            if (!held.duplicate) await this.applyCreditBalance(meta.accountId, 'stripe').catch(() => undefined);
+            return { handled: true, duplicate: held.duplicate, settlementId: held.settlement.id, eventType: type, invoiceIds: [], topUp: true };
+        }
         // Explicit allocation to the linked invoices in due-date order; any
         // excess (an invoice settled by other means meanwhile) becomes credit.
         const targets = await this.openInvoices(meta.accountId, meta.invoiceIds);

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
-    StripeRequestError, buildCheckoutSessionParams, createCheckoutSession, encodeForm, fromStripeAmount,
+    StripeRequestError, buildCheckoutSessionParams, buildTopUpSessionParams, createCheckoutSession, encodeForm, fromStripeAmount,
     parseBusinessCreditMetadata, resolveWebhookSecret, toStripeAmount, webhookSecretEnvName,
 } from './stripe-checkout';
 
@@ -58,6 +58,52 @@ describe('buildCheckoutSessionParams', () => {
     });
 });
 
+describe('buildTopUpSessionParams', () => {
+    const params = buildTopUpSessionParams({
+        accountId: 7, channelId: 2, amountMinor: 25000, currencyCode: 'GBP',
+        successUrl: 'https://shop.example/account/credit?topup=success', cancelUrl: 'https://shop.example/account/credit?topup=cancelled',
+        customerEmail: 'ap@example.com', businessName: 'Acme Ltd',
+    });
+
+    it('produces a single line item for the amount and flags the session as a top-up', () => {
+        expect(params.mode).toBe('payment');
+        expect(params.client_reference_id).toBe('BC-7-TOPUP');
+        expect(params.customer_email).toBe('ap@example.com');
+        expect(params.metadata).toEqual({ business_credit: '1', topup: '1', accountId: '7', channelId: '2', amountMinor: '25000' });
+        const items = params.line_items as any[];
+        expect(items).toHaveLength(1);
+        expect(items[0].quantity).toBe(1);
+        expect(items[0].price_data.currency).toBe('gbp');
+        expect(items[0].price_data.unit_amount).toBe(25000);
+        expect(items[0].price_data.product_data.name).toBe('Account funds top-up');
+        expect(items[0].price_data.product_data.description).toMatch(/Acme Ltd business credit account/);
+        expect((params.payment_intent_data as any).description).toBe('Acme Ltd — account funds top-up');
+        expect((params.payment_intent_data as any).metadata).toEqual(params.metadata);
+    });
+
+    it('converts zero-decimal currencies and floors fractional minor amounts', () => {
+        const jpy = buildTopUpSessionParams({ accountId: 1, channelId: 1, amountMinor: 123456, currencyCode: 'JPY', successUrl: 'a', cancelUrl: 'b' });
+        expect((jpy.line_items as any[])[0].price_data.unit_amount).toBe(1235);
+        expect((jpy.metadata as any).amountMinor).toBe('123456');
+        const frac = buildTopUpSessionParams({ accountId: 1, channelId: 1, amountMinor: 1000.9, currencyCode: 'GBP', successUrl: 'a', cancelUrl: 'b' });
+        expect((frac.metadata as any).amountMinor).toBe('1000');
+        expect(frac.customer_email).toBeUndefined();
+    });
+
+    it('rejects a zero, negative or non-numeric amount', () => {
+        for (const amountMinor of [0, -5, NaN] as number[]) {
+            expect(() => buildTopUpSessionParams({ accountId: 1, channelId: 1, amountMinor, currencyCode: 'GBP', successUrl: 'a', cancelUrl: 'b' })).toThrow(/positive integer/);
+        }
+    });
+
+    it('encodes to a form body Stripe accepts', () => {
+        const body = decodeURIComponent(encodeForm(params));
+        expect(body).toContain('line_items[0][price_data][unit_amount]=25000');
+        expect(body).toContain('metadata[topup]=1');
+        expect(body).toContain('client_reference_id=BC-7-TOPUP');
+    });
+});
+
 describe('createCheckoutSession', () => {
     it('POSTs form-encoded to /v1/checkout/sessions with the bearer key and returns the session', async () => {
         const calls: Array<{ url: string; init: any }> = [];
@@ -102,10 +148,20 @@ describe('amounts', () => {
 
 describe('parseBusinessCreditMetadata', () => {
     it('reads our metadata and rejects foreign sessions', () => {
-        expect(parseBusinessCreditMetadata({ business_credit: '1', invoiceIds: '3, 4,x', accountId: '9', channelId: '1' })).toEqual({ invoiceIds: [3, 4], accountId: 9, channelId: 1 });
+        expect(parseBusinessCreditMetadata({ business_credit: '1', invoiceIds: '3, 4,x', accountId: '9', channelId: '1' })).toEqual({ invoiceIds: [3, 4], accountId: 9, channelId: 1, topUp: false });
         expect(parseBusinessCreditMetadata({ invoiceIds: '3', accountId: '9', channelId: '1' })).toBeNull();
         expect(parseBusinessCreditMetadata({ business_credit: '1', invoiceIds: '', accountId: '9', channelId: '1' })).toBeNull();
         expect(parseBusinessCreditMetadata(null)).toBeNull();
+    });
+
+    it('accepts a funds top-up with no invoice ids', () => {
+        expect(parseBusinessCreditMetadata({ business_credit: '1', topup: '1', accountId: '9', channelId: '2', amountMinor: '25000' })).toEqual({ invoiceIds: [], accountId: 9, channelId: 2, topUp: true });
+        // A top-up still needs a routable account and channel.
+        expect(parseBusinessCreditMetadata({ business_credit: '1', topup: '1', accountId: 'x', channelId: '2' })).toBeNull();
+        // `topup` alone does not make a session ours.
+        expect(parseBusinessCreditMetadata({ topup: '1', accountId: '9', channelId: '2' })).toBeNull();
+        // A pay-link session is not a top-up even if it also carries invoice ids.
+        expect(parseBusinessCreditMetadata({ business_credit: '1', topup: '0', invoiceIds: '5', accountId: '9', channelId: '2' })?.topUp).toBe(false);
     });
 });
 
