@@ -1,0 +1,71 @@
+import { VendureEvent } from '@vendure/core';
+import { DbAdapter } from '@huloglobal/vendure-licence-sdk';
+
+import { T } from '../schema';
+
+/**
+ * Published on Vendure's `EventBus` for every state change another module
+ * (or the host) may want to react to. The dunning module subscribes in its
+ * `onModuleInit` and sends the matching transactional email — modules A/B
+ * never import module C, so there is no import cycle.
+ *
+ * ```ts
+ * eventBus.ofType(BusinessCreditEvent).subscribe(e => {
+ *     if (e.type === 'invoice.issued') ...
+ * });
+ * ```
+ *
+ * `payload` carries everything an email needs (customer email/name,
+ * invoice number, amounts, due date, …) so subscribers rarely have to
+ * query again. Types published here (all also written to
+ * `business_credit_event`):
+ *   application.received · application.approved · application.rejected ·
+ *   invoice.issued · account.suspended · account.reactivated ·
+ *   account.limit_changed
+ */
+export class BusinessCreditEvent extends VendureEvent {
+    constructor(
+        public type: string,
+        public channelId: number,
+        public accountId: number | null,
+        public payload: Record<string, unknown>,
+        /** Who triggered it ('admin name', 'customer', 'system'). */
+        public actorName: string | null = null,
+    ) {
+        super();
+    }
+}
+
+/** Event types that are also published on the EventBus (the rest are audit-only). */
+export const PUBLISHED_EVENT_TYPES = new Set<string>([
+    'application.received',
+    'application.approved',
+    'application.rejected',
+    'invoice.issued',
+    'account.suspended',
+    'account.reactivated',
+    'account.limit_changed',
+]);
+
+/**
+ * Single writer for the audit table so every module stores the same shape.
+ * `AccountsService.logEvent` wraps this; `ConfigService` uses it directly
+ * (it cannot depend on AccountsService without a DI cycle).
+ */
+export async function writeEventRow(
+    db: DbAdapter,
+    channelId: number,
+    accountId: number | null,
+    type: string,
+    payload: Record<string, unknown> | null,
+    actorName: string | null,
+): Promise<number> {
+    const res = await db.query(
+        `INSERT INTO ${T.event} (channelId, accountId, type, payload, actorName, createdAt)
+         VALUES (?, ?, ?, ?, ?, NOW(3))`,
+        [Number(channelId), accountId == null ? null : Number(accountId), String(type).slice(0, 64),
+         payload ? JSON.stringify(payload) : null, actorName ? String(actorName).slice(0, 191) : null],
+        { needInsertId: true },
+    );
+    return Number(res?.insertId || 0);
+}

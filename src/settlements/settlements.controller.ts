@@ -1,0 +1,271 @@
+import { Body, Controller, Get, Headers, HttpStatus, Param, Post, Query, Req, Res } from '@nestjs/common';
+import { AdministratorService, Ctx, Logger, Permission, RequestContext } from '@vendure/core';
+import type { Request, Response } from 'express';
+
+import { ConfigService } from '../accounts';
+import type { RequestWithRawBody } from '../raw-body.middleware';
+import { hasPremium } from '../runtime';
+import { SettlementsService } from './settlements.service';
+import { StatementsService } from './statements.service';
+import { ExportKind, InvoiceFilters, SettlementFilters, SettlementsError } from './types';
+
+const loggerCtx = 'BusinessCredit:Settlements';
+
+/** Customer-level permissions: reads need ReadCustomer, actions UpdateCustomer. */
+function denyUnlessAdmin(ctx: RequestContext, res: Response, write: boolean): boolean {
+    const needed = write ? [Permission.UpdateCustomer] : [Permission.ReadCustomer];
+    if (!ctx.userHasPermissions(needed)) {
+        res.status(403).json({ error: 'forbidden' });
+        return true;
+    }
+    return false;
+}
+
+/** Map a thrown service error to an HTTP response; rethrow anything unknown. */
+export function sendError(res: Response, e: unknown): void {
+    if (e instanceof SettlementsError) {
+        res.status(e.status).json(e.toJSON());
+        return;
+    }
+    throw e;
+}
+
+function intOrUndefined(v: unknown): number | undefined {
+    if (v === undefined || v === null || v === '') return undefined;
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.floor(n) : undefined;
+}
+
+function bool(v: unknown): boolean {
+    return v === true || v === '1' || v === 'true';
+}
+
+/**
+ * Admin surface for money in (shares the `/business-credit` prefix with the
+ * accounts controller — Nest merges controllers with the same prefix).
+ *
+ *   GET  invoices?accountId&channelId&status&overdueOnly&search&page&pageSize
+ *   GET  invoices/:id
+ *   POST invoices/:id/write-off  { note? }
+ *   POST invoices/:id/void       { note? }
+ *   POST invoices/:id/fee        { amountMinor, note? }
+ *   POST invoices/:id/pay-link   { successUrl, cancelUrl, invoiceIds? }   (premium)
+ *   GET  settlements?accountId&channelId&method&status&page&pageSize
+ *   POST settlements             { accountId, method, amountMinor, reference?, providerRef?, receivedAt?, allocations?: [{invoiceId, amountMinor}] | 'auto', note? }
+ *   POST settlements/:id/refund  { amountMinor, note? }
+ *   POST accounts/:id/apply-credit
+ *   GET  accounts/:id/ledger?page&pageSize
+ *   GET  accounts/:id/statement?from&to
+ *   GET  accounts/:id/statement.html?from&to
+ *   GET  export/:kind.csv?…filters     (premium)
+ *   POST stripe-webhook           (public; raw body; 400 bad signature; 5xx on internal error)
+ */
+@Controller('business-credit')
+export class SettlementsController {
+    constructor(
+        private settlements: SettlementsService,
+        private statements: StatementsService,
+        private config: ConfigService,
+        private administratorService: AdministratorService,
+    ) {}
+
+    private async actor(ctx: RequestContext): Promise<string> {
+        try {
+            if (!ctx.activeUserId) return 'admin';
+            const admin = await this.administratorService.findOneByUserId(ctx, ctx.activeUserId);
+            const name = admin ? [admin.firstName, admin.lastName].filter(Boolean).join(' ').trim() : '';
+            return name || admin?.emailAddress || 'admin';
+        } catch {
+            return 'admin';
+        }
+    }
+
+    private invoiceFilters(q: Record<string, any>): InvoiceFilters {
+        return {
+            accountId: intOrUndefined(q.accountId), channelId: intOrUndefined(q.channelId), customerId: intOrUndefined(q.customerId),
+            status: q.status || undefined, overdueOnly: bool(q.overdueOnly), search: typeof q.search === 'string' ? q.search : undefined,
+            page: intOrUndefined(q.page), pageSize: intOrUndefined(q.pageSize),
+        };
+    }
+
+    private settlementFilters(q: Record<string, any>): SettlementFilters {
+        return {
+            accountId: intOrUndefined(q.accountId), channelId: intOrUndefined(q.channelId),
+            method: q.method || undefined, status: q.status || undefined,
+            page: intOrUndefined(q.page), pageSize: intOrUndefined(q.pageSize),
+        };
+    }
+
+    // ── Invoices ────────────────────────────────────────────────────
+    @Get('invoices')
+    async invoices(@Ctx() ctx: RequestContext, @Res() res: Response, @Query() q: Record<string, any>) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        try {
+            return res.json({ ...(await this.settlements.listInvoices(this.invoiceFilters(q || {}))), premium: hasPremium() });
+        } catch (e) { sendError(res, e); }
+    }
+
+    @Get('invoices/:id')
+    async invoice(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        try {
+            return res.json(await this.settlements.getInvoice(Number(id)));
+        } catch (e) { sendError(res, e); }
+    }
+
+    @Post('invoices/:id/write-off')
+    async writeOff(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body?: { note?: string }) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try {
+            const invoice = await this.settlements.writeOffInvoice(Number(id), body?.note?.toString().slice(0, 500), await this.actor(ctx));
+            return res.json({ ok: true, invoice });
+        } catch (e) { sendError(res, e); }
+    }
+
+    @Post('invoices/:id/void')
+    async voidInvoice(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body?: { note?: string }) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try {
+            const invoice = await this.settlements.voidInvoice(Number(id), body?.note?.toString().slice(0, 500), await this.actor(ctx));
+            return res.json({ ok: true, invoice });
+        } catch (e) { sendError(res, e); }
+    }
+
+    @Post('invoices/:id/fee')
+    async fee(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body?: { amountMinor?: number; note?: string }) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try {
+            const invoice = await this.settlements.addFee(Number(id), Number(body?.amountMinor), body?.note?.toString().slice(0, 500), await this.actor(ctx));
+            return res.json({ ok: true, invoice });
+        } catch (e) { sendError(res, e); }
+    }
+
+    /** Admin-generated Stripe link to send to the customer. `invoiceIds` may add further invoices of the same account. */
+    @Post('invoices/:id/pay-link')
+    async payLink(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body?: { successUrl?: string; cancelUrl?: string; invoiceIds?: number[] }) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try {
+            const ids = [Number(id), ...((Array.isArray(body?.invoiceIds) ? body!.invoiceIds! : []).map(Number))];
+            const { successUrl, cancelUrl } = await this.defaultUrls(ids[0], body?.successUrl, body?.cancelUrl);
+            const link = await this.settlements.createPayLink(ids, { successUrl, cancelUrl, actor: await this.actor(ctx) });
+            return res.json({ ok: true, ...link });
+        } catch (e) { sendError(res, e); }
+    }
+
+    /** Fall back to the channel's storefront base URL when the admin gives no return URLs. */
+    private async defaultUrls(invoiceId: number, successUrl?: string, cancelUrl?: string): Promise<{ successUrl: string; cancelUrl: string }> {
+        if (successUrl && cancelUrl) return { successUrl, cancelUrl };
+        const { invoice } = await this.settlements.getInvoice(invoiceId);
+        let base = '';
+        try { base = String((await this.config.resolveStorefrontBaseUrl(invoice.channelId)) || '').replace(/\/+$/, ''); } catch { base = ''; }
+        return {
+            successUrl: successUrl || `${base}/account/credit?paid=1&session={CHECKOUT_SESSION_ID}`,
+            cancelUrl: cancelUrl || `${base}/account/credit?cancelled=1`,
+        };
+    }
+
+    // ── Settlements ─────────────────────────────────────────────────
+    @Get('settlements')
+    async settlementsList(@Ctx() ctx: RequestContext, @Res() res: Response, @Query() q: Record<string, any>) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        try {
+            return res.json(await this.settlements.listSettlements(this.settlementFilters(q || {})));
+        } catch (e) { sendError(res, e); }
+    }
+
+    @Post('settlements')
+    async record(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try {
+            const accountId = Number(body?.accountId);
+            if (!Number.isInteger(accountId) || accountId <= 0) return res.status(400).json({ error: 'invalid_account', message: 'accountId is required' });
+            const result = await this.settlements.recordSettlement(accountId, {
+                method: body?.method, amountMinor: Number(body?.amountMinor), reference: body?.reference ?? null, providerRef: body?.providerRef ?? null,
+                receivedAt: body?.receivedAt ?? null, allocations: Array.isArray(body?.allocations) ? body.allocations : 'auto', note: body?.note ?? null,
+            }, await this.actor(ctx));
+            return res.status(result.duplicate ? 200 : 201).json({ ok: true, ...result });
+        } catch (e) { sendError(res, e); }
+    }
+
+    @Post('settlements/:id/refund')
+    async refund(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body?: { amountMinor?: number; note?: string }) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try {
+            const settlement = await this.settlements.refundSettlement(Number(id), Number(body?.amountMinor), body?.note?.toString().slice(0, 500), await this.actor(ctx));
+            return res.json({ ok: true, settlement });
+        } catch (e) { sendError(res, e); }
+    }
+
+    @Post('accounts/:id/apply-credit')
+    async applyCredit(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try {
+            return res.json({ ok: true, ...(await this.settlements.applyCreditBalance(Number(id), await this.actor(ctx))) });
+        } catch (e) { sendError(res, e); }
+    }
+
+    // ── Ledger + statements ─────────────────────────────────────────
+    @Get('accounts/:id/ledger')
+    async ledger(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Query('page') page?: string, @Query('pageSize') pageSize?: string) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        try {
+            return res.json(await this.settlements.ledger(Number(id), Number(page) || 1, Number(pageSize) || 100));
+        } catch (e) { sendError(res, e); }
+    }
+
+    @Get('accounts/:id/statement')
+    async statement(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Query('from') from?: string, @Query('to') to?: string) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        try {
+            return res.json(await this.statements.statement(Number(id), { from, to }));
+        } catch (e) { sendError(res, e); }
+    }
+
+    @Get('accounts/:id/statement.html')
+    async statementHtml(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Query('from') from?: string, @Query('to') to?: string) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        try {
+            const st = await this.statements.statement(Number(id), { from, to });
+            const cfg = await this.config.getConfig(st.account.channelId).catch(() => null);
+            res.type('html').send(this.statements.renderStatementHtml(st, cfg));
+        } catch (e) { sendError(res, e); }
+    }
+
+    // ── Export (premium) ────────────────────────────────────────────
+    @Get('export/:kind.csv')
+    async exportCsv(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('kind') kind: string, @Query() q: Record<string, any>) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        try {
+            const csv = await this.settlements.exportCsv(kind as ExportKind, { ...this.invoiceFilters(q || {}), ...this.settlementFilters(q || {}), status: q?.status || undefined });
+            res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+            res.setHeader('Content-Disposition', `attachment; filename="business-credit-${kind}-${new Date().toISOString().slice(0, 10)}.csv"`);
+            res.send(csv);
+        } catch (e) { sendError(res, e); }
+    }
+
+    // ── Stripe webhook (public) ─────────────────────────────────────
+    /** Must be paired with `businessCreditRawBodyMiddlewareRegistration` — without the raw body every signature check fails. */
+    @Post('stripe-webhook')
+    async webhook(@Headers('stripe-signature') signature: string | undefined, @Req() req: Request, @Res() res: Response) {
+        const r = req as RequestWithRawBody;
+        const raw: Buffer | undefined = Buffer.isBuffer(r.rawBody) ? r.rawBody : (Buffer.isBuffer(r.body) ? r.body : undefined);
+        if (!raw || !raw.length) {
+            Logger.error('Stripe webhook arrived without a raw body — is businessCreditRawBodyMiddlewareRegistration registered?', loggerCtx);
+            res.status(HttpStatus.BAD_REQUEST).send('Raw body unavailable');
+            return;
+        }
+        try {
+            const outcome = await this.settlements.handleStripeWebhook(raw, signature);
+            res.status(200).json(outcome);
+        } catch (e: any) {
+            if (e instanceof SettlementsError && e.status < 500) {
+                res.status(e.status).send(e.message);
+                return;
+            }
+            // Signature passed but handling failed: 5xx so Stripe retries the
+            // delivery — a transient DB error must never lose a payment.
+            Logger.error(`Stripe webhook handling threw: ${e?.message || e}`, loggerCtx, e?.stack);
+            if (!res.headersSent) res.status(HttpStatus.INTERNAL_SERVER_ERROR).send('Error logged — retry');
+        }
+    }
+}

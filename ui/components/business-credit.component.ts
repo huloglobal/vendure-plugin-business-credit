@@ -1,0 +1,2509 @@
+import { Component, OnInit, OnDestroy, ChangeDetectorRef } from '@angular/core';
+import { HttpClient } from '@angular/common/http';
+import { DomSanitizer, SafeHtml } from '@angular/platform-browser';
+import { NotificationService, ModalService, DataService } from '@vendure/admin-ui/core';
+
+/** REST prefix shared with the plugin controllers. */
+const API = '/business-credit';
+
+type Tab = 'overview' | 'accounts' | 'applications' | 'invoices' | 'settlements' | 'settings';
+type Pane = 'summary' | 'invoices' | 'ledger' | 'settle' | 'statement' | 'events';
+
+interface ChannelOpt { id: number | string; code: string; }
+
+const ACCOUNT_STATUSES: Array<{ key: string; label: string }> = [
+    { key: 'pending', label: 'Pending' },
+    { key: 'active', label: 'Active' },
+    { key: 'suspended', label: 'Suspended' },
+    { key: 'closed', label: 'Closed' },
+];
+const INVOICE_STATUSES: Array<{ key: string; label: string }> = [
+    { key: 'open', label: 'Open' },
+    { key: 'part_paid', label: 'Part paid' },
+    { key: 'overdue', label: 'Overdue' },
+    { key: 'paid', label: 'Paid' },
+    { key: 'written_off', label: 'Written off' },
+    { key: 'void', label: 'Void' },
+];
+const SETTLEMENT_METHODS: Array<{ key: string; label: string }> = [
+    { key: 'bank_transfer', label: 'Bank transfer' },
+    { key: 'card', label: 'Card' },
+    { key: 'direct_debit', label: 'Direct debit' },
+    { key: 'cheque', label: 'Cheque' },
+    { key: 'cash', label: 'Cash' },
+    { key: 'credit_note', label: 'Credit note' },
+    { key: 'write_off', label: 'Write-off' },
+    { key: 'other', label: 'Other' },
+];
+const EMAIL_KINDS: Array<{ key: string; label: string; premium: boolean }> = [
+    { key: 'reminder_before', label: 'Reminder — before due', premium: true },
+    { key: 'reminder_due', label: 'Reminder — due today', premium: true },
+    { key: 'reminder_overdue', label: 'Reminder — overdue', premium: true },
+    { key: 'suspended', label: 'Account suspended', premium: true },
+    { key: 'statement', label: 'Monthly statement', premium: true },
+    { key: 'application_received', label: 'Application received', premium: false },
+    { key: 'application_approved', label: 'Application approved', premium: false },
+    { key: 'application_rejected', label: 'Application rejected', premium: false },
+    { key: 'invoice_issued', label: 'Invoice issued', premium: false },
+];
+const AGING_BUCKETS: Array<{ key: string; label: string }> = [
+    { key: 'current', label: 'Not yet due' },
+    { key: 'd1_30', label: '1–30 days' },
+    { key: 'd31_60', label: '31–60 days' },
+    { key: 'd61_90', label: '61–90 days' },
+    { key: 'd90plus', label: '90+ days' },
+];
+
+@Component({
+    selector: 'hulo-business-credit',
+    standalone: false,
+    template: `
+        <!-- ── HULO brand hero ─────────────────────────────────────── -->
+        <vdr-page-block>
+            <div class="hulo-hero">
+                <div class="hulo-hero-logo" aria-hidden="true">
+                    <svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+                        <rect width="64" height="64" rx="14" fill="#0f1419"/>
+                        <path d="M15 12 H41 L49 20 V52 H15 Z" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linejoin="round"/>
+                        <path d="M41 12 V20 H49" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linejoin="round"/>
+                        <path d="M21 27 H37" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" opacity="0.55"/>
+                        <path d="M21 33 H43" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" opacity="0.55"/>
+                        <path d="M21 39 H33" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" opacity="0.55"/>
+                        <circle cx="45" cy="44" r="11.5" fill="#0f1419" stroke="#f59e0b" stroke-width="2.6"/>
+                        <path d="M39.5 48 L44 43.5 L46.5 46 L51 40.5" fill="none" stroke="#f59e0b" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+                        <path d="M47.5 40.5 H51 V44" fill="none" stroke="#f59e0b" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                </div>
+                <div class="hulo-hero-text">
+                    <h2 class="hulo-hero-title">Business credit</h2>
+                    <p class="hulo-hero-sub">Trade credit for B2B customers: credit applications and approvals, per-customer limits with temporary increases and a full audit trail, Pay-on-Account invoices with net terms, settlements with automatic allocation, statements with aging, reminders, late fees and auto-suspend.</p>
+                </div>
+                <div class="hulo-hero-actions">
+                    <button class="gbtn gbtn-hero" (click)="helpOpen = !helpOpen" [attr.aria-expanded]="helpOpen">
+                        <clr-icon shape="help"></clr-icon> Help
+                    </button>
+                    <button class="gbtn gbtn-hero" (click)="reloadAll()" [disabled]="loading">
+                        <clr-icon shape="refresh"></clr-icon> Refresh
+                    </button>
+                </div>
+            </div>
+        </vdr-page-block>
+
+        <vdr-page-block *ngIf="helpOpen">
+            <div class="hulo-help-drawer">
+                <div class="hulo-help-grid">
+                    <div class="hulo-help-card">
+                        <div class="hulo-help-num">1</div>
+                        <h4>Open an account</h4>
+                        <p>Approve a storefront application or create an account for an existing customer. Each account has a credit limit, payment terms and an optional purchase-order requirement. Temporary limit increases expire on their own.</p>
+                    </div>
+                    <div class="hulo-help-card">
+                        <div class="hulo-help-num">2</div>
+                        <h4>Pay on Account</h4>
+                        <p>Add a payment method with the <code class="mono">business-credit</code> handler and the <code class="mono">business-credit-eligibility</code> checker. Eligible customers place orders on account; each order becomes an invoice with a due date and appears here.</p>
+                    </div>
+                    <div class="hulo-help-card">
+                        <div class="hulo-help-num">3</div>
+                        <h4>Settle and chase</h4>
+                        <p>Record bank transfers, cheques or credit notes against invoices (oldest first, or per invoice). Card pay links settle through Stripe automatically. The daily run marks overdue invoices, sends reminders, applies late fees and suspends accounts that stop paying.</p>
+                    </div>
+                </div>
+                <div class="hulo-help-links">
+                    <a href="https://huloglobal.com/vendure-plugins/business-credit/docs/" target="_blank">Full docs ↗</a>
+                    <a href="https://huloglobal.com/vendure-plugins/business-credit/" target="_blank">Plugin page ↗</a>
+                    <a href="mailto:support@huloglobal.com">Email support</a>
+                </div>
+            </div>
+        </vdr-page-block>
+
+        <!-- ── Licence & billing ───────────────────────────────────── -->
+        <vdr-page-block *ngIf="meta && meta.licensed">
+            <div class="update-banner" style="margin-top:8px">
+                <div><strong>✅ Licensed</strong> — {{ licenceLabel() }}</div>
+                <div class="actions eval-actions">
+                    <ng-container *ngIf="meta.licence && !meta.licence.master && meta.licence.plan !== 'lifetime'">
+                        <button class="gbtn gbtn-outline gbtn-sm" (click)="openPortal()" [disabled]="portalOpening">{{ portalOpening ? 'Opening…' : 'Manage billing ↗' }}</button>
+                        <button class="gbtn gbtn-primary gbtn-sm" (click)="buyLifetime()" [disabled]="buying">{{ buying ? 'Opening checkout…' : 'Upgrade to lifetime →' }}</button>
+                    </ng-container>
+                    <span *ngIf="claim?.state === 'pending'" style="font-size:12.5px;font-weight:600">⏳ Waiting for checkout to finish — the licence installs itself. <a (click)="checkClaim(true)" style="cursor:pointer;text-decoration:underline">Check now</a></span>
+                    <a href="https://huloglobal.com/vendure-plugins/business-credit/" target="_blank" class="gbtn gbtn-outline gbtn-sm">Details ↗</a>
+                </div>
+            </div>
+        </vdr-page-block>
+        <vdr-page-block *ngIf="meta && !meta.licensed">
+            <div class="update-banner major" *ngIf="meta.tier === 'trial'">
+                <div>
+                    <strong>⏳ Full-featured evaluation</strong> —
+                    <ng-container *ngIf="meta.eval?.daysRemaining != null; else evalNoClock">
+                        <strong>{{ meta.eval.daysRemaining }} day{{ meta.eval.daysRemaining === 1 ? '' : 's' }} left</strong> with everything enabled — card pay links, reminders and dunning, late fees, auto-suspend, statement emails, CSV exports and storefront applications included.
+                    </ng-container>
+                    <ng-template #evalNoClock>everything is enabled — card pay links, reminders and dunning, late fees, auto-suspend, statement emails, CSV exports and storefront applications included.</ng-template>
+                    Afterwards the plugin drops to the free tier.
+                </div>
+                <div class="actions eval-actions">
+                    <select [(ngModel)]="buyPlan" [disabled]="buying" class="plan-select"><option value="monthly">Monthly · 14-day free trial</option><option value="annual">Annual · 14-day free trial, 2 months free</option><option value="lifetime">Lifetime · one-off</option></select>
+                    <button class="gbtn gbtn-primary gbtn-sm" (click)="buyLicence()" [disabled]="buying">{{ buying ? 'Opening checkout…' : (buyPlan === 'lifetime' ? 'Buy lifetime →' : 'Start 14-day free trial →') }}</button>
+                    <span *ngIf="claim?.state === 'pending'" style="font-size:12.5px;font-weight:600">⏳ Waiting for checkout to finish — the licence installs itself. <a (click)="checkClaim(true)" style="cursor:pointer;text-decoration:underline">Check now</a></span>
+                    <a href="https://huloglobal.com/vendure-plugins/business-credit/" target="_blank" class="gbtn gbtn-outline gbtn-sm">Details ↗</a>
+                </div>
+            </div>
+            <div class="update-banner major" *ngIf="meta.tier !== 'trial'">
+                <div>
+                    <strong>🔓 Free tier</strong> — accounts, limits and the audit trail, the Pay-on-Account method, invoices, manual settlements with allocation, the ledger and statements stay active. Card pay links, reminders and dunning emails, late fees, auto-suspend, statement emails, CSV exports and storefront credit applications need a licence.
+                    Start your <strong>14-day free trial</strong> below (card required, nothing charged until day 15, cancel any time) or buy a lifetime licence.
+                </div>
+                <div class="actions">
+                    <select [(ngModel)]="buyPlan" [disabled]="buying" class="plan-select"><option value="monthly">Monthly</option><option value="annual">Annual (2 months free)</option><option value="lifetime">Lifetime</option></select>
+                    <button class="gbtn gbtn-primary gbtn-sm" (click)="buyLicence()" [disabled]="buying">{{ buying ? 'Opening checkout…' : 'Buy licence →' }}</button>
+                    <span *ngIf="claim?.state === 'pending'" style="font-size:12.5px;font-weight:600">⏳ Waiting for checkout to finish — the licence installs itself. <a (click)="checkClaim(true)" style="cursor:pointer;text-decoration:underline">Check now</a></span>
+                    <a href="https://huloglobal.com/vendure-plugins/business-credit/" target="_blank" class="gbtn gbtn-outline gbtn-sm">Details ↗</a>
+                </div>
+            </div>
+            <div class="update-banner" style="margin-top:8px">
+                <div><strong>🔑 Already have a licence key?</strong> Paste it from your purchase email to activate instantly — no .env edit, no redeploy.</div>
+                <div class="actions eval-actions">
+                    <input class="eval-email" style="min-width:280px" type="text" placeholder="eyJhbGciOi…" [(ngModel)]="licenceKeyInput" [disabled]="activating">
+                    <button class="gbtn gbtn-primary gbtn-sm" (click)="activateLicence()" [disabled]="activating || !licenceKeyInput">{{ activating ? 'Verifying…' : 'Activate' }}</button>
+                </div>
+            </div>
+        </vdr-page-block>
+        <vdr-page-block *ngIf="updateAvailable()">
+            <div class="update-banner">
+                <div>
+                    <strong>📦 Update available</strong>
+                    <!--email_off-->{{ meta.name }} {{ meta.version }} → <strong>{{ meta.update.latest }}</strong><!--/email_off-->
+                    <span *ngIf="updateMessage" class="small muted"> — {{ updateMessage }}</span>
+                </div>
+                <div class="actions">
+                    <button class="gbtn gbtn-primary gbtn-sm" (click)="runUpdate()" [disabled]="updating">{{ updating ? 'Updating…' : 'Update now' }}</button>
+                    <a href="https://huloglobal.com/vendure-plugins/business-credit/changelog/" target="_blank" class="gbtn gbtn-outline gbtn-sm">What&rsquo;s new ↗</a>
+                    <button class="gbtn gbtn-outline gbtn-sm" (click)="meta.update = null">Dismiss</button>
+                </div>
+            </div>
+        </vdr-page-block>
+
+        <!-- ── Top bar: status sentence + tabs ─────────────────────── -->
+        <vdr-page-block>
+            <div class="card top-bar">
+                <div class="card-block">
+                    <div class="row-between">
+                        <p class="status-sentence" style="flex:1 1 320px" [class.status-off]="premiumLocked" [class.status-danger]="!premiumLocked && attentionCount() > 0">{{ statusSentence() }}</p>
+                        <div class="picker" style="margin:0" *ngIf="channels.length > 1">
+                            <span class="lbl">Channel</span>
+                            <select class="form-select" [(ngModel)]="channelId" (ngModelChange)="setChannel()">
+                                <option [ngValue]="null">All channels</option>
+                                <option *ngFor="let c of channels" [ngValue]="c.id">{{ c.code }}</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="tabs" role="tablist" aria-label="Business credit sections">
+                        <button class="tab" role="tab" [attr.aria-selected]="tab === 'overview'" [class.active]="tab === 'overview'" (click)="go('overview')">Overview</button>
+                        <button class="tab" role="tab" [attr.aria-selected]="tab === 'accounts'" [class.active]="tab === 'accounts'" (click)="go('accounts')">
+                            Accounts<span class="tab-count" *ngIf="kpiNum('accountsActive')">{{ kpiNum('accountsActive') }}</span>
+                        </button>
+                        <button class="tab" role="tab" [attr.aria-selected]="tab === 'applications'" [class.active]="tab === 'applications'" (click)="go('applications')">
+                            Applications<span class="tab-count" *ngIf="pendingApplications()">{{ pendingApplications() }}</span>
+                        </button>
+                        <button class="tab" role="tab" [attr.aria-selected]="tab === 'invoices'" [class.active]="tab === 'invoices'" (click)="go('invoices')">
+                            Invoices<span class="tab-count" *ngIf="kpiNum('invoicesOverdue')">{{ kpiNum('invoicesOverdue') }}</span>
+                        </button>
+                        <button class="tab" role="tab" [attr.aria-selected]="tab === 'settlements'" [class.active]="tab === 'settlements'" (click)="go('settlements')">Settlements</button>
+                        <button class="tab" role="tab" [attr.aria-selected]="tab === 'settings'" [class.active]="tab === 'settings'" (click)="go('settings')">Settings</button>
+                    </div>
+                </div>
+            </div>
+        </vdr-page-block>
+
+        <!-- ============================================================ OVERVIEW -->
+        <ng-container *ngIf="tab === 'overview'">
+            <vdr-page-block>
+                <div class="kpi-row">
+                    <div class="kpi">
+                        <div class="kpi-label">Total exposure</div>
+                        <div class="kpi-num">{{ fmt(kpiNum('totalExposureMinor'), dashCurrency()) }}</div>
+                        <div class="kpi-sub">{{ kpiNum('accountsActive') }} active account{{ kpiNum('accountsActive') === 1 ? '' : 's' }}</div>
+                    </div>
+                    <div class="kpi" [class.kpi-alert]="kpiNum('totalOverdueMinor') > 0">
+                        <div class="kpi-label">Overdue</div>
+                        <div class="kpi-num">{{ fmt(kpiNum('totalOverdueMinor'), dashCurrency()) }}</div>
+                        <div class="kpi-sub"><a href="javascript:void(0)" (click)="goOverdue()">see overdue invoices →</a></div>
+                    </div>
+                    <div class="kpi">
+                        <div class="kpi-label">Credit held</div>
+                        <div class="kpi-num">{{ fmt(kpiNum('creditBalanceMinor'), dashCurrency()) }}</div>
+                        <div class="kpi-sub">unallocated settlements</div>
+                    </div>
+                    <div class="kpi">
+                        <div class="kpi-label">Due in 7 days</div>
+                        <div class="kpi-num">{{ fmt(kpiNum('dueIn7DaysMinor'), dashCurrency()) }}</div>
+                        <div class="kpi-sub">{{ kpiNum('dueIn7DaysCount') }} invoice{{ kpiNum('dueIn7DaysCount') === 1 ? '' : 's' }}</div>
+                    </div>
+                    <div class="kpi" [class.kpi-alert]="pendingApplications() > 0">
+                        <div class="kpi-label">Applications</div>
+                        <div class="kpi-num">{{ pendingApplications() }}</div>
+                        <div class="kpi-sub"><a href="javascript:void(0)" (click)="go('applications')">waiting for a decision →</a></div>
+                    </div>
+                </div>
+            </vdr-page-block>
+
+            <vdr-page-block>
+                <div class="two-col">
+                    <div class="card">
+                        <div class="card-block">
+                            <h3 class="step-title">Aging <small>open balance by days past due</small></h3>
+                            <table class="table" *ngIf="agingRows().length; else noAging">
+                                <tbody>
+                                    <tr *ngFor="let a of agingRows()">
+                                        <td class="nowrap" style="width:120px">{{ a.label }}</td>
+                                        <td><span class="mini-track"><span class="mini-fill" [class.mini-fill-bad]="a.key === 'd61_90' || a.key === 'd90plus'" [style.width.%]="a.pct"></span></span></td>
+                                        <td class="num-col">{{ fmt(a.minor, dashCurrency()) }}</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                            <ng-template #noAging><p class="hint" *ngIf="!dashLoading">No open invoices yet.</p></ng-template>
+                            <div class="subsection-title">Accounts by status</div>
+                            <div class="chip-row">
+                                <span class="level-pill" *ngFor="let s of accountStatuses" [ngClass]="statusClass(s.key)">{{ s.label }} · {{ kpiNum('accounts.' + s.key) }}</span>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="card">
+                        <div class="card-block">
+                            <h3 class="step-title">Top exposures</h3>
+                            <table class="table" *ngIf="topExposures().length; else noTop">
+                                <thead><tr><th>Account</th><th>Status</th><th class="num-col">Exposure</th><th class="num-col">Limit</th><th class="num-col">Overdue</th></tr></thead>
+                                <tbody>
+                                    <tr *ngFor="let t of topExposures()">
+                                        <td><a href="javascript:void(0)" (click)="openAccount(t.accountId || t.id)">{{ accountLabel(t) }}</a><div class="small muted" *ngIf="(t.customerEmail || t.emailAddress)">{{ (t.customerEmail || t.emailAddress) }}</div></td>
+                                        <td><span class="level-pill" [ngClass]="statusClass(t.status)">{{ t.status || '—' }}</span></td>
+                                        <td class="num-col">{{ fmt(t.exposureMinor, t.currencyCode || dashCurrency()) }}</td>
+                                        <td class="num-col">{{ fmt(t.creditLimitMinor, t.currencyCode || dashCurrency()) }}</td>
+                                        <td class="num-col" [class.exp-soon]="num(t.overdueMinor) > 0">{{ fmt(t.overdueMinor, t.currencyCode || dashCurrency()) }}</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                            <ng-template #noTop><p class="hint" *ngIf="!dashLoading">No accounts carry a balance.</p></ng-template>
+                            <div class="subsection-title">What is active</div>
+                            <ul class="feature-list">
+                                <li><span class="status-dot on"></span> Accounts, limits with temporary increases, audit trail</li>
+                                <li><span class="status-dot on"></span> Pay-on-Account payment method + eligibility checker, invoices with net terms</li>
+                                <li><span class="status-dot on"></span> Manual settlements with automatic allocation, ledger, statements</li>
+                                <li><span class="status-dot" [class.on]="!premiumLocked"></span> Card pay links via Stripe <span class="mini-chip" *ngIf="premiumLocked">licence required</span></li>
+                                <li><span class="status-dot" [class.on]="!premiumLocked"></span> Reminders and dunning emails, late fees, auto-suspend, statement emails <span class="mini-chip" *ngIf="premiumLocked">licence required</span></li>
+                                <li><span class="status-dot" [class.on]="!premiumLocked"></span> CSV exports, storefront credit applications <span class="mini-chip" *ngIf="premiumLocked">licence required</span></li>
+                            </ul>
+                        </div>
+                    </div>
+                </div>
+            </vdr-page-block>
+        </ng-container>
+
+        <!-- ============================================================ ACCOUNTS -->
+        <ng-container *ngIf="tab === 'accounts'">
+            <vdr-page-block *ngIf="!selectedId">
+                <div class="card">
+                    <div class="card-block">
+                        <div class="row-between">
+                            <h3 class="step-title">Credit accounts</h3>
+                            <div class="picker" style="margin:0">
+                                <input class="form-input" style="min-width:220px" type="text" placeholder="Search company, name, email, ref…" [(ngModel)]="accountSearch" (keyup.enter)="loadAccounts(true)">
+                                <select class="form-select" [(ngModel)]="accountStatus" (ngModelChange)="loadAccounts(true)">
+                                    <option value="">All statuses</option>
+                                    <option *ngFor="let s of accountStatuses" [value]="s.key">{{ s.label }}</option>
+                                </select>
+                                <label class="check-inline"><input type="checkbox" [(ngModel)]="accountOverdueOnly" (ngModelChange)="loadAccounts(true)"> Overdue only</label>
+                                <button class="gbtn gbtn-outline gbtn-sm" (click)="loadAccounts(true)" [disabled]="accountsLoading">{{ accountsLoading ? 'Loading…' : 'Search' }}</button>
+                                <button class="gbtn gbtn-primary gbtn-sm" (click)="newAccountOpen = !newAccountOpen">{{ newAccountOpen ? 'Close' : 'New account' }}</button>
+                            </div>
+                        </div>
+
+                        <div class="inline-form" *ngIf="newAccountOpen">
+                            <h4 class="inline-form-title">Open an account for an existing customer</h4>
+                            <div class="form-grid">
+                                <div class="form-row wide" style="position:relative">
+                                    <label>Customer</label>
+                                    <input class="form-input" type="text" placeholder="Type a name or email…" [(ngModel)]="custQuery" (ngModelChange)="searchCustomers()">
+                                    <div class="dropdown" *ngIf="custResults.length">
+                                        <button type="button" class="dropdown-item" *ngFor="let c of custResults" (click)="pickCustomer(c)" [disabled]="c.hasAccount">
+                                            {{ c.name || (c.firstName + ' ' + c.lastName) }} <span class="muted small">{{ c.email || c.emailAddress }}</span> <span class="mini-chip" *ngIf="c.hasAccount">has account</span>
+                                        </button>
+                                    </div>
+                                    <div class="hint" *ngIf="newAccount.customerId">Selected: <strong>{{ newAccount.customerLabel }}</strong> (#{{ newAccount.customerId }})</div>
+                                </div>
+                                <div class="form-row"><label>Credit limit ({{ cfgCurrency() }})</label><input class="form-input" type="number" step="0.01" min="0" [(ngModel)]="newAccount.creditLimit"></div>
+                                <div class="form-row"><label>Terms (days)</label><input class="form-input" type="number" min="0" [(ngModel)]="newAccount.termsDays"></div>
+                                <div class="form-row"><label>Company name</label><input class="form-input" type="text" [(ngModel)]="newAccount.companyName"></div>
+                                <div class="form-row"><label>Billing email <small>(optional)</small></label><input class="form-input" type="email" [(ngModel)]="newAccount.billingEmail"></div>
+                                <div class="form-row"><label>Purchase order</label><label class="check-inline"><input type="checkbox" [(ngModel)]="newAccount.requirePurchaseOrder"> Required on every order</label></div>
+                            </div>
+                            <div class="picker">
+                                <button class="gbtn gbtn-primary" (click)="createAccount()" [disabled]="busyKey === 'account:create' || !newAccount.customerId">{{ busyKey === 'account:create' ? 'Creating…' : 'Create account' }}</button>
+                                <button class="gbtn gbtn-ghost" (click)="newAccountOpen = false">Cancel</button>
+                            </div>
+                        </div>
+
+                        <table class="table" *ngIf="accounts.length; else noAccounts">
+                            <thead>
+                                <tr><th>Account</th><th>Customer</th><th>Status</th><th class="num-col">Limit</th><th class="num-col">Exposure</th><th class="num-col">Available</th><th class="num-col">Overdue</th><th>Terms</th><th></th></tr>
+                            </thead>
+                            <tbody>
+                                <tr *ngFor="let a of accounts">
+                                    <td><a href="javascript:void(0)" (click)="openAccount(a.id)">{{ a.companyName || a.accountRef || ('#' + a.id) }}</a><div class="small muted mono" *ngIf="a.accountRef && a.companyName">{{ a.accountRef }}</div></td>
+                                    <td>{{ customerName(a) }}<div class="small muted" *ngIf="a.emailAddress">{{ a.emailAddress }}</div></td>
+                                    <td><span class="level-pill" [ngClass]="statusClass(a.status)">{{ a.status }}</span><div class="small muted" *ngIf="a.status === 'suspended' && a.holdReason">{{ a.holdReason }}</div></td>
+                                    <td class="num-col">{{ fmt(a.creditLimitMinor, a.currencyCode) }}<div class="small muted" *ngIf="tempActive(a)">temp {{ fmt(a.tempLimitMinor, a.currencyCode) }}</div></td>
+                                    <td class="num-col">{{ fmt(a.exposureMinor, a.currencyCode) }}</td>
+                                    <td class="num-col">{{ fmt(a.availableMinor, a.currencyCode) }}</td>
+                                    <td class="num-col" [class.exp-soon]="num(a.overdueMinor) > 0">{{ num(a.overdueMinor) > 0 ? fmt(a.overdueMinor, a.currencyCode) : '—' }}<div class="small" *ngIf="num(a.oldestOverdueDays) > 0">{{ a.oldestOverdueDays }} days</div></td>
+                                    <td class="nowrap">Net {{ a.termsDays }}<span class="mini-chip" *ngIf="a.requirePurchaseOrder">PO</span></td>
+                                    <td><div class="case-actions"><button class="gbtn gbtn-outline gbtn-sm" (click)="openAccount(a.id)">Open</button></div></td>
+                                </tr>
+                            </tbody>
+                        </table>
+                        <ng-template #noAccounts><p class="hint" *ngIf="!accountsLoading">No accounts match. Approve an application or create an account for a customer.</p></ng-template>
+                        <div class="pager" *ngIf="accounts.length || accountPage > 1">
+                            <button class="gbtn gbtn-ghost gbtn-sm" (click)="accountPage = accountPage - 1; loadAccounts(false)" [disabled]="accountPage <= 1 || accountsLoading">← Previous</button>
+                            <span class="small muted">Page {{ accountPage }}<span *ngIf="accountsTotal"> · {{ accountsTotal }} total</span></span>
+                            <button class="gbtn gbtn-ghost gbtn-sm" (click)="accountPage = accountPage + 1; loadAccounts(false)" [disabled]="!hasMore(accounts.length, accountPage, accountsTotal) || accountsLoading">Next →</button>
+                        </div>
+                    </div>
+                </div>
+            </vdr-page-block>
+
+            <!-- Account detail -->
+            <ng-container *ngIf="selectedId">
+                <vdr-page-block>
+                    <div class="card">
+                        <div class="card-block">
+                            <div class="row-between">
+                                <div>
+                                    <button class="gbtn gbtn-ghost gbtn-sm" (click)="closeDetail()">← All accounts</button>
+                                </div>
+                                <div class="picker" style="margin:0">
+                                    <a *ngIf="acct()?.customerId" [routerLink]="['/customer/customers', acct().customerId]" class="gbtn gbtn-outline gbtn-sm">Customer record ↗</a>
+                                    <button class="gbtn gbtn-outline gbtn-sm" (click)="loadDetail()" [disabled]="detailLoading">{{ detailLoading ? 'Loading…' : 'Refresh' }}</button>
+                                </div>
+                            </div>
+                            <ng-container *ngIf="acct(); else detailEmpty">
+                                <div class="detail-head">
+                                    <div>
+                                        <h3 class="step-title" style="font-size:18px">{{ acct().companyName || accountLabel(acct()) }} <span class="level-pill" [ngClass]="statusClass(acct().status)">{{ acct().status }}</span></h3>
+                                        <div class="small muted">
+                                            {{ customerName(acct()) }} · {{ acct().emailAddress || acct().billingEmail || '' }}
+                                            <span *ngIf="acct().accountRef"> · ref <span class="mono">{{ acct().accountRef }}</span></span>
+                                            · Net {{ acct().termsDays }}<span *ngIf="num(acct().graceDays) > 0"> (+{{ acct().graceDays }} grace)</span>
+                                            <span *ngIf="acct().requirePurchaseOrder"> · PO required</span>
+                                        </div>
+                                        <div class="small warn-inline" *ngIf="acct().status === 'suspended' && acct().holdReason">On hold: {{ acct().holdReason }}</div>
+                                    </div>
+                                </div>
+                                <div class="gauge-wrap">
+                                    <div class="gauge-labels">
+                                        <span><strong>{{ fmt(avail().exposureMinor, acct().currencyCode) }}</strong> used of <strong>{{ fmt(avail().effectiveLimitMinor, acct().currencyCode) }}</strong><span *ngIf="tempActive(acct())" class="mini-chip">temporary limit until {{ acct().tempLimitExpiresAt | date: 'd MMM y' }}</span></span>
+                                        <span><strong>{{ fmt(avail().availableMinor, acct().currencyCode) }}</strong> available<span *ngIf="num(avail().creditBalanceMinor) > 0"> · {{ fmt(avail().creditBalanceMinor, acct().currencyCode) }} credit held</span></span>
+                                    </div>
+                                    <div class="gauge"><div class="gauge-fill" [class.gauge-warn]="usedPct() >= 80" [class.gauge-bad]="usedPct() >= 100" [style.width.%]="usedPct()"></div></div>
+                                    <div class="gauge-labels small muted">
+                                        <span>{{ usedPct() | number: '1.0-0' }}% of limit</span>
+                                        <span [class.exp-soon]="num(avail().overdueMinor) > 0">{{ num(avail().overdueMinor) > 0 ? fmt(avail().overdueMinor, acct().currencyCode) + ' overdue · oldest ' + avail().oldestOverdueDays + ' days' : 'Nothing overdue' }}</span>
+                                    </div>
+                                </div>
+                                <div class="tabs" role="tablist" aria-label="Account sections" style="border-top:0;padding-top:4px;margin-top:8px">
+                                    <button class="tab" role="tab" *ngFor="let p of panes" [attr.aria-selected]="pane === p.key" [class.active]="pane === p.key" (click)="setPane(p.key)">{{ p.label }}</button>
+                                </div>
+                            </ng-container>
+                            <ng-template #detailEmpty><p class="hint" *ngIf="!detailLoading">This account could not be loaded.</p></ng-template>
+                        </div>
+                    </div>
+                </vdr-page-block>
+
+                <!-- ── Summary pane: edit, status, limit -->
+                <vdr-page-block *ngIf="acct() && pane === 'summary'">
+                    <div class="two-col">
+                        <div class="card">
+                            <div class="card-block">
+                                <h3 class="step-title">Account details</h3>
+                                <div class="form-grid">
+                                    <div class="form-row"><label>Company name</label><input class="form-input" type="text" [(ngModel)]="editForm.companyName"></div>
+                                    <div class="form-row"><label>Company number</label><input class="form-input" type="text" [(ngModel)]="editForm.companyNumber"></div>
+                                    <div class="form-row"><label>VAT number</label><input class="form-input" type="text" [(ngModel)]="editForm.vatNumber"></div>
+                                    <div class="form-row"><label>Billing email <small>(statements and reminders; blank = customer email)</small></label><input class="form-input" type="email" [(ngModel)]="editForm.billingEmail"></div>
+                                    <div class="form-row"><label>Payment terms (days)</label><input class="form-input" type="number" min="0" [(ngModel)]="editForm.termsDays"></div>
+                                    <div class="form-row"><label>Grace days <small>(before marking overdue)</small></label><input class="form-input" type="number" min="0" [(ngModel)]="editForm.graceDays"></div>
+                                    <div class="form-row"><label>Purchase order</label><label class="check-inline"><input type="checkbox" [(ngModel)]="editForm.requirePurchaseOrder"> Required on every order</label></div>
+                                    <div class="form-row wide"><label>Internal notes</label><textarea class="form-input" rows="3" [(ngModel)]="editForm.notes"></textarea></div>
+                                </div>
+                                <div class="picker">
+                                    <button class="gbtn gbtn-primary" (click)="saveAccount()" [disabled]="busyKey === 'account:save'">{{ busyKey === 'account:save' ? 'Saving…' : 'Save details' }}</button>
+                                </div>
+                                <div class="subsection-title">Status</div>
+                                <div class="form-row"><label>Reason <small>(recorded in the audit trail)</small></label><input class="form-input" type="text" [(ngModel)]="statusReason" placeholder="e.g. 45 days overdue, awaiting payment plan"></div>
+                                <div class="picker">
+                                    <button class="gbtn gbtn-danger gbtn-sm" *ngIf="acct().status === 'active' || acct().status === 'pending'" (click)="setStatus('suspended')" [disabled]="!!busyKey">Suspend</button>
+                                    <button class="gbtn gbtn-primary gbtn-sm" *ngIf="acct().status === 'suspended' || acct().status === 'pending' || acct().status === 'closed'" (click)="setStatus('active')" [disabled]="!!busyKey">{{ acct().status === 'suspended' ? 'Reactivate' : 'Activate' }}</button>
+                                    <button class="gbtn gbtn-outline gbtn-sm" *ngIf="acct().status !== 'closed'" (click)="setStatus('closed')" [disabled]="!!busyKey || num(avail().exposureMinor) > 0" [title]="num(avail().exposureMinor) > 0 ? 'Settle all invoices before closing' : ''">Close account</button>
+                                </div>
+                                <p class="hint" *ngIf="num(avail().exposureMinor) > 0">An account can only be closed once every invoice is settled.</p>
+                            </div>
+                        </div>
+                        <div class="card">
+                            <div class="card-block">
+                                <h3 class="step-title">Adjust credit limit</h3>
+                                <div class="form-grid">
+                                    <div class="form-row"><label>New limit ({{ acct().currencyCode }})</label><input class="form-input" type="number" step="0.01" min="0" [(ngModel)]="limitForm.newLimit"></div>
+                                    <div class="form-row"><label>Kind</label>
+                                        <select class="form-select" [(ngModel)]="limitForm.kind">
+                                            <option value="permanent">Permanent</option>
+                                            <option value="temporary">Temporary (expires)</option>
+                                        </select>
+                                    </div>
+                                    <div class="form-row" *ngIf="limitForm.kind === 'temporary'"><label>Expires</label><input class="form-input" type="date" [(ngModel)]="limitForm.expiresAt"></div>
+                                    <div class="form-row wide"><label>Reason</label><input class="form-input" type="text" [(ngModel)]="limitForm.reason" placeholder="e.g. seasonal order, trade references checked"></div>
+                                </div>
+                                <div class="picker">
+                                    <button class="gbtn gbtn-primary" (click)="submitLimit()" [disabled]="busyKey === 'account:limit' || limitForm.newLimit === '' || (limitForm.kind === 'temporary' && !limitForm.expiresAt)">{{ busyKey === 'account:limit' ? 'Saving…' : 'Apply limit' }}</button>
+                                </div>
+                                <div class="subsection-title">Limit history</div>
+                                <table class="table" *ngIf="limitHistory.length; else noLimitHistory">
+                                    <thead><tr><th>When</th><th>Change</th><th>Kind</th><th>Reason</th><th>By</th></tr></thead>
+                                    <tbody>
+                                        <tr *ngFor="let l of limitHistory">
+                                            <td class="nowrap">{{ l.createdAt | date: 'd MMM y, HH:mm' }}</td>
+                                            <td class="nowrap">{{ fmt(l.oldLimitMinor, acct().currencyCode) }} → <strong>{{ fmt(l.newLimitMinor, acct().currencyCode) }}</strong></td>
+                                            <td><span class="level-pill" [ngClass]="l.kind === 'temporary' ? 'lvl-warn' : (l.kind === 'expired' ? 'lvl-info' : '')">{{ l.kind }}</span><div class="small muted" *ngIf="l.expiresAt">until {{ l.expiresAt | date: 'd MMM y' }}</div></td>
+                                            <td class="detail-cell">{{ l.reason || '—' }}</td>
+                                            <td class="small">{{ l.actorName || '—' }}</td>
+                                        </tr>
+                                    </tbody>
+                                </table>
+                                <ng-template #noLimitHistory><p class="hint">No limit changes recorded.</p></ng-template>
+                            </div>
+                        </div>
+                    </div>
+                </vdr-page-block>
+
+                <!-- ── Invoices pane -->
+                <vdr-page-block *ngIf="acct() && pane === 'invoices'">
+                    <div class="card">
+                        <div class="card-block">
+                            <div class="row-between">
+                                <h3 class="step-title">Invoices</h3>
+                                <div class="picker" style="margin:0">
+                                    <button class="gbtn gbtn-outline gbtn-sm" (click)="exportCsv('invoices', { accountId: selectedId })" [disabled]="busyKey === 'export:invoices'">Export CSV<span class="lock" *ngIf="premiumLocked" title="Needs a licence">🔒</span></button>
+                                    <button class="gbtn gbtn-outline gbtn-sm" (click)="loadAcctInvoices()" [disabled]="acctInvoicesLoading">{{ acctInvoicesLoading ? 'Loading…' : 'Refresh' }}</button>
+                                </div>
+                            </div>
+                            <ng-container *ngTemplateOutlet="invoiceTable; context: { rows: acctInvoices, loading: acctInvoicesLoading, showAccount: false }"></ng-container>
+                        </div>
+                    </div>
+                </vdr-page-block>
+
+                <!-- ── Ledger pane -->
+                <vdr-page-block *ngIf="acct() && pane === 'ledger'">
+                    <div class="card">
+                        <div class="card-block">
+                            <div class="row-between">
+                                <h3 class="step-title">Ledger <small>every debit and credit on the account</small></h3>
+                                <div class="picker" style="margin:0">
+                                    <button class="gbtn gbtn-outline gbtn-sm" (click)="exportCsv('ledger', { accountId: selectedId })" [disabled]="busyKey === 'export:ledger'">Export CSV<span class="lock" *ngIf="premiumLocked" title="Needs a licence">🔒</span></button>
+                                    <button class="gbtn gbtn-outline gbtn-sm" (click)="loadLedger()" [disabled]="ledgerLoading">{{ ledgerLoading ? 'Loading…' : 'Refresh' }}</button>
+                                </div>
+                            </div>
+                            <table class="table" *ngIf="ledger.length; else noLedger">
+                                <thead><tr><th>When</th><th>Kind</th><th>Reference</th><th>Note</th><th class="num-col">Debit</th><th class="num-col">Credit</th><th>By</th></tr></thead>
+                                <tbody>
+                                    <tr *ngFor="let l of ledger">
+                                        <td class="nowrap">{{ l.createdAt | date: 'd MMM y, HH:mm' }}</td>
+                                        <td><span class="level-pill" [ngClass]="ledgerClass(l.kind)">{{ l.kind }}</span></td>
+                                        <td class="mono small">{{ l.reference || (l.invoiceNumber ? l.invoiceNumber : (l.invoiceId ? 'invoice #' + l.invoiceId : '—')) }}</td>
+                                        <td class="detail-cell">{{ l.note || '—' }}</td>
+                                        <td class="num-col">{{ num(l.amountMinor) > 0 ? fmt(l.amountMinor, l.currencyCode || acct().currencyCode) : '' }}</td>
+                                        <td class="num-col">{{ isNeg(l.amountMinor) ? fmt(-num(l.amountMinor), l.currencyCode || acct().currencyCode) : '' }}</td>
+                                        <td class="small">{{ l.actorName || '—' }}</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                            <ng-template #noLedger><p class="hint" *ngIf="!ledgerLoading">No ledger entries yet.</p></ng-template>
+                            <div class="pager" *ngIf="ledger.length || ledgerPage > 1">
+                                <button class="gbtn gbtn-ghost gbtn-sm" (click)="ledgerPage = ledgerPage - 1; loadLedger()" [disabled]="ledgerPage <= 1 || ledgerLoading">← Previous</button>
+                                <span class="small muted">Page {{ ledgerPage }}</span>
+                                <button class="gbtn gbtn-ghost gbtn-sm" (click)="ledgerPage = ledgerPage + 1; loadLedger()" [disabled]="!hasMore(ledger.length, ledgerPage, ledgerTotal) || ledgerLoading">Next →</button>
+                            </div>
+                        </div>
+                    </div>
+                </vdr-page-block>
+
+                <!-- ── Record settlement pane -->
+                <vdr-page-block *ngIf="acct() && pane === 'settle'">
+                    <div class="card">
+                        <div class="card-block">
+                            <h3 class="step-title">Record a settlement</h3>
+                            <p class="hint">Money received outside Stripe — bank transfer, cheque, cash, direct debit — or a credit note. Allocate automatically (oldest invoice first) or choose the invoices yourself. Anything left over is held as credit on the account and applied to the next invoice.</p>
+                            <div class="form-grid">
+                                <div class="form-row"><label>Method</label>
+                                    <select class="form-select" [(ngModel)]="settleForm.method">
+                                        <option *ngFor="let m of settlementMethods" [value]="m.key">{{ m.label }}</option>
+                                    </select>
+                                </div>
+                                <div class="form-row"><label>Amount ({{ acct().currencyCode }})</label><input class="form-input" type="number" step="0.01" min="0" [(ngModel)]="settleForm.amount"></div>
+                                <div class="form-row"><label>Reference <small>(bank reference, cheque number…)</small></label><input class="form-input" type="text" [(ngModel)]="settleForm.reference"></div>
+                                <div class="form-row"><label>Received on</label><input class="form-input" type="date" [(ngModel)]="settleForm.receivedAt"></div>
+                                <div class="form-row wide"><label>Note</label><input class="form-input" type="text" [(ngModel)]="settleForm.note"></div>
+                                <div class="form-row wide"><label>Allocation</label>
+                                    <span class="mode-seg" role="radiogroup" aria-label="Allocation mode">
+                                        <button class="seg" role="radio" [attr.aria-checked]="settleForm.mode === 'auto'" [class.active]="settleForm.mode === 'auto'" (click)="settleForm.mode = 'auto'">Automatic (oldest first)</button>
+                                        <button class="seg" role="radio" [attr.aria-checked]="settleForm.mode === 'explicit'" [class.active]="settleForm.mode === 'explicit'" (click)="settleForm.mode = 'explicit'; loadAcctInvoices()">Choose invoices</button>
+                                    </span>
+                                </div>
+                            </div>
+                            <ng-container *ngIf="settleForm.mode === 'explicit'">
+                                <table class="table" *ngIf="openInvoices().length; else noOpenInv">
+                                    <thead><tr><th>Invoice</th><th>Due</th><th>Status</th><th class="num-col">Balance</th><th class="num-col" style="width:180px">Allocate</th></tr></thead>
+                                    <tbody>
+                                        <tr *ngFor="let inv of openInvoices()">
+                                            <td class="mono">{{ inv.invoiceNumber }}<div class="small muted" *ngIf="inv.orderCode">{{ inv.orderCode }}</div></td>
+                                            <td class="nowrap">{{ inv.dueAt | date: 'd MMM y' }}</td>
+                                            <td><span class="level-pill" [ngClass]="statusClass(inv.status)">{{ invStatusLabel(inv.status) }}</span></td>
+                                            <td class="num-col">{{ fmt(balanceOf(inv), inv.currencyCode) }}</td>
+                                            <td class="num-col"><div class="alloc-cell"><input class="form-input" type="number" step="0.01" min="0" [(ngModel)]="settleAlloc[inv.id]" placeholder="0.00"> <button class="gbtn gbtn-ghost gbtn-sm" type="button" (click)="settleAlloc[inv.id] = major(balanceOf(inv))">full</button></div></td>
+                                        </tr>
+                                    </tbody>
+                                </table>
+                                <ng-template #noOpenInv><p class="hint" *ngIf="!acctInvoicesLoading">No open invoices — the whole amount will be held as credit.</p></ng-template>
+                                <p class="hint">Allocated <strong>{{ fmt(allocTotalMinor(), acct().currencyCode) }}</strong> of {{ fmt(toMinor(settleForm.amount), acct().currencyCode) }}<span *ngIf="allocTotalMinor() > toMinor(settleForm.amount)" class="warn-inline"> — more than the amount received</span><span *ngIf="allocTotalMinor() < toMinor(settleForm.amount)"> — {{ fmt(toMinor(settleForm.amount) - allocTotalMinor(), acct().currencyCode) }} will be held as credit</span></p>
+                            </ng-container>
+                            <div class="picker">
+                                <button class="gbtn gbtn-primary" (click)="submitSettlement()" [disabled]="busyKey === 'settlement:create' || toMinor(settleForm.amount) <= 0 || (settleForm.mode === 'explicit' && allocTotalMinor() > toMinor(settleForm.amount))">{{ busyKey === 'settlement:create' ? 'Recording…' : 'Record settlement' }}</button>
+                            </div>
+                        </div>
+                    </div>
+                </vdr-page-block>
+
+                <!-- ── Statement pane -->
+                <vdr-page-block *ngIf="acct() && pane === 'statement'">
+                    <div class="card">
+                        <div class="card-block">
+                            <div class="row-between">
+                                <h3 class="step-title">Statement</h3>
+                                <div class="picker" style="margin:0">
+                                    <input class="form-input" type="month" [(ngModel)]="statementMonth" (ngModelChange)="loadStatement()">
+                                    <button class="gbtn gbtn-outline gbtn-sm" (click)="loadStatement()" [disabled]="statementLoading">{{ statementLoading ? 'Loading…' : 'Refresh' }}</button>
+                                    <button class="gbtn gbtn-outline gbtn-sm" (click)="openStatementTab()" [disabled]="busyKey === 'statement:open'">{{ busyKey === 'statement:open' ? 'Opening…' : 'Open in new tab ↗' }}</button>
+                                </div>
+                            </div>
+                            <ng-container *ngIf="statement">
+                                <div class="kpi-row" style="margin-bottom:12px">
+                                    <div class="kpi"><div class="kpi-label">Opening balance</div><div class="kpi-num">{{ fmt(statement.openingBalanceMinor, statement.currencyCode || acct().currencyCode) }}</div></div>
+                                    <div class="kpi"><div class="kpi-label">Closing balance</div><div class="kpi-num">{{ fmt(statement.closingBalanceMinor, statement.currencyCode || acct().currencyCode) }}</div></div>
+                                    <div class="kpi"><div class="kpi-label">Open invoices</div><div class="kpi-num">{{ (statement.openInvoices || []).length }}</div></div>
+                                </div>
+                                <table class="table" *ngIf="(statement.lines || []).length; else noLines">
+                                    <thead><tr><th>Date</th><th>Type</th><th>Reference</th><th>Description</th><th class="num-col">Debit</th><th class="num-col">Credit</th><th class="num-col">Balance</th></tr></thead>
+                                    <tbody>
+                                        <tr *ngFor="let ln of statement.lines">
+                                            <td class="nowrap">{{ ln.date | date: 'd MMM y' }}</td>
+                                            <td><span class="level-pill" [ngClass]="ledgerClass(ln.type)">{{ ln.type }}</span></td>
+                                            <td class="mono small">{{ ln.reference || '—' }}</td>
+                                            <td class="detail-cell">{{ ln.description || '—' }}</td>
+                                            <td class="num-col">{{ num(ln.debitMinor) ? fmt(ln.debitMinor, statement.currencyCode || acct().currencyCode) : '' }}</td>
+                                            <td class="num-col">{{ num(ln.creditMinor) ? fmt(ln.creditMinor, statement.currencyCode || acct().currencyCode) : '' }}</td>
+                                            <td class="num-col">{{ fmt(ln.balanceMinor, statement.currencyCode || acct().currencyCode) }}</td>
+                                        </tr>
+                                    </tbody>
+                                </table>
+                                <ng-template #noLines><p class="hint">No activity in this period.</p></ng-template>
+                            </ng-container>
+                            <p class="hint" *ngIf="!statement && !statementLoading">Pick a month to build the statement.</p>
+                            <div class="subsection-title" *ngIf="statementHtml">Customer-facing preview</div>
+                            <iframe class="stmt-frame" *ngIf="statementHtml" [srcdoc]="statementHtml" title="Statement preview"></iframe>
+                        </div>
+                    </div>
+                </vdr-page-block>
+
+                <!-- ── Events pane -->
+                <vdr-page-block *ngIf="acct() && pane === 'events'">
+                    <div class="card">
+                        <div class="card-block">
+                            <div class="row-between">
+                                <h3 class="step-title">Audit trail</h3>
+                                <button class="gbtn gbtn-outline gbtn-sm" (click)="loadAcctEvents()" [disabled]="eventsLoading">{{ eventsLoading ? 'Loading…' : 'Refresh' }}</button>
+                            </div>
+                            <table class="table" *ngIf="acctEvents.length; else noEvents">
+                                <thead><tr><th>When</th><th>Event</th><th>Detail</th><th>By</th></tr></thead>
+                                <tbody>
+                                    <tr *ngFor="let e of acctEvents">
+                                        <td class="nowrap">{{ e.createdAt | date: 'd MMM y, HH:mm' }}</td>
+                                        <td><span class="level-pill" [ngClass]="eventClass(e.type)">{{ e.type }}</span></td>
+                                        <td class="detail-cell mono small">{{ payloadText(e.payload) }}</td>
+                                        <td class="small">{{ e.actorName || '—' }}</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                            <ng-template #noEvents><p class="hint" *ngIf="!eventsLoading">No events recorded.</p></ng-template>
+                        </div>
+                    </div>
+                </vdr-page-block>
+            </ng-container>
+        </ng-container>
+
+        <!-- ============================================================ APPLICATIONS -->
+        <ng-container *ngIf="tab === 'applications'">
+            <vdr-page-block>
+                <div class="card">
+                    <div class="card-block">
+                        <div class="row-between">
+                            <h3 class="step-title">Credit applications</h3>
+                            <div class="picker" style="margin:0">
+                                <span class="mode-seg" role="radiogroup" aria-label="Application status">
+                                    <button class="seg" role="radio" [attr.aria-checked]="appStatus === 'pending'" [class.active]="appStatus === 'pending'" (click)="setAppStatus('pending')">Pending</button>
+                                    <button class="seg" role="radio" [attr.aria-checked]="appStatus === 'approved'" [class.active]="appStatus === 'approved'" (click)="setAppStatus('approved')">Approved</button>
+                                    <button class="seg" role="radio" [attr.aria-checked]="appStatus === 'rejected'" [class.active]="appStatus === 'rejected'" (click)="setAppStatus('rejected')">Rejected</button>
+                                    <button class="seg" role="radio" [attr.aria-checked]="appStatus === ''" [class.active]="appStatus === ''" (click)="setAppStatus('')">All</button>
+                                </span>
+                                <button class="gbtn gbtn-outline gbtn-sm" (click)="loadApplications()" [disabled]="appsLoading">{{ appsLoading ? 'Loading…' : 'Refresh' }}</button>
+                            </div>
+                        </div>
+                        <p class="hint">Applications arrive from the storefront credit form<span *ngIf="premiumLocked" class="warn-inline"> (storefront applications need a licence — on the free tier create accounts directly from the Accounts tab)</span>. Approving one opens the account with the limit and terms you set here; the customer is emailed either way.</p>
+
+                        <div class="inline-form" *ngIf="approveTarget">
+                            <h4 class="inline-form-title">Approve — {{ approveTarget.companyName }} <span class="muted small">({{ approveTarget.email }})</span></h4>
+                            <div class="form-grid">
+                                <div class="form-row"><label>Credit limit ({{ approveTarget.currencyCode || cfgCurrency() }})</label><input class="form-input" type="number" step="0.01" min="0" [(ngModel)]="approveForm.limit"><div class="hint">Requested {{ fmt(approveTarget.requestedLimitMinor, approveTarget.currencyCode) }}</div></div>
+                                <div class="form-row"><label>Terms (days)</label><input class="form-input" type="number" min="0" [(ngModel)]="approveForm.termsDays"><div class="hint">Requested net {{ approveTarget.requestedTermsDays }}</div></div>
+                                <div class="form-row wide"><label>Note to the applicant <small>(optional, included in the approval email)</small></label><input class="form-input" type="text" [(ngModel)]="approveForm.note"></div>
+                            </div>
+                            <div class="picker">
+                                <button class="gbtn gbtn-primary" (click)="submitApprove()" [disabled]="busyKey === 'app:' + approveTarget.id || approveForm.limit === ''">{{ busyKey === 'app:' + approveTarget.id ? 'Approving…' : 'Approve and open account' }}</button>
+                                <button class="gbtn gbtn-ghost" (click)="cancelAppAction()">Cancel</button>
+                            </div>
+                        </div>
+                        <div class="inline-form" *ngIf="rejectTarget">
+                            <h4 class="inline-form-title">Reject — {{ rejectTarget.companyName }} <span class="muted small">({{ rejectTarget.email }})</span></h4>
+                            <div class="form-row wide"><label>Reason <small>(sent to the applicant)</small></label><input class="form-input" type="text" [(ngModel)]="rejectNote" placeholder="e.g. we need two trade references before opening an account"></div>
+                            <div class="picker">
+                                <button class="gbtn gbtn-danger" (click)="submitReject()" [disabled]="busyKey === 'app:' + rejectTarget.id">{{ busyKey === 'app:' + rejectTarget.id ? 'Rejecting…' : 'Reject application' }}</button>
+                                <button class="gbtn gbtn-ghost" (click)="cancelAppAction()">Cancel</button>
+                            </div>
+                        </div>
+
+                        <table class="table" *ngIf="applications.length; else noApps">
+                            <thead><tr><th>Received</th><th>Company</th><th>Contact</th><th class="num-col">Requested</th><th>Trading since</th><th>Status</th><th></th></tr></thead>
+                            <tbody>
+                                <tr *ngFor="let a of applications">
+                                    <td class="nowrap">{{ a.createdAt | date: 'd MMM y' }}</td>
+                                    <td>{{ a.companyName }}<div class="small muted" *ngIf="a.companyNumber || a.vatNumber">{{ a.companyNumber ? 'Co. ' + a.companyNumber : '' }}{{ a.companyNumber && a.vatNumber ? ' · ' : '' }}{{ a.vatNumber ? 'VAT ' + a.vatNumber : '' }}</div><div class="small muted" *ngIf="a.website">{{ a.website }}</div></td>
+                                    <td>{{ a.contactName || '—' }}<div class="small muted">{{ a.email }}<span *ngIf="a.phone"> · {{ a.phone }}</span></div><div class="small muted" *ngIf="!a.customerId">no customer record yet</div></td>
+                                    <td class="num-col">{{ fmt(a.requestedLimitMinor, a.currencyCode) }}<div class="small muted">net {{ a.requestedTermsDays }}</div></td>
+                                    <td>{{ a.tradingSince || '—' }}<div class="small muted detail-cell" *ngIf="a.tradeReferences">{{ a.tradeReferences }}</div></td>
+                                    <td><span class="level-pill" [ngClass]="statusClass(a.status)">{{ a.status }}</span><div class="small muted" *ngIf="a.decidedAt">{{ a.decidedAt | date: 'd MMM y' }}<span *ngIf="a.decidedBy"> · {{ a.decidedBy }}</span></div><div class="small muted detail-cell" *ngIf="a.decisionNote">{{ a.decisionNote }}</div></td>
+                                    <td>
+                                        <div class="case-actions" *ngIf="a.status === 'pending'">
+                                            <button class="gbtn gbtn-primary gbtn-sm" (click)="startApprove(a)" [disabled]="!!busyKey">Approve…</button>
+                                            <button class="gbtn gbtn-danger gbtn-sm" (click)="startReject(a)" [disabled]="!!busyKey">Reject…</button>
+                                        </div>
+                                        <div class="case-actions" *ngIf="a.status === 'approved' && a.accountId">
+                                            <button class="gbtn gbtn-outline gbtn-sm" (click)="openAccount(a.accountId)">Account</button>
+                                        </div>
+                                    </td>
+                                </tr>
+                            </tbody>
+                        </table>
+                        <ng-template #noApps><p class="hint" *ngIf="!appsLoading">No applications{{ appStatus ? ' with status ' + appStatus : '' }}.</p></ng-template>
+                        <div class="small muted" *ngFor="let a of applications">
+                            <div class="app-message" *ngIf="a.status === 'pending' && a.message"><strong>{{ a.companyName }}:</strong> {{ a.message }}</div>
+                        </div>
+                    </div>
+                </div>
+            </vdr-page-block>
+        </ng-container>
+
+        <!-- ============================================================ INVOICES -->
+        <ng-container *ngIf="tab === 'invoices'">
+            <vdr-page-block>
+                <div class="card">
+                    <div class="card-block">
+                        <div class="row-between">
+                            <h3 class="step-title">Invoices</h3>
+                            <div class="picker" style="margin:0">
+                                <select class="form-select" [(ngModel)]="invStatus" (ngModelChange)="loadInvoices(true)">
+                                    <option value="">All statuses</option>
+                                    <option *ngFor="let s of invoiceStatuses" [value]="s.key">{{ s.label }}</option>
+                                </select>
+                                <label class="check-inline"><input type="checkbox" [(ngModel)]="invOverdueOnly" (ngModelChange)="loadInvoices(true)"> Overdue only</label>
+                                <button class="gbtn gbtn-outline gbtn-sm" (click)="exportCsv('invoices', {})" [disabled]="busyKey === 'export:invoices'">Export CSV<span class="lock" *ngIf="premiumLocked" title="Needs a licence">🔒</span></button>
+                                <button class="gbtn gbtn-outline gbtn-sm" (click)="loadInvoices(false)" [disabled]="invoicesLoading">{{ invoicesLoading ? 'Loading…' : 'Refresh' }}</button>
+                            </div>
+                        </div>
+                        <p class="hint">Every order paid on account becomes an invoice. Balance = amount + late fees − paid. Overdue invoices are marked by the daily run after the account's grace days.</p>
+                        <ng-container *ngTemplateOutlet="invoiceTable; context: { rows: invoices, loading: invoicesLoading, showAccount: true }"></ng-container>
+                        <div class="pager" *ngIf="invoices.length || invPage > 1">
+                            <button class="gbtn gbtn-ghost gbtn-sm" (click)="invPage = invPage - 1; loadInvoices(false)" [disabled]="invPage <= 1 || invoicesLoading">← Previous</button>
+                            <span class="small muted">Page {{ invPage }}<span *ngIf="invoicesTotal"> · {{ invoicesTotal }} total</span></span>
+                            <button class="gbtn gbtn-ghost gbtn-sm" (click)="invPage = invPage + 1; loadInvoices(false)" [disabled]="!hasMore(invoices.length, invPage, invoicesTotal) || invoicesLoading">Next →</button>
+                        </div>
+                    </div>
+                </div>
+            </vdr-page-block>
+        </ng-container>
+
+        <!-- Shared invoice table (Invoices tab + account detail) -->
+        <ng-template #invoiceTable let-rows="rows" let-isLoading="loading" let-showAccount="showAccount">
+            <div class="inline-form" *ngIf="invAction">
+                <h4 class="inline-form-title">
+                    <ng-container *ngIf="invAction.kind === 'write_off'">Write off {{ invAction.inv.invoiceNumber }}</ng-container>
+                    <ng-container *ngIf="invAction.kind === 'void'">Void {{ invAction.inv.invoiceNumber }}</ng-container>
+                    <ng-container *ngIf="invAction.kind === 'fee'">Add a fee to {{ invAction.inv.invoiceNumber }}</ng-container>
+                    <span class="muted small"> · balance {{ fmt(balanceOf(invAction.inv), invAction.inv.currencyCode) }}</span>
+                </h4>
+                <p class="hint" *ngIf="invAction.kind === 'write_off'">The remaining balance is written off as bad debt: a write-off ledger entry is created and the invoice closes. This cannot be undone.</p>
+                <p class="hint" *ngIf="invAction.kind === 'void'">Only possible while nothing has been paid. The invoice is cancelled and its charge reversed.</p>
+                <p class="hint" *ngIf="invAction.kind === 'fee'">A manual late or admin fee. It is added to the invoice balance and appears on the statement.<span *ngIf="premiumLocked" class="warn-inline"> Automatic late fees need a licence.</span></p>
+                <div class="form-grid">
+                    <div class="form-row" *ngIf="invAction.kind === 'fee'"><label>Fee amount ({{ invAction.inv.currencyCode }})</label><input class="form-input" type="number" step="0.01" min="0" [(ngModel)]="invAction.amount"></div>
+                    <div class="form-row wide"><label>Note</label><input class="form-input" type="text" [(ngModel)]="invAction.note"></div>
+                </div>
+                <div class="picker">
+                    <button class="gbtn" [ngClass]="invAction.kind === 'fee' ? 'gbtn-primary' : 'gbtn-danger'" (click)="submitInvAction()" [disabled]="busyKey === 'invoice:' + invAction.inv.id || (invAction.kind === 'fee' && toMinor(invAction.amount) <= 0)">{{ busyKey === 'invoice:' + invAction.inv.id ? 'Working…' : (invAction.kind === 'write_off' ? 'Write off' : (invAction.kind === 'void' ? 'Void invoice' : 'Add fee')) }}</button>
+                    <button class="gbtn gbtn-ghost" (click)="cancelInvAction()">Cancel</button>
+                </div>
+            </div>
+            <div class="update-banner" *ngIf="lastPayLink" style="margin-bottom:12px">
+                <div><strong>💳 Pay link for {{ lastPayLink.invoiceNumber }}</strong> — <a [href]="lastPayLink.url" target="_blank" class="mono small">{{ lastPayLink.url }}</a></div>
+                <div class="actions">
+                    <button class="gbtn gbtn-outline gbtn-sm" (click)="copyText(lastPayLink.url)">Copy</button>
+                    <button class="gbtn gbtn-outline gbtn-sm" (click)="lastPayLink = null">Dismiss</button>
+                </div>
+            </div>
+            <table class="table" *ngIf="rows.length; else noInvoices">
+                <thead>
+                    <tr><th>Invoice</th><th *ngIf="showAccount">Account</th><th>Order</th><th>Issued</th><th>Due</th><th>Status</th><th class="num-col">Amount</th><th class="num-col">Paid</th><th class="num-col">Balance</th><th></th></tr>
+                </thead>
+                <tbody>
+                    <tr *ngFor="let inv of rows">
+                        <td class="mono">{{ inv.invoiceNumber }}<div class="small muted" *ngIf="inv.purchaseOrder">PO {{ inv.purchaseOrder }}</div></td>
+                        <td *ngIf="showAccount"><a href="javascript:void(0)" (click)="openAccount(inv.accountId)">{{ inv.companyName || inv.accountRef || ('#' + inv.accountId) }}</a><div class="small muted" *ngIf="inv.emailAddress">{{ inv.emailAddress }}</div></td>
+                        <td><a *ngIf="inv.orderId" [routerLink]="['/orders', inv.orderId]">{{ inv.orderCode || inv.orderId }}</a><span *ngIf="!inv.orderId">{{ inv.orderCode || '—' }}</span></td>
+                        <td class="nowrap">{{ inv.issuedAt | date: 'd MMM y' }}</td>
+                        <td class="nowrap" [class.exp-soon]="inv.status === 'overdue'">{{ inv.dueAt | date: 'd MMM y' }}<div class="small" *ngIf="num(inv.daysOverdue) > 0">{{ inv.daysOverdue }} days late</div></td>
+                        <td><span class="level-pill" [ngClass]="statusClass(inv.status)">{{ invStatusLabel(inv.status) }}</span><div class="small muted" *ngIf="inv.payLinkRef">pay link sent</div></td>
+                        <td class="num-col">{{ fmt(inv.amountMinor, inv.currencyCode) }}<div class="small muted" *ngIf="num(inv.lateFeeMinor) > 0">+ {{ fmt(inv.lateFeeMinor, inv.currencyCode) }} fees</div></td>
+                        <td class="num-col">{{ fmt(inv.paidMinor, inv.currencyCode) }}</td>
+                        <td class="num-col"><strong>{{ fmt(balanceOf(inv), inv.currencyCode) }}</strong></td>
+                        <td>
+                            <div class="case-actions" *ngIf="isOpenInvoice(inv)">
+                                <button class="gbtn gbtn-outline gbtn-sm" (click)="payLink(inv)" [disabled]="busyKey === 'paylink:' + inv.id" title="Create a Stripe Checkout link to send to the customer">{{ busyKey === 'paylink:' + inv.id ? 'Creating…' : 'Pay link' }}<span class="lock" *ngIf="premiumLocked">🔒</span></button>
+                                <button class="gbtn gbtn-ghost gbtn-sm" (click)="startInvAction(inv, 'fee')" [disabled]="!!busyKey">Fee</button>
+                                <button class="gbtn gbtn-ghost gbtn-sm" (click)="startInvAction(inv, 'void')" [disabled]="!!busyKey || num(inv.paidMinor) > 0" [title]="num(inv.paidMinor) > 0 ? 'Cannot void a part-paid invoice' : ''">Void</button>
+                                <button class="gbtn gbtn-danger gbtn-sm" (click)="startInvAction(inv, 'write_off')" [disabled]="!!busyKey">Write off</button>
+                            </div>
+                            <span class="small muted" *ngIf="!isOpenInvoice(inv) && inv.paidAt">paid {{ inv.paidAt | date: 'd MMM y' }}</span>
+                        </td>
+                    </tr>
+                </tbody>
+            </table>
+            <ng-template #noInvoices><p class="hint" *ngIf="!isLoading">No invoices match.</p></ng-template>
+        </ng-template>
+
+        <!-- ============================================================ SETTLEMENTS -->
+        <ng-container *ngIf="tab === 'settlements'">
+            <vdr-page-block>
+                <div class="card">
+                    <div class="card-block">
+                        <div class="row-between">
+                            <h3 class="step-title">Settlements</h3>
+                            <div class="picker" style="margin:0">
+                                <select class="form-select" [(ngModel)]="setMethod" (ngModelChange)="loadSettlements(true)">
+                                    <option value="">All methods</option>
+                                    <option *ngFor="let m of settlementMethods" [value]="m.key">{{ m.label }}</option>
+                                </select>
+                                <button class="gbtn gbtn-outline gbtn-sm" (click)="exportCsv('settlements', {})" [disabled]="busyKey === 'export:settlements'">Export CSV<span class="lock" *ngIf="premiumLocked" title="Needs a licence">🔒</span></button>
+                                <button class="gbtn gbtn-outline gbtn-sm" (click)="loadSettlements(false)" [disabled]="settlementsLoading">{{ settlementsLoading ? 'Loading…' : 'Refresh' }}</button>
+                            </div>
+                        </div>
+                        <p class="hint">Money received against accounts — recorded by hand, or automatically when a customer pays a card link. Refunding reverses the allocations proportionally and reopens the invoices.</p>
+
+                        <div class="inline-form" *ngIf="refundTarget">
+                            <h4 class="inline-form-title">Refund settlement #{{ refundTarget.id }} <span class="muted small">· {{ fmt(refundTarget.amountMinor, refundTarget.currencyCode) }} by {{ methodLabel(refundTarget.method) }}</span></h4>
+                            <p class="hint">Records the refund on the ledger and reverses the invoice allocations. For card settlements, issue the refund in Stripe as well — this does not move money.</p>
+                            <div class="form-grid">
+                                <div class="form-row"><label>Amount to refund ({{ refundTarget.currencyCode }})</label><input class="form-input" type="number" step="0.01" min="0" [(ngModel)]="refundForm.amount"></div>
+                                <div class="form-row wide"><label>Note</label><input class="form-input" type="text" [(ngModel)]="refundForm.note"></div>
+                            </div>
+                            <div class="picker">
+                                <button class="gbtn gbtn-danger" (click)="submitRefund()" [disabled]="busyKey === 'settlement:' + refundTarget.id || toMinor(refundForm.amount) <= 0 || toMinor(refundForm.amount) > num(refundTarget.amountMinor)">{{ busyKey === 'settlement:' + refundTarget.id ? 'Refunding…' : 'Record refund' }}</button>
+                                <button class="gbtn gbtn-ghost" (click)="cancelRefund()">Cancel</button>
+                            </div>
+                        </div>
+
+                        <table class="table" *ngIf="settlements.length; else noSettlements">
+                            <thead><tr><th>Received</th><th>Account</th><th>Method</th><th>Reference</th><th class="num-col">Amount</th><th class="num-col">Unallocated</th><th>Status</th><th>By</th><th></th></tr></thead>
+                            <tbody>
+                                <tr *ngFor="let s of settlements">
+                                    <td class="nowrap">{{ s.receivedAt | date: 'd MMM y' }}</td>
+                                    <td><a href="javascript:void(0)" (click)="openAccount(s.accountId)">{{ s.companyName || s.accountRef || ('#' + s.accountId) }}</a></td>
+                                    <td>{{ methodLabel(s.method) }}</td>
+                                    <td class="mono small">{{ s.reference || '—' }}<div class="muted" *ngIf="s.providerRef">{{ s.providerRef }}</div><div class="muted" *ngIf="s.note">{{ s.note }}</div></td>
+                                    <td class="num-col">{{ fmt(s.amountMinor, s.currencyCode) }}<div class="small muted" *ngIf="allocationCount(s)">{{ allocationCount(s) }} invoice{{ allocationCount(s) === 1 ? '' : 's' }}</div></td>
+                                    <td class="num-col">{{ num(s.unallocatedMinor) > 0 ? fmt(s.unallocatedMinor, s.currencyCode) : '—' }}</td>
+                                    <td><span class="level-pill" [ngClass]="statusClass(s.status)">{{ s.status }}</span></td>
+                                    <td class="small">{{ s.actorName || '—' }}</td>
+                                    <td><div class="case-actions" *ngIf="s.status === 'completed'"><button class="gbtn gbtn-danger gbtn-sm" (click)="startRefund(s)" [disabled]="!!busyKey">Refund…</button></div></td>
+                                </tr>
+                            </tbody>
+                        </table>
+                        <ng-template #noSettlements><p class="hint" *ngIf="!settlementsLoading">No settlements recorded yet.</p></ng-template>
+                        <div class="pager" *ngIf="settlements.length || setPage > 1">
+                            <button class="gbtn gbtn-ghost gbtn-sm" (click)="setPage = setPage - 1; loadSettlements(false)" [disabled]="setPage <= 1 || settlementsLoading">← Previous</button>
+                            <span class="small muted">Page {{ setPage }}<span *ngIf="settlementsTotal"> · {{ settlementsTotal }} total</span></span>
+                            <button class="gbtn gbtn-ghost gbtn-sm" (click)="setPage = setPage + 1; loadSettlements(false)" [disabled]="!hasMore(settlements.length, setPage, settlementsTotal) || settlementsLoading">Next →</button>
+                        </div>
+                    </div>
+                </div>
+            </vdr-page-block>
+        </ng-container>
+
+        <!-- ============================================================ SETTINGS -->
+        <ng-container *ngIf="tab === 'settings'">
+            <vdr-page-block>
+                <div class="card">
+                    <div class="card-block">
+                        <div class="row-between">
+                            <h3 class="step-title">Channel configuration</h3>
+                            <div class="picker" style="margin:0" *ngIf="channels.length > 1">
+                                <span class="lbl">Channel</span>
+                                <select class="form-select" [(ngModel)]="settingsChannelId" (ngModelChange)="loadConfig()">
+                                    <option *ngFor="let c of channels" [ngValue]="c.id">{{ c.code }}</option>
+                                </select>
+                            </div>
+                        </div>
+                        <p class="hint" *ngIf="cfgLoading">Loading…</p>
+                        <ng-container *ngIf="cfg">
+                            <div class="subsection-title">Credit terms</div>
+                            <div class="form-grid">
+                                <div class="form-row"><label>Currency</label><input class="form-input" type="text" maxlength="8" [(ngModel)]="cfg.currencyCode" placeholder="GBP"></div>
+                                <div class="form-row"><label>Default terms (days)</label><input class="form-input" type="number" min="0" [(ngModel)]="cfg.defaultTermsDays"></div>
+                                <div class="form-row"><label>Default credit limit ({{ cfgCurrency() }})</label><input class="form-input" type="number" step="0.01" min="0" [(ngModel)]="cfgDefaultLimit"></div>
+                                <div class="form-row"><label>Grace days <small>(after due date before an invoice is overdue)</small></label><input class="form-input" type="number" min="0" [(ngModel)]="cfg.graceDays"></div>
+                                <div class="form-row"><label>Invoice prefix</label><input class="form-input" type="text" maxlength="16" [(ngModel)]="cfg.invoicePrefix" placeholder="INV-"><div class="hint">Next number: <span class="mono">{{ cfg.invoicePrefix }}{{ padSeq(cfg.invoiceSequence) }}</span></div></div>
+                                <div class="form-row"><label>Purchase orders</label>
+                                    <span class="gb-switch-group">
+                                        <button class="gb-switch" role="switch" [attr.aria-checked]="!!cfg.requirePurchaseOrder" [class.on]="!!cfg.requirePurchaseOrder" (click)="cfg.requirePurchaseOrder = !cfg.requirePurchaseOrder"><span class="gb-switch-knob"></span></button>
+                                        <span class="gb-switch-label">{{ cfg.requirePurchaseOrder ? 'Required on new accounts by default' : 'Optional' }}</span>
+                                    </span>
+                                </div>
+                            </div>
+
+                            <div class="subsection-title">Applications and settlements</div>
+                            <div class="form-grid">
+                                <div class="form-row"><label>Storefront credit applications <span class="lock" *ngIf="premiumLocked" title="Needs a licence">🔒</span></label>
+                                    <span class="gb-switch-group">
+                                        <button class="gb-switch" role="switch" [attr.aria-checked]="!!cfg.allowStorefrontApplications" [class.on]="!!cfg.allowStorefrontApplications" (click)="cfg.allowStorefrontApplications = !cfg.allowStorefrontApplications"><span class="gb-switch-knob"></span></button>
+                                        <span class="gb-switch-label">{{ cfg.allowStorefrontApplications ? 'Customers can apply from the storefront' : 'Off — accounts are opened by admins' }}</span>
+                                    </span>
+                                </div>
+                                <div class="form-row"><label>Card settlements (Stripe pay links) <span class="lock" *ngIf="premiumLocked" title="Needs a licence">🔒</span></label>
+                                    <span class="gb-switch-group">
+                                        <button class="gb-switch" role="switch" [attr.aria-checked]="!!cfg.cardSettlements" [class.on]="!!cfg.cardSettlements" (click)="cfg.cardSettlements = !cfg.cardSettlements"><span class="gb-switch-knob"></span></button>
+                                        <span class="gb-switch-label">{{ cfg.cardSettlements ? 'On — customers can pay invoices by card' : 'Off' }}</span>
+                                    </span>
+                                </div>
+                                <div class="form-row wide"><label>Remittance text <small>(bank details shown on invoices and in emails)</small></label><textarea class="form-input" rows="3" [(ngModel)]="cfg.remittanceText" placeholder="Pay by bank transfer to: Sort 00-00-00 · Account 12345678 · Reference: invoice number"></textarea></div>
+                            </div>
+
+                            <div class="subsection-title">Reminders, fees and suspension <span class="lock" *ngIf="premiumLocked" title="Needs a licence">🔒</span></div>
+                            <div class="form-grid">
+                                <div class="form-row"><label>Reminder schedule <small>(days relative to the due date, comma-separated; negative = before)</small></label><input class="form-input" type="text" [(ngModel)]="reminderScheduleText" placeholder="-3, 0, 7, 14, 30"><div class="hint" *ngIf="scheduleInvalid()">Use whole numbers separated by commas.</div></div>
+                                <div class="form-row"><label>Auto-suspend after <small>(days overdue; blank = never)</small></label><input class="form-input" type="number" min="1" [(ngModel)]="cfg.autoSuspendAfterDays"></div>
+                                <div class="form-row"><label>Late fee <small>(% per month of the overdue balance; blank = none)</small></label><input class="form-input" type="number" step="0.001" min="0" [(ngModel)]="cfg.lateFeePercentMonthly"></div>
+                                <div class="form-row"><label>Late fee grace <small>(days overdue before fees start)</small></label><input class="form-input" type="number" min="0" [(ngModel)]="cfg.lateFeeGraceDays"></div>
+                            </div>
+
+                            <div class="subsection-title">Statements <span class="lock" *ngIf="premiumLocked" title="Statement emails need a licence">🔒</span></div>
+                            <div class="form-grid">
+                                <div class="form-row"><label>Statement day <small>(day of month)</small></label><input class="form-input" type="number" min="1" max="28" [(ngModel)]="cfg.statementDay"></div>
+                                <div class="form-row"><label>Email monthly statements</label>
+                                    <span class="gb-switch-group">
+                                        <button class="gb-switch" role="switch" [attr.aria-checked]="!!cfg.statementEmails" [class.on]="!!cfg.statementEmails" (click)="cfg.statementEmails = !cfg.statementEmails"><span class="gb-switch-knob"></span></button>
+                                        <span class="gb-switch-label">{{ cfg.statementEmails ? 'On — sent on the statement day' : 'Off' }}</span>
+                                    </span>
+                                </div>
+                            </div>
+
+                            <div class="subsection-title">Branding and email</div>
+                            <div class="form-grid">
+                                <div class="form-row"><label>Business name</label><input class="form-input" type="text" [(ngModel)]="cfg.businessName"></div>
+                                <div class="form-row"><label>Notify email <small>(new applications, suspensions)</small></label><input class="form-input" type="email" [(ngModel)]="cfg.notifyEmail"></div>
+                                <div class="form-row"><label>Reply-to</label><input class="form-input" type="email" [(ngModel)]="cfg.replyTo"></div>
+                                <div class="form-row"><label>Storefront URL <small>(pay and statement links in emails)</small></label><input class="form-input" type="url" [(ngModel)]="cfg.storefrontBaseUrl" placeholder="https://shop.example.com"></div>
+                                <div class="form-row wide"><label>Email footer</label><textarea class="form-input" rows="2" [(ngModel)]="cfg.emailFooter"></textarea></div>
+                            </div>
+                            <div class="picker">
+                                <button class="gbtn gbtn-primary" (click)="saveConfig()" [disabled]="cfgSaving || scheduleInvalid()">{{ cfgSaving ? 'Saving…' : 'Save settings' }}</button>
+                            </div>
+                        </ng-container>
+                        <p class="hint" *ngIf="!cfg && !cfgLoading">{{ cfgError || 'Settings could not be loaded.' }}</p>
+                    </div>
+                </div>
+            </vdr-page-block>
+
+            <vdr-page-block>
+                <div class="two-col">
+                    <div class="card">
+                        <div class="card-block">
+                            <h3 class="step-title">Customer emails</h3>
+                            <p class="hint">Preview each email with sample data, or send a test to yourself. Variables available in templates: <span class="mono">{{ tv('customerName') }} {{ tv('businessName') }} {{ tv('invoiceNumber') }} {{ tv('amount') }} {{ tv('dueDate') }} {{ tv('daysOverdue') }} {{ tv('payUrl') }} {{ tv('statementUrl') }} {{ tv('remittanceText') }} {{ tv('creditLimit') }} {{ tv('availableCredit') }}</span></p>
+                            <div class="picker">
+                                <select class="form-select" [(ngModel)]="previewKind" (ngModelChange)="loadPreview()">
+                                    <option *ngFor="let k of emailKinds" [value]="k.key">{{ k.label }}{{ k.premium && premiumLocked ? ' 🔒' : '' }}</option>
+                                </select>
+                                <button class="gbtn gbtn-outline gbtn-sm" (click)="loadPreview()" [disabled]="previewLoading">{{ previewLoading ? 'Loading…' : 'Preview' }}</button>
+                            </div>
+                            <div class="tpl-preview" *ngIf="preview">
+                                <div class="tpl-preview-subject">{{ preview.subject }}</div>
+                                <iframe class="mail-frame" *ngIf="previewHtml" [srcdoc]="previewHtml" title="Email preview"></iframe>
+                                <pre class="mail-text" *ngIf="!previewHtml">{{ preview.text }}</pre>
+                            </div>
+                            <div class="subsection-title">Send a test</div>
+                            <div class="picker">
+                                <input class="form-input" type="email" style="min-width:240px" placeholder="you@company.com" [(ngModel)]="testTo">
+                                <button class="gbtn gbtn-outline gbtn-sm" (click)="sendTest()" [disabled]="testSending || !testTo">{{ testSending ? 'Sending…' : 'Send test email' }}</button>
+                            </div>
+                            <p class="hint" *ngIf="serverSettings && !serverSettings.smtpConfigured" style="margin-top:8px"><span class="warn-inline">No SMTP is configured</span> — set the plugin's <span class="mono">smtp</span> option or the <span class="mono">SMTP_*</span> environment variables before emails can go out.</p>
+                        </div>
+                    </div>
+                    <div class="card">
+                        <div class="card-block">
+                            <h3 class="step-title">Daily run <small>overdue marking, reminders, fees, suspensions, statements</small></h3>
+                            <p class="hint">Runs every day at {{ serverSettings?.crons?.dailyAt || '07:00' }} on the worker. Run it now to see what it would do — reminders and statement emails go out for real.<span *ngIf="premiumLocked" class="warn-inline"> On the free tier only overdue marking, temporary-limit expiry and credit application run; reminders, fees, suspension and statements need a licence.</span></p>
+                            <div class="picker">
+                                <button class="gbtn gbtn-primary" (click)="runDunning()" [disabled]="dunningRunning">{{ dunningRunning ? 'Running…' : 'Run dunning now' }}</button>
+                            </div>
+                            <table class="table kv" *ngIf="dunningReport">
+                                <tbody>
+                                    <tr *ngFor="let r of reportRows()"><td class="kv-key">{{ r.key }}</td><td class="mono">{{ r.value }}</td></tr>
+                                </tbody>
+                            </table>
+                            <div class="subsection-title">Checklist</div>
+                            <ul class="feature-list">
+                                <li><span class="status-dot on"></span> Create a payment method with the <code class="mono">business-credit</code> handler and the <code class="mono">business-credit-eligibility</code> checker for each channel.</li>
+                                <li><span class="status-dot" [class.on]="!!serverSettings?.smtpConfigured"></span> SMTP for reminders, statements and application decisions.</li>
+                                <li><span class="status-dot" [class.on]="!!serverSettings?.stripeWebhookSecretConfigured"></span> Point a Stripe webhook at <code class="mono">{{ webhookUrl() }}</code> for <code class="mono">checkout.session.completed</code> so card pay links settle invoices automatically.</li>
+                                <li><span class="status-dot" [class.on]="!!(cfg && cfg.storefrontBaseUrl) || !!serverSettings?.storefrontBaseUrl"></span> Storefront URL so emails can link to invoices and statements.</li>
+                            </ul>
+                        </div>
+                    </div>
+                </div>
+            </vdr-page-block>
+
+            <vdr-page-block>
+                <div class="card">
+                    <div class="card-block">
+                        <h3 class="step-title">Endpoints</h3>
+                        <table class="table">
+                            <thead><tr><th>Route</th><th>Who</th><th>Purpose</th></tr></thead>
+                            <tbody>
+                                <tr><td class="mono small">POST /business-credit/stripe-webhook</td><td>Stripe</td><td>Signed webhook — records card settlements from pay links</td></tr>
+                                <tr><td class="mono small">GET /business-credit/my/account · POST …/apply · GET …/application</td><td>Storefront</td><td>Customer's account, availability and credit application</td></tr>
+                                <tr><td class="mono small">GET /business-credit/my/invoices · POST …/invoices/pay-link · GET …/statement · GET …/ledger</td><td>Storefront</td><td>Customer's invoices, card payment, statements</td></tr>
+                                <tr><td class="mono small">GET /business-credit/accounts · /applications · /invoices · /settlements</td><td>Admin</td><td>This page</td></tr>
+                                <tr><td class="mono small">GET /business-credit/export/invoices.csv · settlements.csv · ledger.csv</td><td>Admin</td><td>CSV exports (licence)</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </vdr-page-block>
+            <vdr-page-block>
+                <div class="card">
+                    <div class="card-block">
+                        <h3 class="step-title">About</h3>
+                        <p class="hint" *ngIf="meta">
+                            <!--email_off-->{{ meta.name }} v{{ meta.version }}<!--/email_off--> ·
+                            Licence: <strong>{{ meta.licensed ? '✓ active' : (meta.tier === 'trial' ? 'evaluation' : 'free tier') }}</strong>
+                            <span *ngIf="!meta.licensed && meta.licenceMessage"> — {{ meta.licenceMessage }}</span>
+                        </p>
+                        <p class="hint">Daily run at {{ serverSettings?.crons?.dailyAt || '07:00' }} on the worker: expire temporary limits → mark overdue → reminders → late fees → auto-suspend → apply held credit → statements.</p>
+                    </div>
+                </div>
+            </vdr-page-block>
+        </ng-container>
+    `,
+    styles: [`
+        :host { display: block; color: var(--gb-strong); }
+
+        /* ── Verified theme tokens (HULO admin design system) ─────────
+           Same machine-checked token set as checkout-guard — every
+           text/surface pair >= 4.5:1 and every control boundary >= 3:1
+           against the real admin theme values, both themes. */
+        :host {
+            --gb-surface: var(--color-component-bg-100, #fafafa);
+            --gb-surface-2: var(--color-component-bg-200, #f2f3f5);
+            --gb-line: var(--color-component-border-200, #d5d8de);
+            --gb-line-soft: var(--color-component-border-100, #e8eaee);
+            --gb-strong: #3d4147;
+            --gb-muted: #5d6470;
+            --gb-ui-border: #79818f;
+            --gb-amber: #f59e0b;
+            --gb-amber-hover: #e18f06;
+            --gb-amber-edge: #b45309;
+            --gb-amber-ink: #231602;
+            --gb-danger-ink: #b91c1c;
+            --gb-ok: #10b981; --gb-warn: #f59e0b; --gb-bad: #ef4444; --gb-info: #3b82f6;
+            --gb-blue: #2a78d6;
+            --gb-tint-ok:   color-mix(in srgb, var(--gb-ok) 10%, var(--gb-surface));
+            --gb-tint-warn: color-mix(in srgb, var(--gb-warn) 12%, var(--gb-surface));
+            --gb-tint-bad:  color-mix(in srgb, var(--gb-bad) 10%, var(--gb-surface));
+            --gb-tint-info: color-mix(in srgb, var(--gb-info) 10%, var(--gb-surface));
+            --gb-line-ok:   color-mix(in srgb, var(--gb-ok) 45%, transparent);
+            --gb-line-warn: color-mix(in srgb, var(--gb-warn) 50%, transparent);
+            --gb-line-bad:  color-mix(in srgb, var(--gb-bad) 45%, transparent);
+            --gb-line-info: color-mix(in srgb, var(--gb-info) 45%, transparent);
+            --gb-shadow-1: 0 1px 2px rgba(15, 23, 42, 0.06);
+        }
+        :host-context([data-theme='dark']) {
+            --gb-strong: var(--color-text-100, hsl(210, 16%, 93%));
+            --gb-muted: hsl(205, 14%, 74%);
+            --gb-ui-border: hsl(203, 12%, 50%);
+            --gb-amber-edge: #f59e0b;
+            --gb-danger-ink: #f87171;
+            --gb-blue: #3987e5;
+            --gb-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.35);
+        }
+
+        /* ── Buttons (self-owned) ─────────────────────────────────── */
+        .gbtn {
+            display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+            min-height: 36px; padding: 0 16px; border-radius: 8px;
+            font-size: 13px; font-weight: 600; line-height: 1.2; white-space: nowrap;
+            border: 1px solid transparent; background: none; cursor: pointer;
+            color: var(--gb-strong); text-decoration: none;
+            transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
+        }
+        .gbtn:disabled { opacity: 0.45; cursor: not-allowed; }
+        .gbtn:focus-visible, .tab:focus-visible, .seg:focus-visible, .gb-switch:focus-visible {
+            outline: 2px solid var(--gb-amber-edge); outline-offset: 2px;
+        }
+        .gbtn-sm { min-height: 30px; padding: 0 12px; font-size: 12px; }
+        .gbtn-primary { background: var(--gb-amber); border-color: var(--gb-amber-edge); color: var(--gb-amber-ink); box-shadow: var(--gb-shadow-1); }
+        .gbtn-primary:hover:not(:disabled) { background: var(--gb-amber-hover); }
+        .gbtn-outline { border-color: var(--gb-ui-border); background: var(--gb-surface); }
+        .gbtn-outline:hover:not(:disabled) { border-color: var(--gb-amber-edge); background: var(--gb-surface-2); }
+        .gbtn-ghost { color: var(--gb-muted); }
+        .gbtn-ghost:hover:not(:disabled) { color: var(--gb-strong); background: var(--gb-surface-2); }
+        .gbtn-danger { color: var(--gb-danger-ink); }
+        .gbtn-danger:hover:not(:disabled) { color: var(--gb-danger-ink); background: var(--gb-tint-bad); }
+        .gbtn-hero { color: #e2e8f0; }
+        .gbtn-hero:hover:not(:disabled) { color: #ffffff; background: rgba(255, 255, 255, 0.12); }
+        .gbtn-hero:focus-visible { outline-color: #f59e0b; }
+        .lock { font-size: 11px; margin-left: 4px; opacity: 0.8; }
+
+        /* ── Hero ─────────────────────────────────────────────────── */
+        .hulo-hero {
+            display: flex; align-items: center; gap: 18px;
+            padding: 20px 22px; border-radius: 14px;
+            background: linear-gradient(135deg, #0f1419 0%, #1e293b 100%);
+            color: #fff;
+            box-shadow: 0 1px 3px rgba(15, 23, 42, 0.15), 0 8px 24px rgba(15, 23, 42, 0.08);
+        }
+        .hulo-hero-logo { flex: 0 0 auto; width: 56px; height: 56px; }
+        .hulo-hero-logo svg { width: 100%; height: 100%; display: block; }
+        .hulo-hero-text { flex: 1 1 auto; min-width: 0; }
+        .hulo-hero-title { color: #fff; font-size: 22px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
+        .hulo-hero-sub { color: #cbd5e1; font-size: 13px; line-height: 1.5; margin: 4px 0 0; max-width: 720px; }
+        .hulo-hero-actions { display: flex; gap: 6px; align-items: center; flex: 0 0 auto; }
+
+        /* ── Help drawer ──────────────────────────────────────────── */
+        .hulo-help-drawer { background: var(--gb-tint-warn); border: 1px solid var(--gb-line-warn); border-radius: 12px; padding: 20px 22px; color: var(--gb-strong); }
+        .hulo-help-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; }
+        .hulo-help-card { background: var(--gb-surface); border-radius: 10px; padding: 16px; border: 1px solid var(--gb-line); }
+        .hulo-help-num { width: 24px; height: 24px; border-radius: 999px; background: var(--gb-amber); color: var(--gb-amber-ink); font-weight: 800; font-size: 13px; display: grid; place-items: center; margin-bottom: 8px; }
+        .hulo-help-card h4 { margin: 0 0 4px; font-size: 14px; color: var(--gb-strong); }
+        .hulo-help-card p { margin: 0; font-size: 13px; line-height: 1.5; color: var(--gb-muted); }
+        .hulo-help-links { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--gb-line-warn); display: flex; gap: 18px; flex-wrap: wrap; font-size: 13px; }
+        .hulo-help-links a { color: var(--gb-strong); text-decoration: underline; text-underline-offset: 2px; font-weight: 600; }
+        .hulo-help-links a:hover { color: var(--gb-amber-edge); }
+
+        /* ── Cards + layout ───────────────────────────────────────── */
+        .card { background: var(--gb-surface); border: 1px solid var(--gb-line); border-radius: 12px; overflow: visible; min-width: 0; box-shadow: var(--gb-shadow-1); }
+        .card-block { padding: 18px 20px; }
+        .two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; }
+        .row-between { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 6px; }
+        .step-title { font-size: 15px; font-weight: 700; color: var(--gb-strong); margin: 0 0 4px; }
+        .step-title small { font-weight: 500; font-size: 12px; color: var(--gb-muted); }
+        .hint { font-size: 12px; color: var(--gb-muted); margin: 2px 0 12px; line-height: 1.5; }
+        .mono { font-family: ui-monospace, monospace; }
+        .small { font-size: 11.5px; }
+        .muted { color: var(--gb-muted); }
+        .nowrap { white-space: nowrap; }
+        .warn-inline { color: var(--gb-amber-edge); font-weight: 600; }
+        .feature-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; font-size: 13px; color: var(--gb-strong); }
+        .feature-list li { display: flex; align-items: flex-start; gap: 10px; line-height: 1.45; }
+        .feature-list .status-dot { margin-top: 5px; }
+        .chip-row { display: flex; gap: 6px; flex-wrap: wrap; }
+        .app-message { margin-top: 6px; padding: 8px 10px; border-radius: 8px; background: var(--gb-surface-2); border: 1px solid var(--gb-line-soft); font-size: 12.5px; color: var(--gb-strong); }
+
+        /* ── Top bar ──────────────────────────────────────────────── */
+        .top-bar { border-left: 4px solid var(--gb-amber); }
+        .lbl { font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--gb-muted); }
+        .form-select, .form-input {
+            padding: 7px 10px; border-radius: 8px; min-height: 36px;
+            border: 1px solid var(--gb-ui-border); background: var(--gb-surface);
+            color: var(--gb-strong); font-size: 13px;
+        }
+        .form-select { min-width: 160px; }
+        .form-select:focus, .form-input:focus {
+            outline: none; border-color: var(--gb-amber-edge);
+            box-shadow: 0 0 0 3px color-mix(in srgb, var(--gb-amber) 30%, transparent);
+        }
+        .plan-select { padding: 5px 9px; border: 1px solid #d1d5db; border-radius: 7px; font-size: 12.5px; background: #fff; color: #0f172a; }
+        .mode-seg { display: inline-flex; border: 1px solid var(--gb-ui-border); border-radius: 999px; overflow: hidden; }
+        .seg {
+            padding: 7px 14px; min-height: 34px; border: 0; background: none; cursor: pointer;
+            font-size: 12px; font-weight: 700; color: var(--gb-muted);
+        }
+        .seg + .seg { border-left: 1px solid var(--gb-line); }
+        .seg:hover { color: var(--gb-strong); background: var(--gb-surface-2); }
+        .seg.active { background: var(--gb-amber); color: var(--gb-amber-ink); }
+        .status-sentence {
+            margin: 0; padding: 10px 14px; border-radius: 8px;
+            font-size: 13px; line-height: 1.5; color: var(--gb-strong);
+            background: var(--gb-tint-ok); border: 1px solid var(--gb-line-ok); border-left-width: 4px;
+        }
+        .status-sentence.status-off { background: var(--gb-surface-2); border-color: var(--gb-line); color: var(--gb-muted); }
+        .status-sentence.status-danger { background: var(--gb-tint-warn); border-color: var(--gb-line-warn); font-weight: 600; }
+        .tabs { display: flex; gap: 4px; margin-top: 14px; flex-wrap: wrap; border-top: 1px solid var(--gb-line-soft); padding-top: 12px; }
+        .tab {
+            display: inline-flex; align-items: center; gap: 6px;
+            padding: 7px 14px; min-height: 34px; border-radius: 999px;
+            border: 1px solid transparent; background: none; cursor: pointer;
+            font-size: 13px; font-weight: 600; color: var(--gb-muted);
+            transition: background 0.12s ease, color 0.12s ease;
+        }
+        .tab:hover { color: var(--gb-strong); background: var(--gb-surface-2); }
+        .tab.active { background: var(--gb-amber); border-color: var(--gb-amber-edge); color: var(--gb-amber-ink); }
+        .tab-count {
+            font-size: 10px; font-weight: 800; min-width: 16px; height: 16px;
+            padding: 0 4px; border-radius: 999px; display: inline-grid; place-items: center;
+            background: color-mix(in srgb, currentColor 18%, transparent);
+        }
+
+        /* ── KPI tiles ────────────────────────────────────────────── */
+        .kpi-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
+        .kpi { background: var(--gb-surface); border: 1px solid var(--gb-line); border-radius: 12px; padding: 16px 18px; min-width: 0; }
+        .kpi-alert { border-color: var(--gb-line-warn); border-left: 4px solid var(--gb-amber); }
+        .kpi-label { font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--gb-muted); }
+        .kpi-num { margin-top: 6px; font-size: 24px; font-weight: 700; line-height: 1.1; color: var(--gb-strong); font-variant-numeric: tabular-nums; letter-spacing: -0.02em; overflow-wrap: anywhere; }
+        .kpi-sub { margin-top: 4px; font-size: 12px; color: var(--gb-muted); }
+        .kpi-sub a { color: var(--gb-amber-edge); font-weight: 600; text-decoration: none; }
+        .kpi-sub a:hover { text-decoration: underline; }
+
+        /* ── Pills + chips ────────────────────────────────────────── */
+        .level-pill {
+            font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px; white-space: nowrap;
+            color: var(--gb-strong); border: 1px solid var(--gb-line); background: var(--gb-surface-2);
+        }
+        .lvl-info { background: var(--gb-tint-info); border-color: var(--gb-line-info); }
+        .lvl-warn { background: var(--gb-tint-warn); border-color: var(--gb-line-warn); }
+        .lvl-bad { background: var(--gb-tint-bad); border-color: var(--gb-line-bad); }
+        .lvl-ok { background: var(--gb-tint-ok); border-color: var(--gb-line-ok); }
+        .mini-chip {
+            font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 5px;
+            background: var(--gb-surface); border: 1px solid var(--gb-line-warn);
+            color: var(--gb-strong); margin: 1px 0 1px 6px; display: inline-block; vertical-align: middle;
+        }
+        .exp-soon { color: var(--gb-danger-ink); font-weight: 700; }
+
+        /* ── Tables ───────────────────────────────────────────────── */
+        .table { width: 100%; border-collapse: collapse; font-size: 13px; }
+        .table th {
+            text-align: left; font-size: 11px; font-weight: 700; letter-spacing: 0.05em;
+            text-transform: uppercase; color: var(--gb-muted);
+            padding: 8px 10px; border-bottom: 1px solid var(--gb-line);
+        }
+        .table td { padding: 9px 10px; border-bottom: 1px solid var(--gb-line-soft); color: var(--gb-strong); vertical-align: top; }
+        .table tbody tr:hover { background: var(--gb-surface-2); }
+        .table td a { color: var(--gb-blue); font-weight: 600; text-decoration: none; }
+        .table td a:hover { text-decoration: underline; }
+        .table .num-col { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+        .table th.num-col { text-align: right; }
+        .table.kv td { padding: 6px 8px; font-size: 12.5px; }
+        .table.kv .kv-key { color: var(--gb-muted); white-space: nowrap; width: 42%; }
+        .detail-cell { max-width: 320px; overflow-wrap: anywhere; white-space: normal; }
+        .mini-track { display: inline-block; height: 8px; width: 100%; max-width: 320px; background: var(--gb-surface-2); border-radius: 999px; overflow: hidden; vertical-align: middle; }
+        .mini-fill { display: block; height: 100%; background: var(--gb-amber); border-radius: 999px; }
+        .mini-fill-bad { background: var(--gb-bad); }
+        .case-actions { display: flex; gap: 6px; align-items: center; justify-content: flex-end; flex-wrap: wrap; }
+        .picker { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
+        .pager { display: flex; gap: 10px; align-items: center; justify-content: flex-end; margin-top: 10px; }
+        .status-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--gb-ui-border); flex: 0 0 auto; display: inline-block; }
+        .status-dot.on { background: var(--gb-ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--gb-ok) 25%, transparent); }
+        .alloc-cell { display: inline-flex; gap: 4px; align-items: center; }
+        .alloc-cell .form-input { width: 110px; min-height: 30px; padding: 4px 8px; text-align: right; }
+
+        .subsection-title {
+            margin: 20px 0 10px; font-size: 11px; font-weight: 700;
+            letter-spacing: 0.06em; text-transform: uppercase; color: var(--gb-muted);
+        }
+
+        /* ── Forms ────────────────────────────────────────────────── */
+        .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px 18px; }
+        .form-row { margin-bottom: 4px; min-width: 0; }
+        .form-row.wide { grid-column: 1 / -1; }
+        .form-row label { display: block; font-size: 12px; font-weight: 700; color: var(--gb-strong); margin-bottom: 4px; }
+        .form-row label small { font-weight: 500; color: var(--gb-muted); }
+        .form-row .form-input, .form-row .form-select { width: 100%; }
+        .form-row .hint { margin: 4px 0 0; }
+        .check-inline { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 500; color: var(--gb-strong); min-height: 36px; cursor: pointer; }
+        .check-inline input { margin: 0; }
+        textarea.form-input { resize: vertical; font-family: inherit; }
+        .inline-form { margin: 8px 0 16px; padding: 14px 16px; border-radius: 10px; background: var(--gb-surface-2); border: 1px solid var(--gb-line); }
+        .inline-form-title { margin: 0 0 10px; font-size: 14px; font-weight: 700; color: var(--gb-strong); }
+        .dropdown { position: absolute; z-index: 20; left: 0; right: 0; top: 100%; margin-top: 2px; background: var(--gb-surface); border: 1px solid var(--gb-line); border-radius: 8px; box-shadow: 0 8px 24px rgba(15, 23, 42, 0.15); max-height: 260px; overflow: auto; }
+        .dropdown-item { display: block; width: 100%; text-align: left; padding: 8px 12px; border: 0; background: none; cursor: pointer; font-size: 13px; color: var(--gb-strong); }
+        .dropdown-item:hover:not(:disabled) { background: var(--gb-surface-2); }
+        .dropdown-item:disabled { opacity: 0.5; cursor: not-allowed; }
+        .gb-switch-group { display: inline-flex; align-items: center; gap: 8px; min-height: 36px; }
+        .gb-switch { position: relative; width: 44px; height: 24px; border-radius: 999px; border: 1px solid transparent; padding: 0; background: var(--gb-ui-border); cursor: pointer; flex: 0 0 auto; }
+        .gb-switch.on { background: var(--gb-amber); border-color: var(--gb-amber-edge); }
+        .gb-switch-knob { position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.35); transition: transform 0.15s; }
+        .gb-switch.on .gb-switch-knob { transform: translateX(20px); }
+        .gb-switch-label { font-size: 13px; font-weight: 600; }
+
+        /* ── Account detail ───────────────────────────────────────── */
+        .detail-head { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-top: 8px; }
+        .gauge-wrap { margin-top: 12px; }
+        .gauge-labels { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; font-size: 13px; margin: 4px 0; }
+        .gauge { height: 12px; border-radius: 999px; background: var(--gb-surface-2); border: 1px solid var(--gb-line-soft); overflow: hidden; }
+        .gauge-fill { height: 100%; background: var(--gb-ok); border-radius: 999px; transition: width 0.2s ease; }
+        .gauge-fill.gauge-warn { background: var(--gb-amber); }
+        .gauge-fill.gauge-bad { background: var(--gb-bad); }
+        .stmt-frame, .mail-frame { width: 100%; min-height: 480px; border: 1px solid var(--gb-line); border-radius: 10px; background: #fff; }
+        .mail-frame { min-height: 360px; }
+        .tpl-preview { margin-top: 4px; padding: 12px 14px; border-radius: 10px; border: 1px dashed var(--gb-ui-border); background: var(--gb-surface-2); color: var(--gb-strong); font-size: 13px; }
+        .tpl-preview-subject { font-weight: 700; margin-bottom: 10px; padding-bottom: 8px; border-bottom: 1px solid var(--gb-line); }
+        .mail-text { margin: 0; white-space: pre-wrap; font-family: ui-monospace, monospace; font-size: 12px; line-height: 1.5; color: var(--gb-strong); }
+
+        /* ── Banners ──────────────────────────────────────────────── */
+        .update-banner {
+            display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap;
+            padding: 12px 16px; border-radius: 10px; font-size: 13px; color: var(--gb-strong);
+            background: var(--gb-tint-info); border: 1px solid var(--gb-line-info);
+        }
+        .update-banner.major { background: var(--gb-tint-warn); border-color: var(--gb-line-warn); }
+        .update-banner .actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+        .update-banner a { color: var(--gb-blue); overflow-wrap: anywhere; }
+        .eval-actions { align-items: center; }
+        .eval-email { padding: 5px 9px; border: 1px solid var(--gb-ui-border); border-radius: 7px; font-size: 12.5px; min-width: 190px; background: #fff; color: #0f172a; }
+
+        @media (prefers-reduced-motion: reduce) {
+            .gbtn, .tab, .seg, .gauge-fill, .gb-switch-knob { transition: none; }
+        }
+        @media (max-width: 640px) {
+            .hulo-hero { flex-wrap: wrap; }
+            .hulo-hero-actions { width: 100%; justify-content: flex-end; }
+            .form-select { min-width: 0; flex: 1; }
+            .two-col { grid-template-columns: 1fr; }
+        }
+    `],
+})
+export class BusinessCreditComponent implements OnInit, OnDestroy {
+    loading = true;
+    helpOpen = false;
+    tab: Tab = 'overview';
+
+    meta: any = null;
+    premiumLocked = false;
+    serverSettings: any = null;
+
+    channels: ChannelOpt[] = [];
+    /** null = no channel filter (server scopes to the request context / all). */
+    channelId: number | string | null = null;
+
+    dashboard: any = null;
+    dashLoading = false;
+
+    // Accounts list
+    accounts: any[] = [];
+    accountsLoading = false;
+    accountSearch = '';
+    accountStatus = '';
+    accountOverdueOnly = false;
+    accountPage = 1;
+    accountPageSize = 25;
+    accountsTotal = 0;
+    accountStatuses = ACCOUNT_STATUSES;
+
+    // New account
+    newAccountOpen = false;
+    custQuery = '';
+    custResults: any[] = [];
+    private custTimer: any = null;
+    newAccount: any = this.blankNewAccount();
+
+    // Account detail
+    selectedId: number | string | null = null;
+    detail: any = null;
+    detailLoading = false;
+    pane: Pane = 'summary';
+    panes: Array<{ key: Pane; label: string }> = [
+        { key: 'summary', label: 'Summary' },
+        { key: 'invoices', label: 'Invoices' },
+        { key: 'ledger', label: 'Ledger' },
+        { key: 'settle', label: 'Record settlement' },
+        { key: 'statement', label: 'Statement' },
+        { key: 'events', label: 'Events' },
+    ];
+    editForm: any = {};
+    statusReason = '';
+    limitForm: any = { newLimit: '', kind: 'permanent', expiresAt: '', reason: '' };
+    limitHistory: any[] = [];
+    acctInvoices: any[] = [];
+    acctInvoicesLoading = false;
+    ledger: any[] = [];
+    ledgerLoading = false;
+    ledgerPage = 1;
+    ledgerTotal = 0;
+    settlementMethods = SETTLEMENT_METHODS;
+    settleForm: any = this.blankSettleForm();
+    settleAlloc: Record<string, string> = {};
+    statementMonth = this.currentMonth();
+    statement: any = null;
+    statementHtml: SafeHtml | null = null;
+    statementLoading = false;
+    acctEvents: any[] = [];
+    eventsLoading = false;
+
+    // Applications
+    applications: any[] = [];
+    appsLoading = false;
+    appStatus = 'pending';
+    approveTarget: any = null;
+    approveForm: any = { limit: '', termsDays: 30, note: '' };
+    rejectTarget: any = null;
+    rejectNote = '';
+    private pendingCount = 0;
+
+    // Invoices
+    invoices: any[] = [];
+    invoicesLoading = false;
+    invStatus = '';
+    invOverdueOnly = false;
+    invPage = 1;
+    invoicesTotal = 0;
+    invoiceStatuses = INVOICE_STATUSES;
+    invAction: { inv: any; kind: 'write_off' | 'void' | 'fee'; note: string; amount: string } | null = null;
+    lastPayLink: { invoiceNumber: string; url: string } | null = null;
+
+    // Settlements
+    settlements: any[] = [];
+    settlementsLoading = false;
+    setMethod = '';
+    setPage = 1;
+    settlementsTotal = 0;
+    refundTarget: any = null;
+    refundForm: any = { amount: '', note: '' };
+
+    // Settings
+    cfg: any = null;
+    cfgLoading = false;
+    cfgSaving = false;
+    cfgError = '';
+    cfgDefaultLimit = '';
+    reminderScheduleText = '';
+    settingsChannelId: number | string | null = null;
+    emailKinds = EMAIL_KINDS;
+    previewKind = 'reminder_overdue';
+    preview: any = null;
+    previewHtml: SafeHtml | null = null;
+    previewLoading = false;
+    testTo = '';
+    testSending = false;
+    dunningRunning = false;
+    dunningReport: any = null;
+
+    // Update banner
+    updating = false;
+    updateMessage = '';
+
+    /** `<scope>:<id>` of the action in flight (one at a time, like checkout-guard). */
+    busyKey = '';
+
+    constructor(
+        private http: HttpClient,
+        private notification: NotificationService,
+        private modal: ModalService,
+        private cdr: ChangeDetectorRef,
+        private sanitizer: DomSanitizer,
+        private dataService: DataService,
+    ) {}
+
+    ngOnInit() {
+        this.checkClaim(false);
+        this.loadChannels();
+        this.reloadAll();
+    }
+
+    ngOnDestroy() {
+        this.stopClaimPoll();
+        if (this.custTimer) clearTimeout(this.custTimer);
+    }
+
+    // ── Loading ──────────────────────────────────────────────────────
+
+    reloadAll() {
+        this.loading = true;
+        this.loadMeta();
+        this.loadServerSettings();
+        this.loadDashboard();
+        this.loadPendingCount();
+        this.loadTab(this.tab);
+    }
+
+    go(tab: Tab) {
+        this.tab = tab;
+        this.loadTab(tab);
+        this.cdr.markForCheck();
+    }
+
+    goOverdue() {
+        this.invStatus = '';
+        this.invOverdueOnly = true;
+        this.go('invoices');
+    }
+
+    setChannel() {
+        this.accountPage = 1; this.invPage = 1; this.setPage = 1;
+        if (this.channelId != null) this.settingsChannelId = this.channelId;
+        this.reloadAll();
+    }
+
+    private loadTab(tab: Tab) {
+        if (tab === 'accounts') { if (this.selectedId) this.loadDetail(); else this.loadAccounts(false); }
+        else if (tab === 'applications') this.loadApplications();
+        else if (tab === 'invoices') this.loadInvoices(false);
+        else if (tab === 'settlements') this.loadSettlements(false);
+        else if (tab === 'settings') { this.loadConfig(); }
+    }
+
+    /** Query params shared by the list endpoints; the channel filter only when one is chosen. */
+    private chanParams(extra: Record<string, any> = {}): Record<string, string> {
+        const p: Record<string, string> = {};
+        if (this.channelId != null) p.channelId = String(this.channelId);
+        for (const k of Object.keys(extra)) {
+            const v = extra[k];
+            if (v !== undefined && v !== null && v !== '' && v !== false) p[k] = String(v);
+        }
+        return p;
+    }
+
+    private loadChannels() {
+        try {
+            this.dataService.settings.getChannels().mapSingle((r: any) => r?.channels?.items || []).subscribe({
+                next: (items: any[]) => {
+                    this.channels = (items || []).map(c => ({ id: c.id, code: c.code }));
+                    if (this.settingsChannelId == null && this.channels.length) {
+                        // Prefer the admin's active channel for the settings form; fall back to the first.
+                        this.dataService.settings.getActiveChannel().mapSingle((r: any) => r?.activeChannel).subscribe({
+                            next: (ac: any) => { this.settingsChannelId = ac?.id ?? this.channels[0].id; if (this.tab === 'settings') this.loadConfig(); this.cdr.markForCheck(); },
+                            error: () => { this.settingsChannelId = this.channels[0].id; this.cdr.markForCheck(); },
+                        });
+                    }
+                    this.cdr.markForCheck();
+                },
+                error: () => undefined,
+            });
+        } catch { /* GraphQL layer unavailable — the server scopes by request context instead */ }
+    }
+
+    private loadMeta() {
+        this.http.get<any>(`${API}/meta`).subscribe({
+            next: m => { this.meta = m; this.premiumLocked = !!m && m.tier === 'free'; this.cdr.markForCheck(); },
+            error: () => undefined,
+        });
+    }
+
+    private loadServerSettings() {
+        this.http.get<any>(`${API}/settings`).subscribe({
+            next: s => { this.serverSettings = s || null; this.cdr.markForCheck(); },
+            error: () => undefined,
+        });
+    }
+
+    loadDashboard() {
+        this.dashLoading = true;
+        this.http.get<any>(`${API}/dashboard`, { params: this.chanParams() }).subscribe({
+            next: d => { this.dashboard = d || {}; this.dashLoading = false; this.loading = false; this.cdr.markForCheck(); },
+            error: e => { this.dashLoading = false; this.loading = false; this.notification.error(this.errMsg(e, 'Could not load the dashboard')); this.cdr.markForCheck(); },
+        });
+    }
+
+    private loadPendingCount() {
+        this.http.get<any>(`${API}/applications`, { params: this.chanParams({ status: 'pending' }) }).subscribe({
+            next: r => { this.pendingCount = this.asList<any>(r, 'items', 'applications', 'rows').length; this.cdr.markForCheck(); },
+            error: () => undefined,
+        });
+    }
+
+    // ── Accounts list ────────────────────────────────────────────────
+
+    loadAccounts(resetPage: boolean) {
+        if (resetPage) this.accountPage = 1;
+        this.accountsLoading = true;
+        const params = this.chanParams({
+            status: this.accountStatus, search: this.accountSearch.trim(), overdueOnly: this.accountOverdueOnly ? '1' : '',
+            page: this.accountPage, pageSize: this.accountPageSize,
+        });
+        this.http.get<any>(`${API}/accounts`, { params }).subscribe({
+            next: r => { this.accounts = this.asList<any>(r, 'items', 'accounts', 'rows'); this.accountsTotal = this.num(r?.total ?? r?.totalItems); this.accountsLoading = false; this.cdr.markForCheck(); },
+            error: e => { this.accountsLoading = false; this.notification.error(this.errMsg(e, 'Could not load accounts')); this.cdr.markForCheck(); },
+        });
+    }
+
+    searchCustomers() {
+        if (this.custTimer) clearTimeout(this.custTimer);
+        const q = this.custQuery.trim();
+        if (q.length < 2) { this.custResults = []; return; }
+        this.custTimer = setTimeout(() => {
+            this.http.get<any>(`${API}/customers/search`, { params: this.chanParams({ q }) }).subscribe({
+                next: r => { this.custResults = this.asList<any>(r, 'items', 'customers', 'rows').slice(0, 10); this.cdr.markForCheck(); },
+                error: () => { this.custResults = []; this.cdr.markForCheck(); },
+            });
+        }, 250);
+    }
+
+    pickCustomer(c: any) {
+        this.newAccount.customerId = c.id;
+        this.newAccount.customerLabel = `${c.name || ((c.firstName || '') + ' ' + (c.lastName || '')).trim()} <${c.email || c.emailAddress || ''}>`;
+        if (!this.newAccount.companyName && c.company) this.newAccount.companyName = c.company;
+        this.custResults = [];
+        this.custQuery = '';
+        this.cdr.markForCheck();
+    }
+
+    createAccount() {
+        if (!this.newAccount.customerId) return;
+        const body: any = {
+            customerId: this.newAccount.customerId,
+            creditLimitMinor: this.toMinor(this.newAccount.creditLimit),
+            termsDays: this.num(this.newAccount.termsDays) || 30,
+            companyName: this.newAccount.companyName || null,
+            billingEmail: this.newAccount.billingEmail || null,
+            requirePurchaseOrder: !!this.newAccount.requirePurchaseOrder,
+        };
+        if (this.channelId != null) body.channelId = this.channelId;
+        this.post(`${API}/accounts`, body, 'account:create', 'Account created', r => {
+            this.newAccountOpen = false;
+            this.newAccount = this.blankNewAccount();
+            this.loadDashboard();
+            const id = r?.id ?? r?.account?.id ?? r?.accountId;
+            if (id) this.openAccount(id); else this.loadAccounts(true);
+        });
+    }
+
+    // ── Account detail ───────────────────────────────────────────────
+
+    acct(): any { return this.detail?.account || null; }
+    avail(): any { return this.detail?.availability || {}; }
+
+    openAccount(id: number | string | null | undefined) {
+        if (id == null) return;
+        this.selectedId = id;
+        this.pane = 'summary';
+        this.detail = null;
+        this.limitHistory = [];
+        this.acctInvoices = [];
+        this.ledger = []; this.ledgerPage = 1; this.ledgerTotal = 0;
+        this.statement = null; this.statementHtml = null;
+        this.acctEvents = [];
+        this.settleForm = this.blankSettleForm();
+        this.settleAlloc = {};
+        this.statusReason = '';
+        this.limitForm = { newLimit: '', kind: 'permanent', expiresAt: '', reason: '' };
+        this.invAction = null;
+        this.lastPayLink = null;
+        if (this.tab !== 'accounts') this.tab = 'accounts';
+        this.loadDetail();
+    }
+
+    closeDetail() {
+        this.selectedId = null;
+        this.detail = null;
+        this.loadAccounts(false);
+        this.cdr.markForCheck();
+    }
+
+    setPane(p: Pane) {
+        this.pane = p;
+        if (p === 'invoices' && !this.acctInvoices.length) this.loadAcctInvoices();
+        else if (p === 'ledger' && !this.ledger.length) this.loadLedger();
+        else if (p === 'settle') this.loadAcctInvoices();
+        else if (p === 'statement' && !this.statement) this.loadStatement();
+        else if (p === 'events') this.loadAcctEvents();
+        this.cdr.markForCheck();
+    }
+
+    loadDetail() {
+        if (this.selectedId == null) return;
+        this.detailLoading = true;
+        this.http.get<any>(`${API}/accounts/${this.selectedId}`).subscribe({
+            next: r => {
+                // Tolerate `{ account, availability, events, limitHistory }` or a flat account row.
+                const account = r?.account || r || null;
+                this.detail = { account, availability: r?.availability || this.availabilityFrom(account), events: this.asList<any>(r, 'events'), limitHistory: this.asList<any>(r, 'limitHistory', 'limitChanges') };
+                this.limitHistory = this.detail.limitHistory;
+                this.acctEvents = this.detail.events;
+                this.editForm = {
+                    companyName: account?.companyName || '', companyNumber: account?.companyNumber || '', vatNumber: account?.vatNumber || '',
+                    billingEmail: account?.billingEmail || '', termsDays: this.num(account?.termsDays), graceDays: this.num(account?.graceDays),
+                    requirePurchaseOrder: !!account?.requirePurchaseOrder, notes: account?.notes || '',
+                };
+                if (this.limitForm.newLimit === '' && account) this.limitForm.newLimit = this.major(account.creditLimitMinor);
+                this.detailLoading = false;
+                if (!this.limitHistory.length) this.loadLimitHistory();
+                this.cdr.markForCheck();
+            },
+            error: e => { this.detailLoading = false; this.notification.error(this.errMsg(e, 'Could not load the account')); this.cdr.markForCheck(); },
+        });
+    }
+
+    private availabilityFrom(a: any): any {
+        if (!a) return {};
+        const effective = this.tempActive(a) ? this.num(a.tempLimitMinor) : this.num(a.creditLimitMinor);
+        return {
+            creditLimitMinor: this.num(a.creditLimitMinor), effectiveLimitMinor: effective, exposureMinor: this.num(a.exposureMinor),
+            creditBalanceMinor: this.num(a.creditBalanceMinor), availableMinor: a.availableMinor != null ? this.num(a.availableMinor) : Math.max(0, effective - this.num(a.exposureMinor) + this.num(a.creditBalanceMinor)),
+            overdueMinor: this.num(a.overdueMinor), oldestOverdueDays: this.num(a.oldestOverdueDays), status: a.status, termsDays: a.termsDays,
+        };
+    }
+
+    private loadLimitHistory() {
+        if (this.selectedId == null) return;
+        this.http.get<any>(`${API}/accounts/${this.selectedId}/limit-history`).subscribe({
+            next: r => { this.limitHistory = this.asList<any>(r, 'items', 'history', 'rows'); this.cdr.markForCheck(); },
+            error: () => undefined,
+        });
+    }
+
+    saveAccount() {
+        if (this.selectedId == null) return;
+        const body = {
+            companyName: this.editForm.companyName || null, companyNumber: this.editForm.companyNumber || null, vatNumber: this.editForm.vatNumber || null,
+            billingEmail: this.editForm.billingEmail || null, termsDays: this.num(this.editForm.termsDays), graceDays: this.num(this.editForm.graceDays),
+            requirePurchaseOrder: !!this.editForm.requirePurchaseOrder, notes: this.editForm.notes || null,
+        };
+        this.post(`${API}/accounts/${this.selectedId}`, body, 'account:save', 'Account updated', () => this.loadDetail());
+    }
+
+    setStatus(status: 'active' | 'suspended' | 'closed') {
+        const a = this.acct();
+        if (!a) return;
+        const label = status === 'suspended' ? 'Suspend' : status === 'closed' ? 'Close' : (a.status === 'suspended' ? 'Reactivate' : 'Activate');
+        const body = status === 'suspended'
+            ? 'The customer can no longer pay on account until reactivated. Open invoices stay due.'
+            : status === 'closed' ? 'The account is closed permanently for new orders. It can be reactivated later if needed.' : 'Pay on Account becomes available again for this customer.';
+        this.confirm(`${label} this account?`, body, label, status === 'active' ? 'primary' : 'danger').then(ok => {
+            if (!ok) return;
+            this.post(`${API}/accounts/${this.selectedId}/status`, { status, reason: this.statusReason || null }, 'account:status', `Account ${status}`, () => { this.statusReason = ''; this.loadDetail(); this.loadDashboard(); });
+        });
+    }
+
+    submitLimit() {
+        if (this.selectedId == null || this.limitForm.newLimit === '') return;
+        const body: any = { newLimitMinor: this.toMinor(this.limitForm.newLimit), kind: this.limitForm.kind, reason: this.limitForm.reason || null };
+        if (this.limitForm.kind === 'temporary') body.expiresAt = this.endOfDayIso(this.limitForm.expiresAt);
+        this.post(`${API}/accounts/${this.selectedId}/limit`, body, 'account:limit', 'Credit limit updated', () => { this.limitForm.reason = ''; this.limitHistory = []; this.loadDetail(); this.loadDashboard(); });
+    }
+
+    loadAcctInvoices() {
+        if (this.selectedId == null) return;
+        this.acctInvoicesLoading = true;
+        this.http.get<any>(`${API}/invoices`, { params: { accountId: String(this.selectedId), page: '1', pageSize: '200' } }).subscribe({
+            next: r => { this.acctInvoices = this.asList<any>(r, 'items', 'invoices', 'rows'); this.acctInvoicesLoading = false; this.cdr.markForCheck(); },
+            error: e => { this.acctInvoicesLoading = false; this.notification.error(this.errMsg(e, 'Could not load invoices')); this.cdr.markForCheck(); },
+        });
+    }
+
+    loadLedger() {
+        if (this.selectedId == null) return;
+        this.ledgerLoading = true;
+        this.http.get<any>(`${API}/accounts/${this.selectedId}/ledger`, { params: { page: String(this.ledgerPage), pageSize: '50' } }).subscribe({
+            next: r => { this.ledger = this.asList<any>(r, 'items', 'rows', 'ledger'); this.ledgerTotal = this.num(r?.total ?? r?.totalItems); this.ledgerLoading = false; this.cdr.markForCheck(); },
+            error: e => { this.ledgerLoading = false; this.notification.error(this.errMsg(e, 'Could not load the ledger')); this.cdr.markForCheck(); },
+        });
+    }
+
+    openInvoices(): any[] { return this.acctInvoices.filter(i => this.isOpenInvoice(i)); }
+
+    allocTotalMinor(): number {
+        let total = 0;
+        for (const inv of this.openInvoices()) total += this.toMinor(this.settleAlloc[inv.id]);
+        return total;
+    }
+
+    submitSettlement() {
+        if (this.selectedId == null) return;
+        const amountMinor = this.toMinor(this.settleForm.amount);
+        if (amountMinor <= 0) return;
+        let allocations: any = 'auto';
+        if (this.settleForm.mode === 'explicit') {
+            allocations = this.openInvoices()
+                .map(inv => ({ invoiceId: inv.id, amountMinor: this.toMinor(this.settleAlloc[inv.id]) }))
+                .filter(x => x.amountMinor > 0);
+        }
+        const body: any = {
+            accountId: this.selectedId, method: this.settleForm.method, amountMinor, reference: this.settleForm.reference || null,
+            receivedAt: this.settleForm.receivedAt ? new Date(this.settleForm.receivedAt + 'T12:00:00').toISOString() : undefined,
+            allocations, note: this.settleForm.note || null,
+        };
+        const a = this.acct();
+        this.confirm('Record this settlement?', `${this.fmt(amountMinor, a?.currencyCode)} by ${this.methodLabel(this.settleForm.method)}${this.settleForm.reference ? ' (' + this.settleForm.reference + ')' : ''} will be applied to the account.`, 'Record', 'primary').then(ok => {
+            if (!ok) return;
+            this.post(`${API}/settlements`, body, 'settlement:create', 'Settlement recorded', () => {
+                this.settleForm = this.blankSettleForm();
+                this.settleAlloc = {};
+                this.acctInvoices = [];
+                this.ledger = [];
+                this.loadDetail();
+                this.loadDashboard();
+                this.setPane('invoices');
+            });
+        });
+    }
+
+    loadStatement() {
+        if (this.selectedId == null || !this.statementMonth) return;
+        const { from, to } = this.monthRange(this.statementMonth);
+        this.statementLoading = true;
+        this.statementHtml = null;
+        this.http.get<any>(`${API}/accounts/${this.selectedId}/statement`, { params: { from, to } }).subscribe({
+            next: s => { this.statement = s || null; this.statementLoading = false; this.cdr.markForCheck(); this.loadStatementHtml(from, to); },
+            error: e => { this.statementLoading = false; this.statement = null; this.notification.error(this.errMsg(e, 'Could not build the statement')); this.cdr.markForCheck(); },
+        });
+    }
+
+    private loadStatementHtml(from: string, to: string) {
+        this.http.get(`${API}/accounts/${this.selectedId}/statement.html`, { params: { from, to }, responseType: 'text' }).subscribe({
+            next: html => { this.statementHtml = html ? this.sanitizer.bypassSecurityTrustHtml(html) : null; this.cdr.markForCheck(); },
+            error: () => { this.statementHtml = null; this.cdr.markForCheck(); },
+        });
+    }
+
+    /** Fetches through HttpClient (so bearer sessions work) and opens the HTML in a new tab. */
+    openStatementTab() {
+        if (this.selectedId == null) return;
+        const { from, to } = this.monthRange(this.statementMonth);
+        this.busyKey = 'statement:open';
+        this.http.get(`${API}/accounts/${this.selectedId}/statement.html`, { params: { from, to }, responseType: 'text' }).subscribe({
+            next: html => {
+                this.busyKey = '';
+                const url = URL.createObjectURL(new Blob([html], { type: 'text/html' }));
+                window.open(url, '_blank', 'noopener');
+                setTimeout(() => URL.revokeObjectURL(url), 60_000);
+                this.cdr.markForCheck();
+            },
+            error: e => { this.busyKey = ''; this.notification.error(this.errMsg(e, 'Could not open the statement')); this.cdr.markForCheck(); },
+        });
+    }
+
+    loadAcctEvents() {
+        if (this.selectedId == null) return;
+        this.eventsLoading = true;
+        this.http.get<any>(`${API}/accounts/${this.selectedId}/events`, { params: { limit: '100' } }).subscribe({
+            next: r => { this.acctEvents = this.asList<any>(r, 'items', 'events', 'rows'); this.eventsLoading = false; this.cdr.markForCheck(); },
+            error: e => { this.eventsLoading = false; this.notification.error(this.errMsg(e, 'Could not load events')); this.cdr.markForCheck(); },
+        });
+    }
+
+    // ── Applications ─────────────────────────────────────────────────
+
+    setAppStatus(s: string) { this.appStatus = s; this.loadApplications(); }
+
+    loadApplications() {
+        this.appsLoading = true;
+        this.http.get<any>(`${API}/applications`, { params: this.chanParams({ status: this.appStatus }) }).subscribe({
+            next: r => {
+                this.applications = this.asList<any>(r, 'items', 'applications', 'rows');
+                if (this.appStatus === 'pending') this.pendingCount = this.applications.length;
+                this.appsLoading = false; this.cdr.markForCheck();
+            },
+            error: e => { this.appsLoading = false; this.notification.error(this.errMsg(e, 'Could not load applications')); this.cdr.markForCheck(); },
+        });
+    }
+
+    startApprove(a: any) {
+        this.rejectTarget = null;
+        this.approveTarget = a;
+        this.approveForm = { limit: this.major(a.requestedLimitMinor), termsDays: this.num(a.requestedTermsDays) || 30, note: '' };
+        this.cdr.markForCheck();
+    }
+
+    startReject(a: any) {
+        this.approveTarget = null;
+        this.rejectTarget = a;
+        this.rejectNote = '';
+        this.cdr.markForCheck();
+    }
+
+    cancelAppAction() { this.approveTarget = null; this.rejectTarget = null; this.cdr.markForCheck(); }
+
+    submitApprove() {
+        const a = this.approveTarget;
+        if (!a || this.approveForm.limit === '') return;
+        const body = { creditLimitMinor: this.toMinor(this.approveForm.limit), termsDays: this.num(this.approveForm.termsDays) || 30, note: this.approveForm.note || null };
+        this.post(`${API}/applications/${a.id}/approve`, body, 'app:' + a.id, `Approved — account opened for ${a.companyName}`, r => {
+            this.approveTarget = null;
+            this.loadApplications();
+            this.loadDashboard();
+            const id = r?.accountId ?? r?.account?.id;
+            if (id) this.notification.info('Open the Accounts tab to review the new account.');
+        }, e => {
+            if (e?.status === 409 && e?.error?.error === 'no_customer') {
+                this.notification.error(`No customer with the email ${a.email} exists yet — ask them to register on the storefront first, then approve.`);
+                return true;
+            }
+            return false;
+        });
+    }
+
+    submitReject() {
+        const a = this.rejectTarget;
+        if (!a) return;
+        this.confirm('Reject this application?', `${a.companyName} will be emailed the decision${this.rejectNote ? ' with your note' : ''}.`, 'Reject', 'danger').then(ok => {
+            if (!ok) return;
+            this.post(`${API}/applications/${a.id}/reject`, { note: this.rejectNote || null }, 'app:' + a.id, 'Application rejected', () => { this.rejectTarget = null; this.loadApplications(); });
+        });
+    }
+
+    // ── Invoices ─────────────────────────────────────────────────────
+
+    loadInvoices(resetPage: boolean) {
+        if (resetPage) this.invPage = 1;
+        this.invoicesLoading = true;
+        const params = this.chanParams({ status: this.invStatus, overdueOnly: this.invOverdueOnly ? '1' : '', page: this.invPage, pageSize: 50 });
+        this.http.get<any>(`${API}/invoices`, { params }).subscribe({
+            next: r => { this.invoices = this.asList<any>(r, 'items', 'invoices', 'rows'); this.invoicesTotal = this.num(r?.total ?? r?.totalItems); this.invoicesLoading = false; this.cdr.markForCheck(); },
+            error: e => { this.invoicesLoading = false; this.notification.error(this.errMsg(e, 'Could not load invoices')); this.cdr.markForCheck(); },
+        });
+    }
+
+    startInvAction(inv: any, kind: 'write_off' | 'void' | 'fee') {
+        this.invAction = { inv, kind, note: '', amount: '' };
+        this.cdr.markForCheck();
+    }
+
+    cancelInvAction() { this.invAction = null; this.cdr.markForCheck(); }
+
+    submitInvAction() {
+        const act = this.invAction;
+        if (!act) return;
+        const inv = act.inv;
+        const cur = inv.currencyCode;
+        const path = act.kind === 'write_off' ? 'write-off' : act.kind;
+        const body: any = { note: act.note || null };
+        if (act.kind === 'fee') body.amountMinor = this.toMinor(act.amount);
+        const title = act.kind === 'write_off' ? `Write off ${inv.invoiceNumber}?` : act.kind === 'void' ? `Void ${inv.invoiceNumber}?` : `Add a ${this.fmt(body.amountMinor, cur)} fee?`;
+        const text = act.kind === 'write_off' ? `${this.fmt(this.balanceOf(inv), cur)} is written off as bad debt. This cannot be undone.`
+            : act.kind === 'void' ? 'The invoice is cancelled and its charge reversed on the ledger.'
+            : `The fee is added to ${inv.invoiceNumber} and shown on the customer's next statement.`;
+        this.confirm(title, text, act.kind === 'fee' ? 'Add fee' : (act.kind === 'void' ? 'Void' : 'Write off'), act.kind === 'fee' ? 'primary' : 'danger').then(ok => {
+            if (!ok) return;
+            this.post(`${API}/invoices/${inv.id}/${path}`, body, 'invoice:' + inv.id, act.kind === 'fee' ? 'Fee added' : (act.kind === 'void' ? 'Invoice voided' : 'Invoice written off'), () => {
+                this.invAction = null;
+                this.afterInvoiceChange();
+            });
+        });
+    }
+
+    payLink(inv: any) {
+        if (this.busyKey) return;
+        this.busyKey = 'paylink:' + inv.id;
+        this.cdr.markForCheck();
+        this.http.post<any>(`${API}/invoices/${inv.id}/pay-link`, {}).subscribe({
+            next: r => {
+                this.busyKey = '';
+                if (r?.url) {
+                    this.lastPayLink = { invoiceNumber: inv.invoiceNumber, url: r.url };
+                    this.copyText(r.url, 'Pay link created and copied to the clipboard');
+                } else this.notification.error(r?.message || 'No link was returned');
+                this.afterInvoiceChange();
+                this.cdr.markForCheck();
+            },
+            error: e => { this.busyKey = ''; this.notification.error(this.errMsg(e, 'Could not create the pay link — is the channel\'s Stripe payment method configured?')); this.cdr.markForCheck(); },
+        });
+    }
+
+    private afterInvoiceChange() {
+        if (this.tab === 'invoices') this.loadInvoices(false);
+        if (this.selectedId != null) { this.acctInvoices = []; this.ledger = []; this.loadDetail(); if (this.pane === 'invoices' || this.pane === 'settle') this.loadAcctInvoices(); }
+        this.loadDashboard();
+    }
+
+    // ── Settlements ──────────────────────────────────────────────────
+
+    loadSettlements(resetPage: boolean) {
+        if (resetPage) this.setPage = 1;
+        this.settlementsLoading = true;
+        const params = this.chanParams({ method: this.setMethod, page: this.setPage, pageSize: 50 });
+        this.http.get<any>(`${API}/settlements`, { params }).subscribe({
+            next: r => { this.settlements = this.asList<any>(r, 'items', 'settlements', 'rows'); this.settlementsTotal = this.num(r?.total ?? r?.totalItems); this.settlementsLoading = false; this.cdr.markForCheck(); },
+            error: e => { this.settlementsLoading = false; this.notification.error(this.errMsg(e, 'Could not load settlements')); this.cdr.markForCheck(); },
+        });
+    }
+
+    startRefund(s: any) {
+        this.refundTarget = s;
+        this.refundForm = { amount: this.major(s.amountMinor), note: '' };
+        this.cdr.markForCheck();
+    }
+
+    cancelRefund() { this.refundTarget = null; this.cdr.markForCheck(); }
+
+    submitRefund() {
+        const s = this.refundTarget;
+        if (!s) return;
+        const amountMinor = this.toMinor(this.refundForm.amount);
+        if (amountMinor <= 0) return;
+        this.confirm('Record this refund?', `${this.fmt(amountMinor, s.currencyCode)} of settlement #${s.id} is reversed and the invoices it paid reopen. Refund the money through the original channel yourself.`, 'Record refund', 'danger').then(ok => {
+            if (!ok) return;
+            this.post(`${API}/settlements/${s.id}/refund`, { amountMinor, note: this.refundForm.note || null }, 'settlement:' + s.id, 'Refund recorded', () => {
+                this.refundTarget = null;
+                this.loadSettlements(false);
+                this.loadDashboard();
+            });
+        });
+    }
+
+    allocationCount(s: any): number {
+        const a = s?.allocations;
+        if (Array.isArray(a)) return a.length;
+        if (typeof a === 'string') { try { const p = JSON.parse(a); return Array.isArray(p) ? p.length : 0; } catch { return 0; } }
+        return 0;
+    }
+
+    // ── CSV export (premium) ─────────────────────────────────────────
+
+    exportCsv(kind: 'invoices' | 'settlements' | 'ledger', extra: Record<string, any>) {
+        if (this.busyKey) return;
+        this.busyKey = 'export:' + kind;
+        this.cdr.markForCheck();
+        const params = this.chanParams({ ...extra, status: kind === 'invoices' ? this.invStatus : '', method: kind === 'settlements' ? this.setMethod : '' });
+        this.http.get(`${API}/export/${kind}.csv`, { params, responseType: 'text' }).subscribe({
+            next: csv => {
+                this.busyKey = '';
+                const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+                const a = document.createElement('a');
+                a.href = url; a.download = `business-credit-${kind}-${this.isoDay(new Date())}.csv`;
+                document.body.appendChild(a); a.click(); a.remove();
+                setTimeout(() => URL.revokeObjectURL(url), 10_000);
+                this.cdr.markForCheck();
+            },
+            error: e => { this.busyKey = ''; this.notification.error(this.errMsg(e, 'Export failed')); this.cdr.markForCheck(); },
+        });
+    }
+
+    // ── Settings ─────────────────────────────────────────────────────
+
+    private settingsParams(): Record<string, string> {
+        return this.settingsChannelId != null ? { channelId: String(this.settingsChannelId) } : {};
+    }
+
+    loadConfig() {
+        this.cfgLoading = true;
+        this.cfgError = '';
+        this.http.get<any>(`${API}/config`, { params: this.settingsParams() }).subscribe({
+            next: c => {
+                const cfg = c?.config || c || {};
+                this.cfg = {
+                    ...cfg,
+                    requirePurchaseOrder: !!this.num(cfg.requirePurchaseOrder),
+                    allowStorefrontApplications: !!this.num(cfg.allowStorefrontApplications),
+                    cardSettlements: !!this.num(cfg.cardSettlements),
+                    statementEmails: !!this.num(cfg.statementEmails),
+                    autoSuspendAfterDays: cfg.autoSuspendAfterDays == null ? null : this.num(cfg.autoSuspendAfterDays),
+                    lateFeePercentMonthly: cfg.lateFeePercentMonthly == null ? null : Number(cfg.lateFeePercentMonthly),
+                };
+                this.cfgDefaultLimit = this.major(cfg.defaultLimitMinor);
+                const sched = Array.isArray(cfg.reminderSchedule) ? cfg.reminderSchedule : this.parseSchedule(String(cfg.reminderSchedule || '')) || [];
+                this.reminderScheduleText = sched.join(', ');
+                this.cfgLoading = false;
+                this.cdr.markForCheck();
+            },
+            error: e => { this.cfgLoading = false; this.cfg = null; this.cfgError = this.errMsg(e, 'Could not load the settings'); this.cdr.markForCheck(); },
+        });
+    }
+
+    scheduleInvalid(): boolean { return this.parseSchedule(this.reminderScheduleText) === null; }
+
+    /** "-3, 0, 7" → [-3, 0, 7]; null when a token is not a whole number. Empty text = empty schedule. */
+    private parseSchedule(text: string): number[] | null {
+        const t = (text || '').replace(/^\[|\]$/g, '').trim();
+        if (!t) return [];
+        const out: number[] = [];
+        for (const tok of t.split(/[,\s]+/).filter(Boolean)) {
+            if (!/^-?\d+$/.test(tok)) return null;
+            out.push(Number(tok));
+        }
+        return Array.from(new Set(out)).sort((a, b) => a - b);
+    }
+
+    saveConfig() {
+        if (!this.cfg) return;
+        const sched = this.parseSchedule(this.reminderScheduleText);
+        if (sched === null) return;
+        const c = this.cfg;
+        const body: any = {
+            currencyCode: (c.currencyCode || 'GBP').toUpperCase(), defaultTermsDays: this.num(c.defaultTermsDays), defaultLimitMinor: this.toMinor(this.cfgDefaultLimit),
+            graceDays: this.num(c.graceDays), invoicePrefix: c.invoicePrefix || 'INV-', statementDay: Math.min(28, Math.max(1, this.num(c.statementDay) || 1)),
+            statementEmails: !!c.statementEmails, reminderSchedule: sched,
+            autoSuspendAfterDays: c.autoSuspendAfterDays === '' || c.autoSuspendAfterDays == null ? null : this.num(c.autoSuspendAfterDays),
+            lateFeePercentMonthly: c.lateFeePercentMonthly === '' || c.lateFeePercentMonthly == null ? null : Number(c.lateFeePercentMonthly),
+            lateFeeGraceDays: this.num(c.lateFeeGraceDays), requirePurchaseOrder: !!c.requirePurchaseOrder,
+            allowStorefrontApplications: !!c.allowStorefrontApplications, cardSettlements: !!c.cardSettlements,
+            remittanceText: c.remittanceText || null, businessName: c.businessName || null, notifyEmail: c.notifyEmail || null,
+            replyTo: c.replyTo || null, storefrontBaseUrl: c.storefrontBaseUrl || null, emailFooter: c.emailFooter || null,
+        };
+        if (this.settingsChannelId != null) body.channelId = this.settingsChannelId;
+        this.cfgSaving = true;
+        this.http.post<any>(`${API}/config`, body, { params: this.settingsParams() }).subscribe({
+            next: () => { this.cfgSaving = false; this.notification.success('Settings saved'); this.loadConfig(); this.cdr.markForCheck(); },
+            error: e => { this.cfgSaving = false; this.notification.error(this.errMsg(e, 'Could not save settings')); this.cdr.markForCheck(); },
+        });
+    }
+
+    loadPreview() {
+        this.previewLoading = true;
+        this.http.get<any>(`${API}/dunning/preview`, { params: { kind: this.previewKind, ...this.settingsParams() } }).subscribe({
+            next: p => {
+                this.preview = p || null;
+                this.previewHtml = p?.html ? this.sanitizer.bypassSecurityTrustHtml(p.html) : null;
+                this.previewLoading = false; this.cdr.markForCheck();
+            },
+            error: e => { this.previewLoading = false; this.preview = null; this.previewHtml = null; this.notification.error(this.errMsg(e, 'Could not render the preview')); this.cdr.markForCheck(); },
+        });
+    }
+
+    sendTest() {
+        const to = (this.testTo || '').trim();
+        if (!to) return;
+        this.testSending = true;
+        const body: any = { kind: this.previewKind, to };
+        if (this.settingsChannelId != null) body.channelId = this.settingsChannelId;
+        this.http.post<any>(`${API}/dunning/test-email`, body).subscribe({
+            next: r => {
+                this.testSending = false;
+                if (r && r.ok === false) this.notification.error(r.reason || r.message || 'The mailer refused the message');
+                else this.notification.success(`Test email sent to ${to}`);
+                this.cdr.markForCheck();
+            },
+            error: e => { this.testSending = false; this.notification.error(this.errMsg(e, 'Could not send the test email')); this.cdr.markForCheck(); },
+        });
+    }
+
+    runDunning() {
+        this.confirm('Run the daily process now?', 'Overdue invoices are marked, reminders and statements are emailed to customers, late fees applied and accounts suspended according to the settings. This is the same job the worker runs every morning.', 'Run now', 'primary').then(ok => {
+            if (!ok) return;
+            this.dunningRunning = true;
+            this.cdr.markForCheck();
+            this.http.post<any>(`${API}/dunning/run`, {}).subscribe({
+                next: r => {
+                    this.dunningRunning = false;
+                    this.dunningReport = r?.report || r || {};
+                    this.notification.success('Daily run finished');
+                    this.loadDashboard();
+                    this.cdr.markForCheck();
+                },
+                error: e => { this.dunningRunning = false; this.notification.error(this.errMsg(e, 'The run failed')); this.cdr.markForCheck(); },
+            });
+        });
+    }
+
+    reportRows(): Array<{ key: string; value: string }> {
+        const r = this.dunningReport;
+        if (!r || typeof r !== 'object') return [];
+        const labels: Record<string, string> = {
+            scanned: 'Invoices scanned', markedOverdue: 'Marked overdue', remindersSent: 'Reminders sent', feesApplied: 'Late fees applied',
+            suspended: 'Accounts suspended', tempLimitsExpired: 'Temporary limits expired', statementsSent: 'Statements sent', creditApplied: 'Held credit applied', errors: 'Errors',
+        };
+        return Object.keys(r).map(k => {
+            const v = r[k];
+            const value = Array.isArray(v) ? (v.length ? v.map(x => typeof x === 'string' ? x : JSON.stringify(x)).join('; ') : 'none') : (v && typeof v === 'object' ? JSON.stringify(v) : String(v ?? '—'));
+            return { key: labels[k] || k, value };
+        });
+    }
+
+    // ── Licence & billing (same flow as every HULO plugin) ───────────
+
+    licenceKeyInput = '';
+    activating = false;
+    buyPlan: 'monthly' | 'annual' | 'lifetime' = 'monthly';
+    buying = false;
+    claim: any = null;
+    portalOpening = false;
+    private claimTimer: any = null;
+
+    buyLicence() {
+        this.buying = true;
+        this.http.post<any>(`${API}/licence/purchase-link`, { plan: this.buyPlan }).subscribe({
+            next: r => {
+                this.buying = false;
+                if (r?.url) {
+                    window.open(r.url, '_blank', 'noopener');
+                    this.claim = { state: 'pending' };
+                    this.startClaimPoll();
+                }
+                this.cdr.markForCheck();
+            },
+            error: e => { this.buying = false; this.notification.error(this.errMsg(e, 'Could not start checkout — try again shortly')); this.cdr.markForCheck(); },
+        });
+    }
+
+    buyLifetime() { this.buyPlan = 'lifetime'; this.buyLicence(); }
+
+    checkClaim(force = false) {
+        this.http.get<any>(`${API}/licence/claim-status` + (force ? '?check=1' : '')).subscribe({
+            next: r => {
+                const wasPending = this.claim?.state === 'pending';
+                this.claim = r;
+                if (r?.state === 'pending') { if (!this.claimTimer) this.startClaimPoll(); }
+                else this.stopClaimPoll();
+                if (r?.licensed && (wasPending || r?.state === 'installed') && !this.meta?.licensed) {
+                    this.notification.success('Licence installed — all features enabled');
+                    this.loadMeta();
+                }
+                this.cdr.markForCheck();
+            },
+            error: () => undefined,
+        });
+    }
+
+    private startClaimPoll() { this.stopClaimPoll(); this.claimTimer = setInterval(() => this.checkClaim(false), 15000); }
+    private stopClaimPoll() { if (this.claimTimer) { clearInterval(this.claimTimer); this.claimTimer = null; } }
+
+    licenceLabel(): string {
+        const l: any = this.meta?.licence;
+        if (!l) return 'active licence';
+        const d = (s: string) => new Date(s).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+        if (l.master) return 'master licence — covers every HULO plugin on this server';
+        if (l.plan === 'lifetime') return 'lifetime licence — never expires, every update included';
+        if (l.trialEndsAt && new Date(l.trialEndsAt).getTime() > Date.now()) {
+            return `free trial on the ${l.plan} plan — first charge on ${d(l.trialEndsAt)}; cancel any time before then via Manage billing`;
+        }
+        return `${l.plan} subscription — renews automatically${l.expiresAt ? ' (current key valid until ' + d(l.expiresAt) + ')' : ''}`;
+    }
+
+    openPortal() {
+        this.portalOpening = true;
+        this.http.post<any>(`${API}/licence/portal-link`, {}).subscribe({
+            next: r => { this.portalOpening = false; if (r?.url) window.open(r.url, '_blank', 'noopener'); this.cdr.markForCheck(); },
+            error: e => { this.portalOpening = false; this.notification.error(this.errMsg(e, 'Could not open the billing portal')); this.cdr.markForCheck(); },
+        });
+    }
+
+    activateLicence() {
+        const key = (this.licenceKeyInput || '').trim();
+        if (!key) return;
+        this.activating = true;
+        this.http.post<any>(`${API}/licence/activate`, { key }).subscribe({
+            next: r => {
+                this.activating = false;
+                this.licenceKeyInput = '';
+                this.notification.success(r?.message || 'Licence activated — all features enabled');
+                this.loadMeta();
+                this.cdr.markForCheck();
+            },
+            error: e => {
+                this.activating = false;
+                this.notification.error(this.errMsg(e, 'That key did not validate — check it was copied completely'));
+                this.cdr.markForCheck();
+            },
+        });
+    }
+
+    updateAvailable(): boolean {
+        const u = this.meta?.update;
+        return !!(u && u.latest && u.updateAvailable !== false && u.latest !== this.meta?.version);
+    }
+
+    runUpdate() {
+        const target = this.meta?.update?.latest;
+        this.confirm('Update the plugin now?', `Installs ${this.meta?.name} ${target} through the host's package manager and restarts the server. The admin UI will be unavailable for a minute.`, 'Update', 'primary').then(ok => {
+            if (!ok) return;
+            this.updating = true;
+            this.updateMessage = '';
+            this.cdr.markForCheck();
+            this.http.post<any>(`${API}/update/run`, { version: target }).subscribe({
+                next: r => { this.updating = false; this.updateMessage = r?.message || 'Update started — the server is restarting.'; this.notification.success(this.updateMessage); this.cdr.markForCheck(); },
+                error: e => { this.updating = false; this.updateMessage = this.errMsg(e, 'The update could not be started — run the install command on the server instead.'); this.notification.error(this.updateMessage); this.cdr.markForCheck(); },
+            });
+        });
+    }
+
+    // ── Shared HTTP + dialog helpers ─────────────────────────────────
+
+    /**
+     * POST with the single-flight `busyKey` guard. A 402 from a premium
+     * endpoint is turned into a licence notification; `onError` may claim
+     * an error (return true) to suppress the generic toast.
+     */
+    private post(url: string, body: any, busyKey: string, okMessage: string, after: (r: any) => void, onError?: (e: any) => boolean) {
+        if (this.busyKey) return;
+        this.busyKey = busyKey;
+        this.cdr.markForCheck();
+        this.http.post<any>(url, body).subscribe({
+            next: r => {
+                this.busyKey = '';
+                if (r && r.ok === false) this.notification.error(r.message || r.error || 'The action was refused');
+                else this.notification.success(r?.message || okMessage);
+                after(r);
+                this.cdr.markForCheck();
+            },
+            error: e => {
+                this.busyKey = '';
+                if (!(onError && onError(e))) this.notification.error(this.errMsg(e, 'The action failed'));
+                this.cdr.markForCheck();
+            },
+        });
+    }
+
+    private confirm(title: string, body: string, okLabel: string, style: 'primary' | 'danger'): Promise<boolean> {
+        return new Promise(resolve => {
+            this.modal.dialog<boolean>({
+                title,
+                body,
+                buttons: [
+                    { type: 'secondary', label: 'Back' },
+                    { type: style, label: okLabel, returnValue: true },
+                ],
+            }).subscribe({ next: v => resolve(!!v), error: () => resolve(false) });
+        });
+    }
+
+    copyText(text: string, okMessage = 'Copied to the clipboard') {
+        const clip = navigator.clipboard;
+        if (!clip) { this.notification.info(text); return; }
+        clip.writeText(text).then(() => this.notification.success(okMessage), () => this.notification.info(text));
+    }
+
+    // ── Derived values for the template ──────────────────────────────
+
+    /** Reads a number from the dashboard, tolerating a few plausible key shapes. */
+    kpiNum(key: string): number {
+        const d = this.dashboard;
+        if (!d) return 0;
+        const aliases: Record<string, string[]> = {
+            totalExposureMinor: ['totalExposureMinor', 'exposureMinor', 'totals.exposureMinor', 'totals.totalExposureMinor'],
+            totalOverdueMinor: ['totalOverdueMinor', 'overdueMinor', 'totals.overdueMinor', 'totals.totalOverdueMinor'],
+            creditBalanceMinor: ['creditBalanceHeldMinor', 'creditBalanceMinor', 'creditHeldMinor', 'totals.creditBalanceMinor'],
+            dueIn7DaysMinor: ['dueIn7DaysMinor', 'dueIn7Days.amountMinor', 'dueIn7Days.minor', 'totals.dueIn7DaysMinor'],
+            dueIn7DaysCount: ['dueIn7DaysCount', 'dueIn7Days.count', 'dueIn7Days'],
+            accountsActive: ['accountsByStatus.active', 'accounts.active', 'accountsActive'],
+            invoicesOverdue: ['overdueInvoiceCount', 'invoicesOverdue', 'overdueInvoices', 'overdueCount', 'invoices.overdue'],
+            applicationsPending: ['pendingApplications', 'applicationsPending', 'applications.pending'],
+        };
+        const paths = aliases[key] || (key.startsWith('accounts.') ? ['accountsByStatus.' + key.slice(9), key] : [key]);
+        for (const path of paths) {
+            const v = this.dig(d, path);
+            if (typeof v === 'number') return v;
+            if (typeof v === 'string' && v !== '' && !isNaN(Number(v))) return Number(v);
+        }
+        return 0;
+    }
+
+    pendingApplications(): number { return this.kpiNum('applicationsPending') || this.pendingCount; }
+
+    dashCurrency(): string { return this.dashboard?.currencyCode || this.cfg?.currencyCode || 'GBP'; }
+    cfgCurrency(): string { return this.cfg?.currencyCode || this.dashboard?.currencyCode || 'GBP'; }
+
+    agingRows(): Array<{ key: string; label: string; minor: number; pct: number }> {
+        const aging = this.dashboard?.aging;
+        if (!aging || typeof aging !== 'object') return [];
+        const rows = AGING_BUCKETS.map(b => ({ key: b.key, label: b.label, minor: this.num(aging[b.key]?.minor ?? aging[b.key]?.amountMinor ?? aging[b.key]), pct: 0 }));
+        const max = Math.max(0, ...rows.map(r => r.minor));
+        if (max <= 0) return rows.some(r => r.minor !== 0) ? rows : [];
+        for (const r of rows) r.pct = Math.max(0, Math.min(100, (r.minor / max) * 100));
+        return rows;
+    }
+
+    topExposures(): any[] { return this.asList<any>(this.dashboard, 'topExposures', 'top'); }
+
+    attentionCount(): number { return (this.kpiNum('totalOverdueMinor') > 0 ? 1 : 0) + this.pendingApplications(); }
+
+    statusSentence(): string {
+        if (!this.dashboard) return this.loading ? 'Loading…' : 'Dashboard unavailable.';
+        const parts: string[] = [];
+        const od = this.kpiNum('totalOverdueMinor'); if (od > 0) parts.push(`${this.fmt(od, this.dashCurrency())} overdue across accounts`);
+        const p = this.pendingApplications(); if (p) parts.push(`${p} credit application${p === 1 ? '' : 's'} waiting for a decision`);
+        const tier = this.premiumLocked
+            ? 'Free tier: accounts, Pay-on-Account, invoices, settlements and statements are active; pay links, reminders, late fees, auto-suspend and exports are waiting for a licence.'
+            : 'All features active.';
+        return parts.length ? `${parts.join(' · ')}. ${tier}` : `Nothing needs attention. ${tier}`;
+    }
+
+    usedPct(): number {
+        const a = this.avail();
+        const limit = this.num(a.effectiveLimitMinor) || this.num(a.creditLimitMinor);
+        if (limit <= 0) return this.num(a.exposureMinor) > 0 ? 100 : 0;
+        return Math.max(0, Math.min(100, (this.num(a.exposureMinor) / limit) * 100));
+    }
+
+    tempActive(a: any): boolean {
+        return !!a && a.tempLimitMinor != null && !!a.tempLimitExpiresAt && new Date(a.tempLimitExpiresAt).getTime() > Date.now();
+    }
+
+    accountLabel(a: any): string {
+        if (!a) return '—';
+        return a.companyName || this.customerName(a) || a.accountRef || (a.accountId != null ? '#' + a.accountId : (a.id != null ? '#' + a.id : '—'));
+    }
+
+    customerName(a: any): string {
+        if (!a) return '';
+        return a.customerName || [a.firstName, a.lastName].filter(Boolean).join(' ') || a.emailAddress || '';
+    }
+
+    balanceOf(inv: any): number {
+        if (!inv) return 0;
+        if (inv.balanceMinor != null) return this.num(inv.balanceMinor);
+        return Math.max(0, this.num(inv.amountMinor) + this.num(inv.lateFeeMinor) - this.num(inv.paidMinor));
+    }
+
+    isOpenInvoice(inv: any): boolean { return inv && (inv.status === 'open' || inv.status === 'part_paid' || inv.status === 'overdue'); }
+
+    invStatusLabel(s: string): string { return INVOICE_STATUSES.find(x => x.key === s)?.label || s || '—'; }
+    methodLabel(m: string): string { return SETTLEMENT_METHODS.find(x => x.key === m)?.label || m || '—'; }
+
+    statusClass(s: string): string {
+        switch (s) {
+            case 'active': case 'paid': case 'approved': case 'completed': return 'lvl-ok';
+            case 'pending': case 'open': case 'part_paid': return 'lvl-info';
+            case 'suspended': case 'overdue': case 'rejected': case 'failed': return 'lvl-bad';
+            case 'closed': case 'written_off': case 'void': case 'withdrawn': case 'refunded': return 'lvl-warn';
+            default: return '';
+        }
+    }
+
+    ledgerClass(kind: string): string {
+        switch (kind) {
+            case 'charge': case 'fee': return 'lvl-warn';
+            case 'payment': case 'credit_note': return 'lvl-ok';
+            case 'write_off': case 'refund': return 'lvl-bad';
+            case 'adjustment': return 'lvl-info';
+            default: return '';
+        }
+    }
+
+    eventClass(type: string): string {
+        if (!type) return '';
+        if (/suspended|overdue|rejected|written_off|void|fee/.test(type)) return 'lvl-bad';
+        if (/approved|paid|settlement|reactivated|created/.test(type)) return 'lvl-ok';
+        if (/reminder|statement|limit/.test(type)) return 'lvl-info';
+        return '';
+    }
+
+    payloadText(p: any): string {
+        if (p == null || p === '') return '—';
+        let obj: any = p;
+        if (typeof p === 'string') { try { obj = JSON.parse(p); } catch { return p; } }
+        if (obj && typeof obj === 'object') {
+            return Object.keys(obj).map(k => `${k}: ${typeof obj[k] === 'object' ? JSON.stringify(obj[k]) : obj[k]}`).join(' · ');
+        }
+        return String(obj);
+    }
+
+    /** Template-safe rendering of a `{{var}}` placeholder (a literal in the template would be parsed as ICU). */
+    tv(name: string): string { return '{{' + name + '}}'; }
+
+    padSeq(n: any): string { return String(this.num(n) || 1).padStart(6, '0'); }
+
+    hasMore(count: number, page: number, total: number): boolean {
+        if (total > 0) return page * (count || 1) < total && count > 0;
+        return count >= 25;
+    }
+
+    /** Minor units → localised currency string via Intl; falls back to a plain decimal for unknown codes. */
+    fmt(minor: number | string | null | undefined, currency?: string | null): string {
+        if (minor == null || minor === '' || isNaN(Number(minor))) return '—';
+        const major = Number(minor) / 100;
+        const cur = currency || this.dashCurrency();
+        try { return new Intl.NumberFormat(undefined, { style: 'currency', currency: cur }).format(major); } catch { /* unknown code */ }
+        return major.toFixed(2) + ' ' + cur;
+    }
+
+    /** "12.34" → 1234; tolerant of blanks and thousands separators. */
+    toMinor(v: any): number {
+        if (v == null || v === '') return 0;
+        const n = Number(String(v).replace(/[,\s]/g, ''));
+        return isNaN(n) ? 0 : Math.round(n * 100);
+    }
+
+    /** Minor → "12.34" for form inputs. */
+    major(minor: any): string {
+        const n = Number(minor);
+        return minor == null || isNaN(n) ? '' : (n / 100).toFixed(2);
+    }
+
+    isNeg(v: any): boolean { return this.num(v) < 0; }
+
+    webhookUrl(): string { return `${this.serverSettings?.publicBaseUrl || 'https://<publicBaseUrl>'}/business-credit/stripe-webhook`; }
+
+    num(v: any): number {
+        if (v === true) return 1;
+        const n = Number(v);
+        return v == null || v === '' || isNaN(n) ? 0 : n;
+    }
+
+    // ── Normalisers ──────────────────────────────────────────────────
+
+    private blankNewAccount(): any {
+        return { customerId: null, customerLabel: '', creditLimit: '', termsDays: 30, companyName: '', billingEmail: '', requirePurchaseOrder: false };
+    }
+
+    private blankSettleForm(): any {
+        return { method: 'bank_transfer', amount: '', reference: '', receivedAt: this.isoDay(new Date()), note: '', mode: 'auto' };
+    }
+
+    private currentMonth(): string {
+        const d = new Date();
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    }
+
+    private monthRange(ym: string): { from: string; to: string } {
+        const [y, m] = ym.split('-').map(Number);
+        const from = `${y}-${String(m).padStart(2, '0')}-01`;
+        const last = new Date(y, m, 0).getDate();
+        const to = `${y}-${String(m).padStart(2, '0')}-${String(last).padStart(2, '0')}`;
+        return { from, to };
+    }
+
+    private isoDay(d: Date): string {
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    }
+
+    private endOfDayIso(day: string): string | null {
+        if (!day) return null;
+        const d = new Date(day + 'T23:59:59');
+        return isNaN(d.getTime()) ? null : d.toISOString();
+    }
+
+    private asList<T>(r: any, ...keys: string[]): T[] {
+        if (Array.isArray(r)) return r as T[];
+        if (r && typeof r === 'object') {
+            for (const k of keys) if (Array.isArray(r[k])) return r[k] as T[];
+        }
+        return [];
+    }
+
+    private dig(obj: any, path: string): any {
+        return path.split('.').reduce((acc, k) => (acc && typeof acc === 'object' ? acc[k] : undefined), obj);
+    }
+
+    /** Error → message. HTTP 402 from a premium endpoint gets a licence-specific line. */
+    private errMsg(e: any, fallback: string): string {
+        let body: any = e?.error;
+        if (typeof body === 'string') { try { body = JSON.parse(body); } catch { body = { message: body }; } }
+        if (e?.status === 402 || body?.error === 'licence_required') {
+            const f = body?.feature ? String(body.feature).replace(/_/g, ' ') : 'this feature';
+            return `${f[0].toUpperCase() + f.slice(1)} needs a licence — start the free trial or activate a key at the top of this page.`;
+        }
+        if (e?.status === 403) return 'You do not have permission for this action.';
+        return body?.message || (typeof body?.error === 'string' && body.error !== 'forbidden' ? body.error : '') || e?.message || fallback;
+    }
+}

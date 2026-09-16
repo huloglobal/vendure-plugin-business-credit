@@ -1,0 +1,19 @@
+/**
+ * Module C — reminders, late fees, auto-suspend, statement emails and the
+ * transactional customer emails. Registered by `src/plugin.ts`.
+ */
+export { DunningService, STOREFRONT_PATHS, toDunningConfig } from './dunning.service';
+export { DunningCron, DUNNING_DEFAULT_CRON } from './dunning.cron';
+export { MailerService } from './mailer.service';
+export type { MailSender } from './mailer.service';
+export { DunningController } from './dunning.controller';
+export { DEFAULT_TEMPLATES, renderHtml, renderKind, renderTemplate, sampleVars } from './templates';
+export {
+    cronExpressionForDailyAt, daysSinceDue, isOverdue, isStatementDay, lastMonthPeriod, lateFeeForPeriod, monthPeriod,
+    parseSchedule, pickReminder, reminderDaysDue, reminderKindForDay,
+} from './schedule';
+export type { LateFee, LateFeeInput, ReminderKind, StatementPeriod } from './schedule';
+export { EMAIL_KINDS, isEmailKind } from './types';
+export type {
+    DunningConfig, DunningReport, DunningSkipped, EmailKind, EmailTemplate, EmailVars, RenderedEmail, SendMailInput, SendMailResult,
+} from './types';

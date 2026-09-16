@@ -1,0 +1,235 @@
+import { Body, Controller, Get, Param, Post, Query, Req, Res } from '@nestjs/common';
+import type { Request, Response } from 'express';
+import { AdministratorService, Ctx, Permission, RequestContext } from '@vendure/core';
+
+import { AccountStatus, ApplicationStatus } from '../schema';
+import { hasPremium } from '../runtime';
+import { AccountsService } from './accounts.service';
+import { ConfigService } from './config.service';
+import { BusinessCreditError } from './types';
+
+/** Customer-level permissions: reads need ReadCustomer, writes UpdateCustomer. */
+function denyUnlessAdmin(ctx: RequestContext, res: Response, write: boolean): boolean {
+    const needed = write ? [Permission.UpdateCustomer] : [Permission.ReadCustomer];
+    if (!ctx.userHasPermissions(needed)) {
+        res.status(403).json({ error: 'forbidden' });
+        return true;
+    }
+    return false;
+}
+
+/** Runs a service call and maps BusinessCreditError → its HTTP status, anything else → 500. */
+async function respond(res: Response, fn: () => Promise<unknown>, okStatus = 200): Promise<void> {
+    try {
+        const body = await fn();
+        res.status(okStatus).json(body ?? {});
+    } catch (e: any) {
+        if (e instanceof BusinessCreditError) {
+            res.status(e.status).json(e.toJSON());
+            return;
+        }
+        res.status(500).json({ error: 'internal', message: String(e?.message || e) });
+    }
+}
+
+function bool(v: unknown): boolean {
+    return v === true || v === 1 || v === '1' || v === 'true';
+}
+
+/**
+ * Admin surface under `/business-credit` (Nest merges controllers with the
+ * same prefix; the settlements and dunning controllers add their routes).
+ *
+ *   GET  dashboard?channelId=<id|all>
+ *   GET  config?channelId=            POST config { channelId?, ...patch }
+ *   GET  accounts?channelId&status&search&overdueOnly&page&pageSize
+ *   POST accounts { customerId, channelId?, creditLimitMinor?, termsDays?, ... }
+ *   GET  accounts/:id                 → { account, availability, events, limitHistory }
+ *   POST accounts/:id                 (update fields)
+ *   POST accounts/:id/status { status, reason? }
+ *   POST accounts/:id/limit  { newLimitMinor, kind, expiresAt?, reason? }
+ *   GET  accounts/:id/limit-history   GET accounts/:id/events?limit
+ *   GET  applications?channelId&status&page&pageSize
+ *   POST applications (admin-created) { customerId?|email, companyName, ... }
+ *   POST applications/:id/approve { creditLimitMinor, termsDays?, note? }
+ *   POST applications/:id/reject  { note? }
+ *   GET  customers/search?q=&channelId=
+ */
+@Controller('business-credit')
+export class AccountsController {
+    constructor(
+        private accounts: AccountsService,
+        private config: ConfigService,
+        private administratorService: AdministratorService,
+    ) {}
+
+    private async actor(ctx: RequestContext): Promise<string> {
+        try {
+            if (ctx.activeUserId) {
+                const admin = await this.administratorService.findOneByUserId(ctx, ctx.activeUserId);
+                const name = [admin?.firstName, admin?.lastName].filter(Boolean).join(' ').trim();
+                if (name) return name;
+                if (admin?.emailAddress) return admin.emailAddress;
+            }
+        } catch { /* fall through */ }
+        return 'admin';
+    }
+
+    /** `?channelId=` → that channel; `all` → undefined (every channel); omitted → the request's channel. */
+    private channelFrom(ctx: RequestContext, raw?: string, allowAll = true): number | undefined {
+        if (raw === 'all' && allowAll) return undefined;
+        const n = Number(raw);
+        return Number.isFinite(n) && n > 0 ? n : Number(ctx.channelId);
+    }
+
+    // ── Dashboard / config ──────────────────────────────────────────────
+    @Get('dashboard')
+    async dashboard(@Ctx() ctx: RequestContext, @Res() res: Response, @Query('channelId') channelId?: string) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        await respond(res, () => this.accounts.dashboard(this.channelFrom(ctx, channelId)));
+    }
+
+    @Get('config')
+    async getConfig(@Ctx() ctx: RequestContext, @Res() res: Response, @Query('channelId') channelId?: string) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        if (channelId === 'all') {
+            await respond(res, async () => ({ premium: hasPremium(), configs: await this.config.listConfigs() }));
+            return;
+        }
+        await respond(res, async () => ({ premium: hasPremium(), config: await this.config.getConfig(this.channelFrom(ctx, channelId, false) as number) }));
+    }
+
+    @Post('config')
+    async updateConfig(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        const channelId = this.channelFrom(ctx, body?.channelId != null ? String(body.channelId) : undefined, false) as number;
+        const actor = await this.actor(ctx);
+        await respond(res, async () => ({ config: await this.config.updateConfig(channelId, body || {}, actor) }));
+    }
+
+    // ── Accounts ────────────────────────────────────────────────────────
+    @Get('accounts')
+    async listAccounts(
+        @Ctx() ctx: RequestContext, @Res() res: Response,
+        @Query('channelId') channelId?: string, @Query('status') status?: string, @Query('search') search?: string,
+        @Query('overdueOnly') overdueOnly?: string, @Query('page') page?: string, @Query('pageSize') pageSize?: string,
+    ) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        await respond(res, () => this.accounts.listAccounts({
+            channelId: this.channelFrom(ctx, channelId),
+            status: (status || 'all') as AccountStatus | 'all',
+            search, overdueOnly: bool(overdueOnly),
+            page: Number(page) || 1, pageSize: Number(pageSize) || 50,
+        }));
+    }
+
+    @Post('accounts')
+    async createAccount(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        const actor = await this.actor(ctx);
+        await respond(res, async () => ({
+            account: await this.accounts.createAccount({
+                ...(body || {}),
+                channelId: this.channelFrom(ctx, body?.channelId != null ? String(body.channelId) : undefined, false) as number,
+                customerId: Number(body?.customerId),
+            }, actor),
+        }), 201);
+    }
+
+    @Get('accounts/:id')
+    async getAccount(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        await respond(res, async () => {
+            const account = await this.accounts.getAccount(Number(id));
+            if (!account) throw new BusinessCreditError(404, 'account_not_found');
+            const [events, limitHistory] = await Promise.all([this.accounts.listEvents(account.id, 20), this.accounts.limitHistory(account.id)]);
+            return { account, availability: this.accounts.availabilityFor(account), events, limitHistory, premium: hasPremium() };
+        });
+    }
+
+    @Post('accounts/:id')
+    async updateAccount(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        const actor = await this.actor(ctx);
+        await respond(res, async () => ({ account: await this.accounts.updateAccount(Number(id), body || {}, actor) }));
+    }
+
+    @Post('accounts/:id/status')
+    async setStatus(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        const actor = await this.actor(ctx);
+        await respond(res, async () => ({ account: await this.accounts.setStatus(Number(id), String(body?.status || '') as AccountStatus, body?.reason, actor) }));
+    }
+
+    @Post('accounts/:id/limit')
+    async adjustLimit(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        const actor = await this.actor(ctx);
+        await respond(res, async () => ({
+            account: await this.accounts.adjustLimit(Number(id), {
+                newLimitMinor: Number(body?.newLimitMinor), kind: body?.kind === 'temporary' ? 'temporary' : 'permanent',
+                expiresAt: body?.expiresAt ?? null, reason: body?.reason ?? null,
+            }, actor),
+        }));
+    }
+
+    @Get('accounts/:id/limit-history')
+    async limitHistory(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        await respond(res, async () => ({ items: await this.accounts.limitHistory(Number(id)) }));
+    }
+
+    @Get('accounts/:id/events')
+    async events(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Query('limit') limit?: string) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        await respond(res, async () => ({ items: await this.accounts.listEvents(Number(id), Number(limit) || 50) }));
+    }
+
+    // ── Applications ────────────────────────────────────────────────────
+    @Get('applications')
+    async listApplications(
+        @Ctx() ctx: RequestContext, @Res() res: Response,
+        @Query('channelId') channelId?: string, @Query('status') status?: string, @Query('page') page?: string, @Query('pageSize') pageSize?: string,
+    ) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        await respond(res, () => this.accounts.listApplications({
+            channelId: this.channelFrom(ctx, channelId), status: (status || 'all') as ApplicationStatus | 'all',
+            page: Number(page) || 1, pageSize: Number(pageSize) || 50,
+        }));
+    }
+
+    @Post('applications')
+    async createApplication(@Ctx() ctx: RequestContext, @Res() res: Response, @Req() req: Request, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        const actor = await this.actor(ctx);
+        const channelId = this.channelFrom(ctx, body?.channelId != null ? String(body.channelId) : undefined, false) as number;
+        await respond(res, async () => ({
+            application: await this.accounts.submitApplication(channelId, body || {}, {
+                customerId: body?.customerId ? Number(body.customerId) : null, ip: req?.ip ?? null, byAdmin: true, actor,
+            }),
+        }), 201);
+    }
+
+    @Post('applications/:id/approve')
+    async approve(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        const actor = await this.actor(ctx);
+        await respond(res, () => this.accounts.approveApplication(Number(id), {
+            creditLimitMinor: Number(body?.creditLimitMinor), termsDays: body?.termsDays != null ? Number(body.termsDays) : undefined, note: body?.note ?? null,
+        }, actor));
+    }
+
+    @Post('applications/:id/reject')
+    async reject(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        const actor = await this.actor(ctx);
+        await respond(res, async () => ({ application: await this.accounts.rejectApplication(Number(id), body?.note, actor) }));
+    }
+
+    // ── Customer picker ─────────────────────────────────────────────────
+    @Get('customers/search')
+    async searchCustomers(@Ctx() ctx: RequestContext, @Res() res: Response, @Query('q') q?: string, @Query('channelId') channelId?: string) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        await respond(res, async () => ({ items: await this.accounts.searchCustomers(this.channelFrom(ctx, channelId, false) as number, q || '') }));
+    }
+}

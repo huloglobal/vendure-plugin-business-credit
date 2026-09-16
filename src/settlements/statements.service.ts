@@ -1,0 +1,203 @@
+import { adapterFor } from '@huloglobal/vendure-licence-sdk';
+import { Injectable, OnModuleInit } from '@nestjs/common';
+import { Logger, TransactionalConnection } from '@vendure/core';
+
+import { formatMinor } from '../money';
+import { T, ensureBusinessCreditSchema } from '../schema';
+import { agingBuckets, statementLines } from './aging';
+import { SettlementsService, toIso } from './settlements.service';
+import { SettlementsError, Statement, StatementAccount, StatementBranding } from './types';
+
+const loggerCtx = 'BusinessCredit:Statements';
+
+/** `{from, to}` covering a calendar month in UTC (`to` = last millisecond of the month). */
+export function monthlyPeriod(year: number, month: number): { from: Date; to: Date } {
+    const y = Math.floor(Number(year));
+    const m = Math.floor(Number(month));
+    if (!Number.isInteger(y) || !Number.isInteger(m) || m < 1 || m > 12) throw new SettlementsError('invalid_period', 'year/month out of range', 400);
+    const from = new Date(Date.UTC(y, m - 1, 1, 0, 0, 0, 0));
+    const to = new Date(Date.UTC(y, m, 1, 0, 0, 0, 0) - 1);
+    return { from, to };
+}
+
+/** The calendar month before `now` (the statement the dunning cron emails). */
+export function previousMonthPeriod(now: Date = new Date()): { from: Date; to: Date; year: number; month: number } {
+    const y = now.getUTCFullYear();
+    const m = now.getUTCMonth(); // 0-based → previous month is m (1-based m-1+1)
+    const year = m === 0 ? y - 1 : y;
+    const month = m === 0 ? 12 : m;
+    return { ...monthlyPeriod(year, month), year, month };
+}
+
+/** Accepts `YYYY-MM-DD`, ISO datetime or Date. `endOfDay` pads a bare date to 23:59:59.999. */
+export function parsePeriodDate(value: unknown, endOfDay: boolean): Date | null {
+    if (value === undefined || value === null || value === '') return null;
+    if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value;
+    const s = String(value).trim();
+    const bare = /^\d{4}-\d{2}-\d{2}$/.test(s);
+    const d = new Date(bare ? `${s}T${endOfDay ? '23:59:59.999' : '00:00:00.000'}Z` : s);
+    return Number.isNaN(d.getTime()) ? null : d;
+}
+
+function esc(s: unknown): string {
+    return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function dateOnly(iso: string): string {
+    return iso ? iso.slice(0, 10) : '';
+}
+
+/**
+ * Account statements: opening balance, the period's ledger lines with a
+ * running balance, closing balance, aging of what is still open. Rendered
+ * to HTML for the admin preview / customer page and to text for emails
+ * (Module C sends them).
+ */
+@Injectable()
+export class StatementsService implements OnModuleInit {
+    constructor(private connection: TransactionalConnection, private settlements: SettlementsService) {}
+
+    private get db() {
+        return adapterFor(this.connection.rawConnection);
+    }
+
+    async onModuleInit() {
+        try {
+            await ensureBusinessCreditSchema(this.db);
+        } catch (e: any) {
+            Logger.error(`business-credit schema init failed: ${e?.message || e}`, loggerCtx);
+        }
+    }
+
+    private async loadAccount(accountId: number): Promise<StatementAccount> {
+        const [r] = await this.db.query(
+            `SELECT a.id, a.channelId, a.customerId, a.accountRef, a.companyName, a.billingEmail, a.status, a.creditLimitMinor, a.termsDays, a.currencyCode,
+                    c.firstName, c.lastName, c.emailAddress
+             FROM ${T.account} a LEFT JOIN customer c ON c.id = a.customerId WHERE a.id = ?`, [accountId],
+        );
+        if (!r) throw new SettlementsError('account_not_found', `Account ${accountId} not found`, 404);
+        const name = [r.firstName, r.lastName].filter(Boolean).join(' ').trim();
+        return {
+            id: Number(r.id), channelId: Number(r.channelId), customerId: Number(r.customerId),
+            accountRef: r.accountRef ?? null, companyName: r.companyName ?? null,
+            customerName: name || null, customerEmail: r.emailAddress ?? null, billingEmail: r.billingEmail ?? null,
+            status: String(r.status), creditLimitMinor: Number(r.creditLimitMinor) || 0, termsDays: Number(r.termsDays) || 0,
+            currencyCode: String(r.currencyCode || 'GBP'),
+        };
+    }
+
+    /** Statement for `[from, to]` (inclusive). Defaults: previous calendar month. */
+    async statement(accountId: number, period: { from?: Date | string | null; to?: Date | string | null } = {}, now: Date = new Date()): Promise<Statement> {
+        const prev = previousMonthPeriod(now);
+        const from = parsePeriodDate(period.from, false) ?? prev.from;
+        const to = parsePeriodDate(period.to, true) ?? (period.from ? now : prev.to);
+        if (to.getTime() < from.getTime()) throw new SettlementsError('invalid_period', '`to` is before `from`', 400);
+        const account = await this.loadAccount(accountId);
+        const openingBalanceMinor = await this.settlements.ledgerBalanceBefore(accountId, from);
+        const rows = await this.settlements.ledgerBetween(accountId, from, to);
+        const { lines, closingBalanceMinor, debitMinor, creditMinor } = statementLines(openingBalanceMinor, rows);
+        const openInvoices = await this.settlements.openInvoices(accountId);
+        const agingAt = to.getTime() < now.getTime() ? to : now;
+        const aging = agingBuckets(openInvoices, agingAt);
+        return {
+            account,
+            from: from.toISOString(), to: to.toISOString(),
+            openingBalanceMinor, lines, closingBalanceMinor,
+            totals: { debitMinor, creditMinor },
+            aging, openInvoices,
+            currencyCode: account.currencyCode,
+            generatedAt: (toIso(now) as string),
+        };
+    }
+
+    renderStatementText(st: Statement, config: StatementBranding | null | undefined = null): string {
+        const cur = st.currencyCode;
+        const f = (n: number) => formatMinor(n, cur);
+        const who = st.account.companyName || st.account.customerName || st.account.customerEmail || `Account ${st.account.id}`;
+        const out: string[] = [];
+        out.push(`${config?.businessName ? `${config.businessName} — ` : ''}Statement of account`);
+        out.push(`Account: ${who}${st.account.accountRef ? ` (${st.account.accountRef})` : ''}`);
+        out.push(`Period: ${dateOnly(st.from)} to ${dateOnly(st.to)}`);
+        out.push('');
+        out.push(`Opening balance: ${f(st.openingBalanceMinor)}`);
+        for (const l of st.lines) {
+            const amt = l.debitMinor ? `+${f(l.debitMinor)}` : `-${f(l.creditMinor)}`;
+            out.push(`${dateOnly(l.date)}  ${l.description}${l.reference && l.reference !== l.description ? ` [${l.reference}]` : ''}  ${amt}  → ${f(l.balanceMinor)}`);
+        }
+        out.push(`Closing balance: ${f(st.closingBalanceMinor)}`);
+        out.push('');
+        if (st.openInvoices.length) {
+            out.push('Open invoices:');
+            for (const i of st.openInvoices) {
+                out.push(`  ${i.invoiceNumber}  due ${dateOnly(i.dueAt)}  ${f(i.balanceMinor)}${i.daysOverdue > 0 ? `  (${i.daysOverdue} days overdue)` : ''}`);
+            }
+            out.push('');
+        }
+        out.push(`Aging — current ${f(st.aging.current)} | 1-30 ${f(st.aging.d1_30)} | 31-60 ${f(st.aging.d31_60)} | 61-90 ${f(st.aging.d61_90)} | 90+ ${f(st.aging.d90plus)} | total ${f(st.aging.totalMinor)}`);
+        if (config?.remittanceText) { out.push(''); out.push(config.remittanceText); }
+        if (config?.emailFooter) { out.push(''); out.push(config.emailFooter); }
+        return out.join('\n');
+    }
+
+    renderStatementHtml(st: Statement, config: StatementBranding | null | undefined = null): string {
+        const cur = st.currencyCode;
+        const f = (n: number) => formatMinor(n, cur);
+        const who = st.account.companyName || st.account.customerName || st.account.customerEmail || `Account ${st.account.id}`;
+        const rows = st.lines.map(l => `
+            <tr>
+                <td>${esc(dateOnly(l.date))}</td>
+                <td>${esc(l.description)}</td>
+                <td>${esc(l.reference || '')}</td>
+                <td class="num">${l.debitMinor ? esc(f(l.debitMinor)) : ''}</td>
+                <td class="num">${l.creditMinor ? esc(f(l.creditMinor)) : ''}</td>
+                <td class="num">${esc(f(l.balanceMinor))}</td>
+            </tr>`).join('');
+        const open = st.openInvoices.map(i => `
+            <tr>
+                <td>${esc(i.invoiceNumber)}</td>
+                <td>${esc(i.orderCode || '')}</td>
+                <td>${esc(dateOnly(i.issuedAt))}</td>
+                <td>${esc(dateOnly(i.dueAt))}</td>
+                <td class="num">${esc(f(i.balanceMinor))}</td>
+                <td>${i.daysOverdue > 0 ? `<span class="late">${i.daysOverdue} days overdue</span>` : esc(i.status)}</td>
+            </tr>`).join('');
+        return `<!doctype html>
+<html><head><meta charset="utf-8"><title>Statement — ${esc(who)}</title>
+<style>
+ body{font:14px/1.45 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#1c1c1c;margin:0;padding:32px;background:#fff}
+ h1{font-size:20px;margin:0 0 4px} h2{font-size:15px;margin:28px 0 8px} .muted{color:#666}
+ table{border-collapse:collapse;width:100%;margin-top:8px} th,td{padding:6px 8px;border-bottom:1px solid #e5e5e5;text-align:left;vertical-align:top}
+ th{font-weight:600;background:#f6f6f6} .num{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+ .totals td{font-weight:600;border-top:2px solid #333} .late{color:#b42318;font-weight:600}
+ .aging{display:flex;gap:12px;flex-wrap:wrap;margin-top:8px} .aging div{border:1px solid #e5e5e5;border-radius:6px;padding:8px 12px;min-width:110px}
+ .aging b{display:block;font-size:12px;color:#666;font-weight:500} pre{white-space:pre-wrap;background:#f6f6f6;padding:12px;border-radius:6px}
+ .foot{margin-top:32px;color:#666;font-size:12px}
+</style></head><body>
+<h1>${esc(config?.businessName || 'Statement of account')}</h1>
+<div class="muted">${config?.businessName ? 'Statement of account · ' : ''}${esc(dateOnly(st.from))} to ${esc(dateOnly(st.to))} · generated ${esc(dateOnly(st.generatedAt))}</div>
+<h2>${esc(who)}${st.account.accountRef ? ` <span class="muted">(${esc(st.account.accountRef)})</span>` : ''}</h2>
+<div class="muted">${esc(st.account.billingEmail || st.account.customerEmail || '')} · terms ${st.account.termsDays} days · credit limit ${esc(f(st.account.creditLimitMinor))} · status ${esc(st.account.status)}</div>
+<table>
+ <thead><tr><th>Date</th><th>Description</th><th>Reference</th><th class="num">Debit</th><th class="num">Credit</th><th class="num">Balance</th></tr></thead>
+ <tbody>
+  <tr><td>${esc(dateOnly(st.from))}</td><td>Opening balance</td><td></td><td></td><td></td><td class="num">${esc(f(st.openingBalanceMinor))}</td></tr>
+  ${rows}
+  <tr class="totals"><td>${esc(dateOnly(st.to))}</td><td>Closing balance</td><td></td><td class="num">${esc(f(st.totals.debitMinor))}</td><td class="num">${esc(f(st.totals.creditMinor))}</td><td class="num">${esc(f(st.closingBalanceMinor))}</td></tr>
+ </tbody>
+</table>
+<h2>Open invoices</h2>
+${open ? `<table><thead><tr><th>Invoice</th><th>Order</th><th>Issued</th><th>Due</th><th class="num">Balance</th><th>Status</th></tr></thead><tbody>${open}</tbody></table>` : '<div class="muted">Nothing outstanding.</div>'}
+<h2>Aging</h2>
+<div class="aging">
+ <div><b>Current</b>${esc(f(st.aging.current))}</div>
+ <div><b>1–30 days</b>${esc(f(st.aging.d1_30))}</div>
+ <div><b>31–60 days</b>${esc(f(st.aging.d31_60))}</div>
+ <div><b>61–90 days</b>${esc(f(st.aging.d61_90))}</div>
+ <div><b>90+ days</b>${esc(f(st.aging.d90plus))}</div>
+ <div><b>Total due</b>${esc(f(st.aging.totalMinor))}</div>
+</div>
+${config?.remittanceText ? `<h2>How to pay</h2><pre>${esc(config.remittanceText)}</pre>` : ''}
+${config?.emailFooter ? `<div class="foot">${esc(config.emailFooter)}</div>` : ''}
+</body></html>`;
+    }
+}

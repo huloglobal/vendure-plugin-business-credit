@@ -1,0 +1,29 @@
+/**
+ * Module A — accounts, limits, applications, Pay-on-Account handler and
+ * eligibility checker, admin + storefront REST, audit events.
+ *
+ * Names that Module B also exports (`agingBuckets`, `OPEN_INVOICE_STATUSES`,
+ * `InvoiceRow`, `Paged`, `AgingBuckets`) are deliberately not re-exported
+ * under those names here, so `export *` from both modules in the package
+ * barrel stays unambiguous; import them from `./accounts/credit-math` /
+ * `./accounts/types` directly, or use the aliased type names below.
+ */
+export { AccountsService } from './accounts.service';
+export { ConfigService } from './config.service';
+export { AccountsController } from './accounts.controller';
+export { ShopAccountsController } from './shop-accounts.controller';
+export { businessCreditPaymentHandler, BUSINESS_CREDIT_HANDLER_CODE } from './payment.handler';
+export { businessCreditEligibilityChecker, BUSINESS_CREDIT_ELIGIBILITY_CHECKER_CODE } from './eligibility.checker';
+export { BusinessCreditEvent, PUBLISHED_EVENT_TYPES, writeEventRow } from './events';
+export {
+    computeAvailability, decideCredit, summariseInvoices, effectiveLimit, invoiceBalance, isInvoiceOverdue, daysPastDue,
+    invoiceDueDate, formatInvoiceNumber, parseReminderSchedule,
+} from './credit-math';
+export type { InvoiceLike, InvoiceSummary, AvailabilityInput, DecideCreditOptions } from './credit-math';
+export { BusinessCreditError } from './types';
+export type {
+    ChannelConfig, ChannelConfigPatch, AccountRow, Availability, CreditDecision, CreditDecisionReason, LimitChangeRow, ApplicationRow,
+    EventRow, ListAccountsParams, CreateAccountInput, UpdateAccountPatch, AdjustLimitInput, SubmitApplicationInput, ApproveApplicationInput,
+    Dashboard, CustomerSearchRow,
+    InvoiceRow as AccountInvoiceRow, Paged as AccountsPaged, AgingBuckets as CreditAgingBuckets,
+} from './types';

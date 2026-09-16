@@ -1,0 +1,215 @@
+import { adapterFor } from '@huloglobal/vendure-licence-sdk';
+import { Injectable, OnModuleInit } from '@nestjs/common';
+import { Logger, TransactionalConnection } from '@vendure/core';
+
+import { ensureBusinessCreditSchema, T } from '../schema';
+import { getPluginOptions } from '../runtime';
+import { formatInvoiceNumber, parseReminderSchedule } from './credit-math';
+import { writeEventRow } from './events';
+import { BusinessCreditError, ChannelConfig, ChannelConfigPatch } from './types';
+
+const loggerCtx = 'BusinessCredit';
+
+function toIso(value: unknown): string {
+    if (!value) return '';
+    const d = value instanceof Date ? value : new Date(String(value));
+    return Number.isNaN(d.getTime()) ? '' : d.toISOString();
+}
+
+function numOrNull(v: unknown): number | null {
+    if (v === null || v === undefined || v === '') return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+}
+
+function strOrNull(v: unknown, max: number): string | null {
+    if (v === null || v === undefined) return null;
+    const s = String(v).trim();
+    return s ? s.slice(0, max) : null;
+}
+
+function intIn(v: unknown, min: number, max: number, fallback: number): number {
+    const n = Math.trunc(Number(v));
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, n));
+}
+
+/**
+ * Per-channel settings (one `business_credit_config` row per channel,
+ * created with defaults on first read) and the invoice-number sequence.
+ */
+@Injectable()
+export class ConfigService implements OnModuleInit {
+    constructor(private connection: TransactionalConnection) {}
+
+    private get db() {
+        return adapterFor(this.connection.rawConnection);
+    }
+
+    async onModuleInit() {
+        try {
+            await ensureBusinessCreditSchema(this.db);
+        } catch (e: any) {
+            Logger.error(`business-credit schema init failed: ${e.message}`, loggerCtx);
+        }
+    }
+
+    // ── Read ────────────────────────────────────────────────────────────
+    rowToConfig(row: any): ChannelConfig {
+        return {
+            id: Number(row.id),
+            channelId: Number(row.channelId),
+            currencyCode: String(row.currencyCode || 'GBP'),
+            defaultTermsDays: Number(row.defaultTermsDays ?? 30),
+            defaultLimitMinor: Number(row.defaultLimitMinor || 0),
+            graceDays: Number(row.graceDays || 0),
+            invoicePrefix: String(row.invoicePrefix ?? 'INV-'),
+            invoiceSequence: Number(row.invoiceSequence ?? 1),
+            statementDay: Number(row.statementDay ?? 1),
+            statementEmails: !!Number(row.statementEmails || 0),
+            reminderSchedule: parseReminderSchedule(row.reminderSchedule),
+            autoSuspendAfterDays: numOrNull(row.autoSuspendAfterDays),
+            lateFeePercentMonthly: numOrNull(row.lateFeePercentMonthly),
+            lateFeeGraceDays: Number(row.lateFeeGraceDays || 0),
+            requirePurchaseOrder: !!Number(row.requirePurchaseOrder || 0),
+            allowStorefrontApplications: row.allowStorefrontApplications == null ? true : !!Number(row.allowStorefrontApplications),
+            cardSettlements: row.cardSettlements == null ? true : !!Number(row.cardSettlements),
+            remittanceText: row.remittanceText ?? null,
+            businessName: row.businessName ?? null,
+            notifyEmail: row.notifyEmail ?? null,
+            replyTo: row.replyTo ?? null,
+            storefrontBaseUrl: row.storefrontBaseUrl ?? null,
+            emailFooter: row.emailFooter ?? null,
+            createdAt: toIso(row.createdAt),
+            updatedAt: toIso(row.updatedAt),
+        };
+    }
+
+    /** The channel's config, creating the row with defaults on first read. */
+    async getConfig(channelId: number): Promise<ChannelConfig> {
+        const id = Number(channelId);
+        if (!Number.isFinite(id) || id <= 0) throw new BusinessCreditError(400, 'bad_channel', 'channelId is required');
+        const rows = await this.db.query(`SELECT * FROM ${T.config} WHERE channelId = ?`, [id]);
+        if (rows?.length) return this.rowToConfig(rows[0]);
+        const currency = await this.channelCurrency(id);
+        try {
+            await this.db.query(
+                `INSERT INTO ${T.config} (channelId, currencyCode, createdAt, updatedAt) VALUES (?, ?, NOW(3), NOW(3))`,
+                [id, currency],
+            );
+        } catch (e: any) {
+            // Concurrent first read — the unique index wins; re-select below.
+            Logger.debug(`config row for channel ${id} already created: ${e.message}`, loggerCtx);
+        }
+        const again = await this.db.query(`SELECT * FROM ${T.config} WHERE channelId = ?`, [id]);
+        if (!again?.length) throw new BusinessCreditError(500, 'config_unavailable', `Could not create config for channel ${id}`);
+        return this.rowToConfig(again[0]);
+    }
+
+    /** Every channel's config (creating missing rows), for the settings UI. */
+    async listConfigs(): Promise<Array<ChannelConfig & { channelCode: string }>> {
+        const channels: Array<{ id: number; code: string }> = await this.db.query(`SELECT id, code FROM channel ORDER BY id`).catch(() => []);
+        const out: Array<ChannelConfig & { channelCode: string }> = [];
+        for (const ch of channels ?? []) {
+            const cfg = await this.getConfig(Number(ch.id));
+            out.push({ ...cfg, channelCode: String(ch.code) });
+        }
+        return out;
+    }
+
+    private async channelCurrency(channelId: number): Promise<string> {
+        try {
+            const rows = await this.db.query(`SELECT defaultCurrencyCode FROM channel WHERE id = ?`, [channelId]);
+            const c = rows?.[0]?.defaultCurrencyCode;
+            return c ? String(c).toUpperCase().slice(0, 8) : 'GBP';
+        } catch {
+            return 'GBP';
+        }
+    }
+
+    // ── Write ───────────────────────────────────────────────────────────
+    /**
+     * Apply a partial update. Unknown keys are ignored; each known key is
+     * sanitised to its column's domain. Logs `config.updated` with the
+     * changed keys.
+     */
+    async updateConfig(channelId: number, patch: ChannelConfigPatch, actor: string | null): Promise<ChannelConfig> {
+        const before = await this.getConfig(channelId);
+        const p: any = patch || {};
+        const sets: string[] = [];
+        const params: any[] = [];
+        const changed: string[] = [];
+        const set = (col: string, value: any) => { sets.push(`${col} = ?`); params.push(value); changed.push(col); };
+
+        if (p.currencyCode !== undefined) set('currencyCode', String(p.currencyCode || before.currencyCode).toUpperCase().slice(0, 8));
+        if (p.defaultTermsDays !== undefined) set('defaultTermsDays', intIn(p.defaultTermsDays, 0, 365, before.defaultTermsDays));
+        if (p.defaultLimitMinor !== undefined) set('defaultLimitMinor', Math.max(0, Math.round(Number(p.defaultLimitMinor) || 0)));
+        if (p.graceDays !== undefined) set('graceDays', intIn(p.graceDays, 0, 365, before.graceDays));
+        if (p.invoicePrefix !== undefined) set('invoicePrefix', String(p.invoicePrefix ?? '').slice(0, 16));
+        if (p.statementDay !== undefined) set('statementDay', intIn(p.statementDay, 1, 28, before.statementDay));
+        if (p.statementEmails !== undefined) set('statementEmails', p.statementEmails ? 1 : 0);
+        if (p.reminderSchedule !== undefined) set('reminderSchedule', JSON.stringify(parseReminderSchedule(p.reminderSchedule)).slice(0, 191));
+        if (p.autoSuspendAfterDays !== undefined) {
+            const n = numOrNull(p.autoSuspendAfterDays);
+            set('autoSuspendAfterDays', n == null || n <= 0 ? null : intIn(n, 1, 3650, 30));
+        }
+        if (p.lateFeePercentMonthly !== undefined) {
+            const n = numOrNull(p.lateFeePercentMonthly);
+            set('lateFeePercentMonthly', n == null || n <= 0 ? null : Math.min(100, Math.round(n * 1000) / 1000));
+        }
+        if (p.lateFeeGraceDays !== undefined) set('lateFeeGraceDays', intIn(p.lateFeeGraceDays, 0, 365, before.lateFeeGraceDays));
+        if (p.requirePurchaseOrder !== undefined) set('requirePurchaseOrder', p.requirePurchaseOrder ? 1 : 0);
+        if (p.allowStorefrontApplications !== undefined) set('allowStorefrontApplications', p.allowStorefrontApplications ? 1 : 0);
+        if (p.cardSettlements !== undefined) set('cardSettlements', p.cardSettlements ? 1 : 0);
+        if (p.remittanceText !== undefined) set('remittanceText', strOrNull(p.remittanceText, 4000));
+        if (p.businessName !== undefined) set('businessName', strOrNull(p.businessName, 191));
+        if (p.notifyEmail !== undefined) set('notifyEmail', strOrNull(p.notifyEmail, 191));
+        if (p.replyTo !== undefined) set('replyTo', strOrNull(p.replyTo, 191));
+        if (p.storefrontBaseUrl !== undefined) set('storefrontBaseUrl', strOrNull(p.storefrontBaseUrl, 255)?.replace(/\/+$/, '') ?? null);
+        if (p.emailFooter !== undefined) set('emailFooter', strOrNull(p.emailFooter, 4000));
+
+        if (!sets.length) return before;
+        sets.push('updatedAt = NOW(3)');
+        params.push(Number(channelId));
+        await this.db.query(`UPDATE ${T.config} SET ${sets.join(', ')} WHERE channelId = ?`, params);
+        await writeEventRow(this.db, Number(channelId), null, 'config.updated', { changed }, actor);
+        Logger.info(`Business-credit config updated for channel ${channelId}: ${changed.join(', ')}`, loggerCtx);
+        return this.getConfig(channelId);
+    }
+
+    // ── Invoice numbering ───────────────────────────────────────────────
+    /**
+     * Claim the next invoice number for a channel. Optimistic compare-and-
+     * set on `invoiceSequence` (portable across MySQL and Postgres, no
+     * LAST_INSERT_ID tricks): read → UPDATE … WHERE invoiceSequence = read
+     * → retry when another writer won.
+     */
+    async nextInvoiceNumber(channelId: number): Promise<string> {
+        const id = Number(channelId);
+        await this.getConfig(id);
+        for (let attempt = 0; attempt < 20; attempt++) {
+            const [row] = await this.db.query(`SELECT invoicePrefix, invoiceSequence FROM ${T.config} WHERE channelId = ?`, [id]);
+            const seq = Number(row?.invoiceSequence ?? 1);
+            const res = await this.db.query(
+                `UPDATE ${T.config} SET invoiceSequence = ? WHERE channelId = ? AND invoiceSequence = ?`,
+                [seq + 1, id, seq],
+                { needAffected: true },
+            );
+            const affected = Number(res?.affectedRows ?? res?.rowCount ?? 1);
+            if (affected > 0) return formatInvoiceNumber(String(row?.invoicePrefix ?? 'INV-'), seq);
+        }
+        throw new BusinessCreditError(500, 'sequence_contention', 'Could not allocate an invoice number');
+    }
+
+    // ── URLs ────────────────────────────────────────────────────────────
+    /** Storefront base URL: channel config → plugin option → publicBaseUrl. No trailing slash. */
+    async resolveStorefrontBaseUrl(channelId: number): Promise<string> {
+        let fromConfig: string | null = null;
+        try {
+            fromConfig = (await this.getConfig(channelId)).storefrontBaseUrl;
+        } catch { /* fall through to options */ }
+        const opts = getPluginOptions();
+        const url = fromConfig || opts.storefrontBaseUrl || opts.publicBaseUrl || '';
+        return String(url).replace(/\/+$/, '');
+    }
+}

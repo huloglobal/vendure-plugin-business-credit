@@ -1,0 +1,231 @@
+import type { InvoiceStatus, LedgerKind, SettlementMethod, SettlementStatus } from '../schema';
+
+/** Row of `business_credit_invoice` with the derived `balanceMinor` / `daysOverdue`. */
+export interface InvoiceRow {
+    id: number;
+    accountId: number;
+    channelId: number;
+    customerId: number;
+    orderId: number | null;
+    orderCode: string | null;
+    invoiceNumber: string;
+    currencyCode: string;
+    amountMinor: number;
+    paidMinor: number;
+    lateFeeMinor: number;
+    /** `amountMinor + lateFeeMinor − paidMinor`; 0 for `paid`, `written_off` and `void`. */
+    balanceMinor: number;
+    status: InvoiceStatus;
+    issuedAt: string;
+    dueAt: string;
+    paidAt: string | null;
+    /** Whole days past `dueAt` (0 when not yet due). */
+    daysOverdue: number;
+    purchaseOrder: string | null;
+    remindersSent: number[];
+    lastReminderAt: string | null;
+    lastFeeAppliedAt: string | null;
+    payLinkRef: string | null;
+    notes: string | null;
+    createdAt: string;
+    updatedAt: string;
+    /** Joined from the account / customer for listings. */
+    companyName?: string | null;
+    customerName?: string | null;
+    customerEmail?: string | null;
+}
+
+export interface SettlementAllocation {
+    invoiceId: number;
+    amountMinor: number;
+    /** Set when part of this allocation was reversed by `refundSettlement`. */
+    refundedMinor?: number;
+}
+
+export interface SettlementRow {
+    id: number;
+    accountId: number;
+    channelId: number;
+    method: SettlementMethod;
+    status: SettlementStatus;
+    amountMinor: number;
+    currencyCode: string;
+    reference: string | null;
+    providerRef: string | null;
+    receivedAt: string;
+    allocations: SettlementAllocation[];
+    unallocatedMinor: number;
+    /** Sum of `refund` ledger rows against this settlement. */
+    refundedMinor: number;
+    note: string | null;
+    actorName: string | null;
+    createdAt: string;
+    updatedAt: string;
+}
+
+export interface LedgerRow {
+    id: number;
+    accountId: number;
+    channelId: number;
+    kind: LedgerKind;
+    /** Signed: charges/fees/refunds positive, payments/credit notes/write-offs negative. */
+    amountMinor: number;
+    currencyCode: string;
+    invoiceId: number | null;
+    invoiceNumber?: string | null;
+    orderCode?: string | null;
+    settlementId: number | null;
+    settlementMethod?: SettlementMethod | null;
+    orderId: number | null;
+    reference: string | null;
+    note: string | null;
+    actorName: string | null;
+    createdAt: string;
+}
+
+export interface AllocationInput {
+    invoiceId: number;
+    amountMinor: number;
+}
+
+export interface RecordSettlementInput {
+    method: SettlementMethod;
+    amountMinor: number;
+    reference?: string | null;
+    /** Provider-side id (Stripe payment_intent). Never recorded twice. */
+    providerRef?: string | null;
+    receivedAt?: Date | string | null;
+    /** Explicit per-invoice allocation, or `'auto'` / omitted for oldest-first. */
+    allocations?: AllocationInput[] | 'auto';
+    note?: string | null;
+}
+
+export interface RecordSettlementResult {
+    settlement: SettlementRow;
+    /** True when a settlement with the same `providerRef` already existed and nothing was written. */
+    duplicate: boolean;
+    paidInvoiceIds: number[];
+}
+
+export interface ApplyCreditResult {
+    appliedMinor: number;
+    allocations: Array<SettlementAllocation & { settlementId: number }>;
+}
+
+export interface Paged<T> {
+    items: T[];
+    total: number;
+    page: number;
+    pageSize: number;
+}
+
+export interface InvoiceFilters {
+    accountId?: number;
+    channelId?: number;
+    customerId?: number;
+    status?: InvoiceStatus | 'open_any';
+    overdueOnly?: boolean;
+    search?: string;
+    page?: number;
+    pageSize?: number;
+}
+
+export interface SettlementFilters {
+    accountId?: number;
+    channelId?: number;
+    method?: SettlementMethod;
+    status?: SettlementStatus;
+    page?: number;
+    pageSize?: number;
+}
+
+export interface PayLinkResult {
+    url: string;
+    sessionId: string;
+    amountMinor: number;
+    currencyCode: string;
+    invoiceIds: number[];
+}
+
+export interface WebhookOutcome {
+    handled: boolean;
+    reason?: string;
+    eventType?: string;
+    settlementId?: number;
+    duplicate?: boolean;
+    invoiceIds?: number[];
+}
+
+export type ExportKind = 'invoices' | 'settlements' | 'ledger';
+
+/** Filters accepted by `exportCsv`; `status` is interpreted per kind. */
+export type ExportFilters = Omit<InvoiceFilters, 'status'> & Omit<SettlementFilters, 'status'> & { status?: string };
+
+export interface AgingBuckets {
+    current: number;
+    d1_30: number;
+    d31_60: number;
+    d61_90: number;
+    d90plus: number;
+    totalMinor: number;
+}
+
+export interface StatementLine {
+    date: string;
+    type: LedgerKind;
+    reference: string | null;
+    description: string;
+    debitMinor: number;
+    creditMinor: number;
+    balanceMinor: number;
+    invoiceId: number | null;
+    settlementId: number | null;
+}
+
+export interface StatementAccount {
+    id: number;
+    channelId: number;
+    customerId: number;
+    accountRef: string | null;
+    companyName: string | null;
+    customerName: string | null;
+    customerEmail: string | null;
+    billingEmail: string | null;
+    status: string;
+    creditLimitMinor: number;
+    termsDays: number;
+    currencyCode: string;
+}
+
+export interface Statement {
+    account: StatementAccount;
+    from: string;
+    to: string;
+    openingBalanceMinor: number;
+    lines: StatementLine[];
+    closingBalanceMinor: number;
+    totals: { debitMinor: number; creditMinor: number };
+    aging: AgingBuckets;
+    openInvoices: InvoiceRow[];
+    currencyCode: string;
+    generatedAt: string;
+}
+
+/** Subset of the channel config the statement renderer reads (Module A owns the full type). */
+export interface StatementBranding {
+    businessName?: string | null;
+    remittanceText?: string | null;
+    emailFooter?: string | null;
+    currencyCode?: string | null;
+}
+
+/** Thrown by the services; controllers map `status` straight to HTTP. */
+export class SettlementsError extends Error {
+    constructor(public readonly code: string, message: string, public readonly status: number = 400, public readonly extra?: Record<string, unknown>) {
+        super(message);
+        this.name = 'SettlementsError';
+    }
+    toJSON(): Record<string, unknown> {
+        return { error: this.code, message: this.message, ...(this.extra || {}) };
+    }
+}
