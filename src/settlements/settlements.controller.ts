@@ -7,7 +7,7 @@ import type { RequestWithRawBody } from '../raw-body.middleware';
 import { hasPremium } from '../runtime';
 import { SettlementsService } from './settlements.service';
 import { StatementsService } from './statements.service';
-import { ExportKind, InvoiceFilters, SettlementFilters, SettlementsError } from './types';
+import { ExportKind, InvoiceFilters, PlanFilters, SettlementFilters, SettlementsError } from './types';
 
 const loggerCtx = 'BusinessCredit:Settlements';
 
@@ -50,6 +50,10 @@ function bool(v: unknown): boolean {
  *   POST invoices/:id/void       { note? }
  *   POST invoices/:id/fee        { amountMinor, note? }
  *   POST invoices/:id/pay-link   { successUrl, cancelUrl, invoiceIds? }   (premium)
+ *   GET  invoices/:id/plan                                                → { plan | null }
+ *   POST invoices/:id/plan       { instalments: n | [{dueAt, amountMinor}], startAt?, intervalDays?, note? }   (premium `payment_plans`)
+ *   POST invoices/:id/plan/cancel { note? }
+ *   GET  plans?channelId&accountId&invoiceId&status&page&pageSize
  *   GET  settlements?accountId&channelId&method&status&page&pageSize
  *   POST settlements             { accountId, method, amountMinor, reference?, providerRef?, receivedAt?, allocations?: [{invoiceId, amountMinor}] | 'auto', note? }
  *   POST settlements/:id/refund  { amountMinor, note? }
@@ -162,6 +166,53 @@ export class SettlementsController {
             successUrl: successUrl || `${base}/account/credit?paid=1&session={CHECKOUT_SESSION_ID}`,
             cancelUrl: cancelUrl || `${base}/account/credit?cancelled=1`,
         };
+    }
+
+    // ── Payment plans (premium `payment_plans`) ─────────────────────
+    @Get('invoices/:id/plan')
+    async plan(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        try {
+            return res.json({ plan: await this.settlements.getPlanForInvoice(Number(id)), premium: hasPremium() });
+        } catch (e) { sendError(res, e); }
+    }
+
+    @Post('invoices/:id/plan')
+    async createPlan(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try {
+            const plan = await this.settlements.createPlan(Number(id), {
+                instalments: Array.isArray(body?.instalments) ? body.instalments : Number(body?.instalments),
+                startAt: body?.startAt ?? null, intervalDays: body?.intervalDays === undefined || body?.intervalDays === null || body?.intervalDays === '' ? null : Number(body.intervalDays),
+                note: body?.note ?? null,
+            }, await this.actor(ctx));
+            const { invoice } = await this.settlements.getInvoice(Number(id));
+            return res.status(201).json({ ok: true, plan, invoice });
+        } catch (e) { sendError(res, e); }
+    }
+
+    @Post('invoices/:id/plan/cancel')
+    async cancelPlan(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body?: { note?: string }) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try {
+            const current = await this.settlements.getPlanForInvoice(Number(id));
+            if (!current || current.status !== 'active') return res.status(404).json({ error: 'plan_not_found', message: 'No active plan on this invoice' });
+            const plan = await this.settlements.cancelPlan(current.id, body?.note?.toString().slice(0, 500), await this.actor(ctx));
+            const { invoice } = await this.settlements.getInvoice(Number(id));
+            return res.status(200).json({ ok: true, plan, invoice });
+        } catch (e) { sendError(res, e); }
+    }
+
+    @Get('plans')
+    async plans(@Ctx() ctx: RequestContext, @Res() res: Response, @Query() q: Record<string, any>) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        try {
+            const filters: PlanFilters = {
+                channelId: intOrUndefined(q?.channelId), accountId: intOrUndefined(q?.accountId), invoiceId: intOrUndefined(q?.invoiceId),
+                status: q?.status || undefined, page: intOrUndefined(q?.page), pageSize: intOrUndefined(q?.pageSize),
+            };
+            return res.json({ ...(await this.settlements.listPlans(filters)), premium: hasPremium() });
+        } catch (e) { sendError(res, e); }
     }
 
     // ── Settlements ─────────────────────────────────────────────────

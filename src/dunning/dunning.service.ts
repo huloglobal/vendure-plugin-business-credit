@@ -3,7 +3,9 @@ import { Injectable, OnModuleInit } from '@nestjs/common';
 import { EventBus, Logger, TransactionalConnection } from '@vendure/core';
 
 import { AccountsService, BusinessCreditEvent, ConfigService } from '../accounts';
-import { SettlementsService, StatementsService } from '../settlements';
+import {
+    Instalment, PlanRow, SettlementsService, StatementsService, describeSchedule, instalmentDaysOverdue, markOverdueInstalments, nextUnpaidInstalment,
+} from '../settlements';
 import { formatMinor } from '../money';
 import { getPluginOptions, hasPremium, noteLocked } from '../runtime';
 import { ensureBusinessCreditSchema, T } from '../schema';
@@ -23,7 +25,18 @@ const UNPAID = `('open','part_paid','overdue')`;
 export const STOREFRONT_PATHS = {
     account: '/account/credit',
     invoice: (invoiceId: number | string) => `/account/credit/invoices/${invoiceId}`,
+    acceptInvitation: (token: string) => `/account/credit/accept?token=${encodeURIComponent(token)}`,
+    loyalty: '/account/rewards',
 };
+
+/** How long a flagged review stays quiet before `account.review_due` fires again. */
+export const REVIEW_DUE_REPEAT_DAYS = 30;
+
+/**
+ * Module A2 adds `expireInvitations()`; typed structurally so this module
+ * compiles and runs (with a plain-SQL fallback) before it lands.
+ */
+type AccountsWithInvitations = AccountsService & { expireInvitations?: (now?: Date) => Promise<unknown> };
 
 interface Contact {
     id: number;
@@ -83,6 +96,18 @@ interface InvoiceRow {
  *   invoice.issued                                → invoice_issued
  *   settlement.recorded                           → settlement_received
  *   account.suspended (manual, payload.auto≠true) → suspended
+ *   invitation.created                            → invitation (to payload.email)
+ *   invitation.accepted                           → invitation_accepted (to notifyEmail)
+ *   member.added                                  → member_added (to payload.customerEmail)
+ *   plan.created                                  → plan_created (to the customer, schedule table)
+ *   plan.requested                                → plan_requested (to notifyEmail)
+ *   account.review_due (unless payload.emailed)   → review_due (to notifyEmail)
+ *   loyalty.tier_changed                          → tier_changed (to payload.customerEmail)
+ *
+ * Payment plans: for an invoice with an active plan the daily run works
+ * from the next unpaid instalment — it is what falls overdue, what the
+ * reminders count from and what auto-suspend measures; late fees are not
+ * charged while a plan is active.
  *
  * The `notify*` methods are public so a host (or a test) can call them
  * directly with an id. Every email path returns `{ok, reason}` and never
@@ -138,6 +163,7 @@ export class DunningService implements OnModuleInit {
             ranAt: now.toISOString(), durationMs: 0, premium, channels: 0,
             scanned: 0, markedOverdue: 0, remindersSent: 0, feesApplied: 0, suspended: 0,
             tempLimitsExpired: 0, statementsSent: 0, creditApplied: 0,
+            invitationsExpired: 0, reviewsDue: 0, planInstalmentsOverdue: 0,
             errors: 0, errorDetails: [],
             skipped: { reminders: 0, fees: 0, suspensions: 0, statements: 0 },
         };
@@ -151,6 +177,11 @@ export class DunningService implements OnModuleInit {
         try {
             report.tempLimitsExpired = countOf(await this.accounts.expireTemporaryLimits());
         } catch (e) { fail('expireTemporaryLimits', e); }
+
+        // (1b) pending invitations past their expiry
+        try {
+            report.invitationsExpired = await this.expireInvitations(now);
+        } catch (e) { fail('expireInvitations', e); }
 
         let channelIds: number[] = [];
         try {
@@ -172,16 +203,44 @@ export class DunningService implements OnModuleInit {
                 invoices = await this.unpaidInvoices(channelId);
             } catch (e) { fail(`invoices channel ${channelId}`, e); continue; }
             report.scanned += invoices.length;
+            let plans = new Map<number, PlanRow>();
+            try {
+                plans = await this.settlements.activePlansForChannel(channelId);
+            } catch (e) { fail(`plans channel ${channelId}`, e); }
             const contacts = new Map<number, Contact | null>();
             const contactFor = async (accountId: number) => {
                 if (!contacts.has(accountId)) contacts.set(accountId, await this.loadContact(accountId));
                 return contacts.get(accountId) ?? null;
             };
 
-            // (2) overdue marking (free)
+            // (2) overdue marking (free) — planned invoices go by their next unpaid instalment
             for (const inv of invoices) {
-                if (inv.status !== 'open' && inv.status !== 'part_paid') continue;
                 const grace = inv.accountGraceDays > 0 ? inv.accountGraceDays : cfg.graceDays;
+                const plan = plans.get(inv.id);
+                if (plan) {
+                    try {
+                        const marked = markOverdueInstalments(plan.instalments, grace, now);
+                        if (JSON.stringify(marked.instalments) !== JSON.stringify(plan.instalments)) {
+                            await this.settlements.updatePlanInstalments(plan.id, marked.instalments);
+                            plan.instalments = marked.instalments;
+                        }
+                        report.planInstalmentsOverdue += marked.newlyOverdue.length;
+                        if (marked.overdue && (inv.status === 'open' || inv.status === 'part_paid')) {
+                            await this.db.query(
+                                `UPDATE ${T.invoice} SET status = 'overdue', updatedAt = NOW(3) WHERE id = ? AND status IN ('open','part_paid')`, [inv.id],
+                            );
+                            inv.status = 'overdue';
+                            report.markedOverdue++;
+                            await this.accounts.logEvent(channelId, inv.accountId, 'invoice.overdue', {
+                                invoiceId: inv.id, invoiceNumber: inv.invoiceNumber, dueAt: inv.dueAt.toISOString(), planId: plan.id,
+                                instalment: marked.overdue.n, instalmentDueAt: marked.overdue.dueAt, instalmentMinor: marked.overdue.amountMinor - marked.overdue.paidMinor,
+                                daysOverdue: instalmentDaysOverdue(marked.overdue, now), graceDays: grace, balanceMinor: balanceOf(inv),
+                            }, ACTOR);
+                        }
+                    } catch (e) { fail(`mark overdue ${inv.invoiceNumber} (plan)`, e); }
+                    continue;
+                }
+                if (inv.status !== 'open' && inv.status !== 'part_paid') continue;
                 if (!isOverdue(inv.dueAt, grace, now)) continue;
                 try {
                     await this.db.query(
@@ -197,15 +256,20 @@ export class DunningService implements OnModuleInit {
                 } catch (e) { fail(`mark overdue ${inv.invoiceNumber}`, e); }
             }
 
-            // (3) reminders (premium `dunning`)
+            // (3) reminders (premium `dunning`) — a planned invoice reminds on its next unpaid instalment
             if (cfg.reminderSchedule.length) {
-                const candidates: Array<{ inv: InvoiceRow; day: number; catchUp: number[] }> = [];
+                const candidates: Array<{ inv: InvoiceRow; day: number; catchUp: number[]; plan?: PlanRow; instalment?: Instalment }> = [];
                 for (const inv of invoices) {
                     if (inv.accountStatus === 'closed') continue;
-                    const due = reminderDaysDue(cfg.reminderSchedule, inv.dueAt, parseSentDays(inv.remindersSent), now, inv.issuedAt);
+                    const plan = plans.get(inv.id);
+                    const instalment = plan ? nextUnpaidInstalment(plan.instalments) : null;
+                    if (plan && !instalment) continue; // fully covered — the plan completes on the next settlement pass
+                    const dueAt = instalment ? toDate(instalment.dueAt) || inv.dueAt : inv.dueAt;
+                    const sentDays = instalment ? parseSentDays(instalment.remindersSent) : parseSentDays(inv.remindersSent);
+                    const due = reminderDaysDue(cfg.reminderSchedule, dueAt, sentDays, now, inv.issuedAt);
                     const pick = pickReminder(due);
                     if (pick.day === null) continue;
-                    candidates.push({ inv, day: pick.day, catchUp: pick.catchUp });
+                    candidates.push({ inv, day: pick.day, catchUp: pick.catchUp, plan: plan || undefined, instalment: instalment || undefined });
                 }
                 if (!premium) {
                     if (candidates.length) noteLocked('dunning');
@@ -218,31 +282,41 @@ export class DunningService implements OnModuleInit {
                             const contact = await contactFor(c.inv.accountId);
                             if (!contact?.email) { fail(`reminder ${c.inv.invoiceNumber}`, new Error('no email address on the account or customer')); continue; }
                             const kind = reminderKindForDay(c.day);
-                            const vars = await this.invoiceVars(c.inv, contact, cfg, now);
+                            const vars = await this.invoiceVars(c.inv, contact, cfg, now, c.plan && c.instalment ? { plan: c.plan, instalment: c.instalment } : undefined);
                             const sent = await this.deliver(kind, contact.email, vars, cfg, contact.channelId, {
                                 ctaUrl: vars.payUrl, ctaLabel: 'View & pay invoice',
                             });
                             if (!sent.ok) { fail(`reminder ${c.inv.invoiceNumber}`, new Error(sent.reason)); continue; }
-                            const sentDays = [...new Set([...parseSentDays(c.inv.remindersSent), ...c.catchUp, c.day])].sort((a, b) => a - b);
-                            await this.db.query(
-                                `UPDATE ${T.invoice} SET remindersSent = ?, lastReminderAt = NOW(3), updatedAt = NOW(3) WHERE id = ?`,
-                                [JSON.stringify(sentDays), c.inv.id],
-                            );
-                            c.inv.remindersSent = sentDays;
+                            const instalmentDue = c.instalment ? toDate(c.instalment.dueAt) || c.inv.dueAt : c.inv.dueAt;
+                            if (c.plan && c.instalment) {
+                                const sentDays = [...new Set([...parseSentDays(c.instalment.remindersSent), ...c.catchUp, c.day])].sort((a, b) => a - b);
+                                const instalments = c.plan.instalments.map(i => (i.n === c.instalment!.n ? { ...i, remindersSent: sentDays } : i));
+                                await this.settlements.updatePlanInstalments(c.plan.id, instalments);
+                                c.plan.instalments = instalments;
+                                await this.db.query(`UPDATE ${T.invoice} SET lastReminderAt = NOW(3), updatedAt = NOW(3) WHERE id = ?`, [c.inv.id]);
+                            } else {
+                                const sentDays = [...new Set([...parseSentDays(c.inv.remindersSent), ...c.catchUp, c.day])].sort((a, b) => a - b);
+                                await this.db.query(
+                                    `UPDATE ${T.invoice} SET remindersSent = ?, lastReminderAt = NOW(3), updatedAt = NOW(3) WHERE id = ?`,
+                                    [JSON.stringify(sentDays), c.inv.id],
+                                );
+                                c.inv.remindersSent = sentDays;
+                            }
                             report.remindersSent++;
                             await this.accounts.logEvent(channelId, c.inv.accountId, 'reminder.sent', {
                                 invoiceId: c.inv.id, invoiceNumber: c.inv.invoiceNumber, kind, day: c.day, to: contact.email,
-                                catchUp: c.catchUp, daysOverdue: daysSinceDue(c.inv.dueAt, now), balanceMinor: balanceOf(c.inv),
+                                catchUp: c.catchUp, daysOverdue: daysSinceDue(instalmentDue, now), balanceMinor: balanceOf(c.inv),
+                                ...(c.plan && c.instalment ? { planId: c.plan.id, instalment: c.instalment.n, instalmentDueAt: c.instalment.dueAt } : {}),
                             }, ACTOR);
                         } catch (e) { fail(`reminder ${c.inv.invoiceNumber}`, e); }
                     }
                 }
             }
 
-            // (4) late fees (premium `late_fees`)
+            // (4) late fees (premium `late_fees`) — never while a payment plan is active
             if (cfg.lateFeePercentMonthly && cfg.lateFeePercentMonthly > 0) {
                 for (const inv of invoices) {
-                    if (inv.status !== 'overdue') continue;
+                    if (inv.status !== 'overdue' || plans.has(inv.id)) continue;
                     const fee = lateFeeForPeriod({
                         balanceMinor: balanceOf(inv), percentMonthly: cfg.lateFeePercentMonthly, dueAt: inv.dueAt,
                         lastFeeAppliedAt: inv.lastFeeAppliedAt, graceDays: cfg.lateFeeGraceDays, now,
@@ -268,7 +342,16 @@ export class DunningService implements OnModuleInit {
                 const worst = new Map<number, { days: number; inv: InvoiceRow }>();
                 for (const inv of invoices) {
                     if (inv.status !== 'overdue' || inv.accountStatus !== 'active') continue;
-                    const days = daysSinceDue(inv.dueAt, now);
+                    const plan = plans.get(inv.id);
+                    let days: number;
+                    if (plan) {
+                        // Counted from the overdue instalment, not the invoice's original due date.
+                        const late = plan.instalments.find(i => i.status === 'overdue');
+                        if (!late) continue;
+                        days = instalmentDaysOverdue(late, now);
+                    } else {
+                        days = daysSinceDue(inv.dueAt, now);
+                    }
                     if (days < cfg.autoSuspendAfterDays) continue;
                     const cur = worst.get(inv.accountId);
                     if (!cur || days > cur.days) worst.set(inv.accountId, { days, inv });
@@ -298,6 +381,24 @@ export class DunningService implements OnModuleInit {
                     }
                 }
             }
+
+            // (8) periodic account reviews: flag once, then again after REVIEW_DUE_REPEAT_DAYS
+            try {
+                const due = await this.reviewsDue(channelId, now);
+                for (const acc of due) {
+                    try {
+                        const emailed = premium && !!cfg.notifyEmail && this.mailer.isConfigured();
+                        await this.accounts.logEvent(channelId, acc.id, 'account.review_due', {
+                            reviewAt: acc.reviewAt, reviewNote: acc.reviewNote, companyName: acc.companyName, customerEmail: acc.customerEmail,
+                            notifyEmail: cfg.notifyEmail, emailed,
+                        }, ACTOR);
+                        report.reviewsDue++;
+                        if (!emailed) continue;
+                        const sent = await this.sendReviewDueEmail(acc.id, cfg, acc);
+                        if (!sent.ok && sent.reason !== 'no_recipient') fail(`review due email account ${acc.id}`, new Error(sent.reason));
+                    } catch (e) { fail(`review due account ${acc.id}`, e); }
+                }
+            } catch (e) { fail(`reviews channel ${channelId}`, e); }
 
             // (7) statement emails (premium `statement_emails`) — on the statement day, for last month
             if (cfg.statementEmails && isStatementDay(cfg.statementDay, now)) {
@@ -384,6 +485,31 @@ export class DunningService implements OnModuleInit {
                 await this.sendSuspendedEmail(accountId, String(payload?.reason || ''));
                 return;
             }
+            case 'invitation.created':
+                if (channelId) await this.notifyInvitation(channelId, payload);
+                return;
+            case 'invitation.accepted':
+                if (channelId) await this.notifyInvitationAccepted(channelId, accountId, payload);
+                return;
+            case 'member.added':
+                if (channelId) await this.notifyMemberAdded(channelId, accountId, payload);
+                return;
+            case 'plan.created': {
+                const id = idFrom(payload, ['planId']) ?? (idFrom(payload, ['invoiceId']) ? await this.latestId(T.plan, 'invoiceId', idFrom(payload, ['invoiceId'])!) : null);
+                if (id) await this.notifyPlanCreated(id);
+                return;
+            }
+            case 'plan.requested':
+                if (channelId) await this.notifyPlanRequested(channelId, accountId, payload);
+                return;
+            case 'account.review_due':
+                // runDaily emails directly and marks the payload; anything else (a host firing it) gets the notice here.
+                if (payload?.emailed === true || !accountId) return;
+                await this.sendReviewDueEmail(accountId);
+                return;
+            case 'loyalty.tier_changed':
+                if (channelId) await this.notifyTierChanged(channelId, payload);
+                return;
             default:
                 return;
         }
@@ -528,6 +654,172 @@ export class DunningService implements OnModuleInit {
         return result;
     }
 
+    // ── 0.3.0: invitations, members, plans, reviews, loyalty ─────────────
+    /** Pending invitations past `expiresAt` → `expired`. Uses Module A2's `AccountsService.expireInvitations()` when present. */
+    async expireInvitations(now: Date = new Date()): Promise<number> {
+        const accounts = this.accounts as AccountsWithInvitations;
+        if (typeof accounts.expireInvitations === 'function') return countOf(await accounts.expireInvitations(now));
+        const rows: any[] = await this.db.query(
+            `SELECT id, channelId, email, companyName, expiresAt FROM ${T.invitation} WHERE status = 'pending' AND expiresAt <= ?`, [toSqlDateTime(now)],
+        );
+        let n = 0;
+        for (const r of rows ?? []) {
+            const res: any = await this.db.query(`UPDATE ${T.invitation} SET status = 'expired', updatedAt = NOW(3) WHERE id = ? AND status = 'pending'`, [r.id]);
+            if (res && typeof res.affectedRows === 'number' && res.affectedRows === 0) continue;
+            n++;
+            await this.accounts.logEvent(Number(r.channelId), null, 'invitation.expired', {
+                invitationId: Number(r.id), email: r.email ?? null, companyName: r.companyName ?? null, expiresAt: toDate(r.expiresAt)?.toISOString() ?? null,
+            }, ACTOR);
+        }
+        return n;
+    }
+
+    /** Accounts whose review date has passed and that were not flagged in the last REVIEW_DUE_REPEAT_DAYS days. */
+    private async reviewsDue(channelId: number, now: Date): Promise<Array<{ id: number; reviewAt: string | null; reviewNote: string | null; companyName: string | null; customerEmail: string | null }>> {
+        const since = new Date(now.getTime() - REVIEW_DUE_REPEAT_DAYS * 86_400_000);
+        const rows: any[] = await this.db.query(
+            `SELECT a.id, a.reviewAt, a.reviewNote, a.companyName, c.emailAddress
+             FROM ${T.account} a LEFT JOIN customer c ON c.id = a.customerId
+             WHERE a.channelId = ? AND a.status IN ('active','suspended') AND a.reviewAt IS NOT NULL AND a.reviewAt <= ?
+               AND NOT EXISTS (SELECT 1 FROM ${T.event} e WHERE e.accountId = a.id AND e.type = 'account.review_due' AND e.createdAt >= ?)
+             ORDER BY a.reviewAt ASC, a.id ASC`,
+            [channelId, toSqlDateTime(now), toSqlDateTime(since)],
+        );
+        return (rows ?? []).map(r => ({
+            id: Number(r.id), reviewAt: toDate(r.reviewAt)?.toISOString() ?? null, reviewNote: r.reviewNote ?? null,
+            companyName: r.companyName ?? null, customerEmail: r.emailAddress ?? null,
+        }));
+    }
+
+    /** "Review due" notice to the merchant's notify address. */
+    async sendReviewDueEmail(accountId: number, cfg?: DunningConfig, hint?: { reviewAt: string | null; reviewNote: string | null }): Promise<SendMailResult> {
+        const contact = await this.loadContact(accountId);
+        if (!contact) return { ok: false, reason: 'account_not_found' };
+        const config = cfg ?? await this.channelConfig(contact.channelId);
+        if (!config.notifyEmail) return { ok: false, reason: 'no_recipient' };
+        let reviewAt = hint?.reviewAt ?? null;
+        let reviewNote = hint?.reviewNote ?? null;
+        if (!hint) {
+            const [r]: any[] = await this.db.query(`SELECT reviewAt, reviewNote FROM ${T.account} WHERE id = ?`, [accountId]).catch(() => [] as any[]);
+            reviewAt = toDate(r?.reviewAt)?.toISOString() ?? null;
+            reviewNote = r?.reviewNote ?? null;
+        }
+        const vars = await this.accountVars(contact, config, {
+            companyName: contact.companyName || contact.name, reviewDate: reviewAt ? longDate(new Date(reviewAt)) : 'today',
+            note: reviewNote ? `Last review note: ${reviewNote}` : '',
+        });
+        return this.deliver('review_due', config.notifyEmail, vars, config, contact.channelId, {});
+    }
+
+    /** Invitation email to the invitee (`invitation.created` payload). */
+    async notifyInvitation(channelId: number, payload: any): Promise<SendMailResult> {
+        const to = payload?.email ? String(payload.email) : null;
+        if (!to) return { ok: false, reason: 'no_recipient' };
+        const cfg = await this.channelConfig(channelId);
+        const base = await this.storefrontBase(channelId);
+        const currency = String(payload?.currencyCode || cfg.currencyCode);
+        const acceptUrl = payload?.acceptUrl ? String(payload.acceptUrl) : payload?.token ? `${base}${STOREFRONT_PATHS.acceptInvitation(String(payload.token))}` : `${base}${STOREFRONT_PATHS.account}`;
+        const expires = toDate(payload?.expiresAt);
+        const vars = await this.baseVars(cfg, channelId, {
+            customerName: String(payload?.contactName || payload?.customerName || 'there'),
+            companyName: String(payload?.companyName || 'your company'),
+            creditLimit: formatMinor(Number(payload?.creditLimitMinor) || 0, currency),
+            termsDays: String(payload?.termsDays ?? ''),
+            message: payload?.message ? String(payload.message) : '',
+            acceptUrl, expiresAt: expires ? longDate(expires) : 'soon',
+        });
+        return this.deliver('invitation', to, vars, cfg, channelId, { ctaUrl: acceptUrl, ctaLabel: 'Accept invitation' });
+    }
+
+    /** Merchant notice that an invitation was accepted. */
+    async notifyInvitationAccepted(channelId: number, accountId: number | null, payload: any): Promise<SendMailResult> {
+        const cfg = await this.channelConfig(channelId);
+        if (!cfg.notifyEmail) return { ok: false, reason: 'no_recipient' };
+        const contact = accountId ? await this.loadContact(accountId) : null;
+        const currency = String(payload?.currencyCode || contact?.currencyCode || cfg.currencyCode);
+        const vars = await this.baseVars(cfg, channelId, {
+            customerName: contact?.name || String(payload?.customerName || payload?.contactName || 'A customer'),
+            email: String(payload?.email || payload?.customerEmail || contact?.email || ''),
+            companyName: String(payload?.companyName || contact?.companyName || ''),
+            creditLimit: formatMinor(Number(payload?.creditLimitMinor ?? contact?.creditLimitMinor) || 0, currency),
+            termsDays: String(payload?.termsDays ?? contact?.termsDays ?? ''),
+        });
+        return this.deliver('invitation_accepted', cfg.notifyEmail, vars, cfg, channelId, { ctaUrl: null });
+    }
+
+    /** Welcome note to a customer added to a company account (`member.added`). */
+    async notifyMemberAdded(channelId: number, accountId: number | null, payload: any): Promise<SendMailResult> {
+        const to = payload?.customerEmail ? String(payload.customerEmail) : null;
+        if (!to) return { ok: false, reason: 'no_recipient' };
+        const cfg = await this.channelConfig(channelId);
+        const base = await this.storefrontBase(channelId);
+        const contact = accountId ? await this.loadContact(accountId) : null;
+        const role = String(payload?.role || 'buyer');
+        const roleLine = role === 'owner' ? 'As an owner you can place orders on account and manage who else can use it.'
+            : role === 'viewer' ? 'As a viewer you can see invoices and statements but cannot place orders on account.'
+            : 'As a buyer you can place orders on account.';
+        const vars = await this.baseVars(cfg, channelId, {
+            customerName: String(payload?.customerName || 'there'),
+            companyName: String(payload?.companyName || contact?.companyName || 'the company'),
+            role, roleLine, accountUrl: `${base}${STOREFRONT_PATHS.account}`,
+        });
+        return this.deliver('member_added', to, vars, cfg, channelId, { ctaUrl: vars.accountUrl, ctaLabel: 'View the account' });
+    }
+
+    /** Schedule email to the customer once a plan exists. */
+    async notifyPlanCreated(planId: number): Promise<SendMailResult> {
+        let plan: PlanRow;
+        try { plan = await this.settlements.getPlan(planId); } catch { return { ok: false, reason: 'plan_not_found' }; }
+        const inv = await this.loadInvoice(plan.invoiceId);
+        if (!inv) return { ok: false, reason: 'invoice_not_found' };
+        const contact = await this.loadContact(plan.accountId);
+        if (!contact?.email) return { ok: false, reason: 'no_recipient' };
+        const cfg = await this.channelConfig(plan.channelId);
+        const currency = inv.currencyCode || contact.currencyCode || cfg.currencyCode;
+        const vars = await this.invoiceVars(inv, contact, cfg, new Date());
+        vars.amount = formatMinor(plan.remainingMinor || balanceOf(inv), currency);
+        vars.scheduleLines = describeSchedule(plan.instalments, n => formatMinor(n, currency));
+        vars.note = plan.note ? String(plan.note) : '';
+        return this.deliver('plan_created', contact.email, vars, cfg, plan.channelId, { ctaUrl: vars.payUrl, ctaLabel: 'View invoice & plan' });
+    }
+
+    /** Merchant notice that a customer asked for a plan (`plan.requested`). */
+    async notifyPlanRequested(channelId: number, accountId: number | null, payload: any): Promise<SendMailResult> {
+        const cfg = await this.channelConfig(channelId);
+        const to = cfg.notifyEmail || (payload?.notifyEmail ? String(payload.notifyEmail) : null);
+        if (!to) return { ok: false, reason: 'no_recipient' };
+        const contact = accountId ? await this.loadContact(accountId) : null;
+        const currency = String(payload?.currencyCode || contact?.currencyCode || cfg.currencyCode);
+        const due = toDate(payload?.dueAt);
+        const vars = await this.baseVars(cfg, channelId, {
+            customerName: contact?.name || String(payload?.customerName || 'A customer'),
+            companyName: String(payload?.companyName || contact?.companyName || ''),
+            invoiceNumber: String(payload?.invoiceNumber || ''),
+            amount: formatMinor(Number(payload?.balanceMinor) || 0, currency),
+            dueDate: due ? longDate(due) : '',
+            instalments: String(payload?.instalments ?? ''),
+            message: payload?.message ? `Message from the customer:\n${String(payload.message)}` : '',
+        });
+        return this.deliver('plan_requested', to, vars, cfg, channelId, { ctaUrl: null });
+    }
+
+    /** Loyalty tier change (`loyalty.tier_changed` from module L). */
+    async notifyTierChanged(channelId: number, payload: any): Promise<SendMailResult> {
+        const to = payload?.customerEmail ? String(payload.customerEmail) : null;
+        if (!to) return { ok: false, reason: 'no_recipient' };
+        const cfg = await this.channelConfig(channelId);
+        const base = await this.storefrontBase(channelId);
+        const points = Number(payload?.points);
+        const vars = await this.baseVars(cfg, channelId, {
+            customerName: String(payload?.customerName || 'there'),
+            programmeName: String(payload?.programmeName || 'our rewards programme'),
+            tier: String(payload?.tier || ''),
+            points: Number.isFinite(points) ? points.toLocaleString('en-GB') : String(payload?.points ?? ''),
+            accountUrl: `${base}${STOREFRONT_PATHS.loyalty}`,
+        });
+        return this.deliver('tier_changed', to, vars, cfg, channelId, { ctaUrl: vars.accountUrl, ctaLabel: 'View your rewards' });
+    }
+
     // ── Preview / test (settings UI) ────────────────────────────────────
     async previewEmail(kind: EmailKind, channelId: number): Promise<RenderedEmail> {
         const cfg = await this.channelConfig(channelId);
@@ -598,15 +890,21 @@ export class DunningService implements OnModuleInit {
         });
     }
 
-    private async invoiceVars(inv: InvoiceRow, contact: Contact, cfg: DunningConfig, now: Date): Promise<EmailVars> {
+    private async invoiceVars(inv: InvoiceRow, contact: Contact, cfg: DunningConfig, now: Date, planned?: { plan: PlanRow; instalment: Instalment }): Promise<EmailVars> {
         const base = await this.storefrontBase(inv.channelId);
         const currency = inv.currencyCode || contact.currencyCode || cfg.currencyCode;
-        const days = daysSinceDue(inv.dueAt, now);
+        const inst = planned?.instalment;
+        const dueAt = inst ? toDate(inst.dueAt) || inv.dueAt : inv.dueAt;
+        const days = daysSinceDue(dueAt, now);
+        const instalmentLine = inst && planned
+            ? `This is instalment ${inst.n} of ${planned.plan.instalments.length} of your payment plan (${formatMinor(inst.amountMinor - inst.paidMinor, currency)} of the ${formatMinor(balanceOf(inv), currency)} still outstanding on the invoice).`
+            : '';
         return this.accountVars(contact, cfg, {
             invoiceNumber: inv.invoiceNumber,
-            amount: formatMinor(balanceOf(inv), currency),
-            dueDate: inv.dueAt.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }),
+            amount: inst ? formatMinor(inst.amountMinor - inst.paidMinor, currency) : formatMinor(balanceOf(inv), currency),
+            dueDate: longDate(dueAt),
             daysOverdue: String(Math.max(0, days)),
+            instalmentLine,
             payUrl: `${base}${STOREFRONT_PATHS.invoice(inv.id)}`,
             orderRef: inv.orderCode ? ` ${inv.orderCode}` : '',
             purchaseOrderLine: inv.purchaseOrder ? `Purchase order: ${inv.purchaseOrder}` : '',
@@ -825,6 +1123,14 @@ function ctaFor(kind: EmailKind, vars: EmailVars): { ctaUrl?: string; ctaLabel?:
             return { ctaUrl: vars.statementUrl, ctaLabel: 'View statement' };
         case 'application_approved':
             return { ctaUrl: vars.statementUrl, ctaLabel: 'View your credit account' };
+        case 'invitation':
+            return { ctaUrl: vars.acceptUrl, ctaLabel: 'Accept invitation' };
+        case 'member_added':
+            return { ctaUrl: vars.accountUrl, ctaLabel: 'View the account' };
+        case 'plan_created':
+            return { ctaUrl: vars.payUrl, ctaLabel: 'View invoice & plan' };
+        case 'tier_changed':
+            return { ctaUrl: vars.accountUrl, ctaLabel: 'View your rewards' };
         default:
             return {};
     }
@@ -833,4 +1139,9 @@ function ctaFor(kind: EmailKind, vars: EmailVars): { ctaUrl?: string; ctaLabel?:
 /** `YYYY-MM-DD HH:MM:SS` in UTC — accepted by MariaDB DATETIME and Postgres TIMESTAMP. */
 function toSqlDateTime(d: Date): string {
     return d.toISOString().slice(0, 19).replace('T', ' ');
+}
+
+/** `30 September 2026` (UTC). */
+function longDate(d: Date): string {
+    return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
 }

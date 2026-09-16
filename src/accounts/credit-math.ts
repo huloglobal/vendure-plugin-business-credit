@@ -1,4 +1,4 @@
-import { AccountStatus, InvoiceStatus } from '../schema';
+import { AccountStatus, InvoiceStatus, MemberRole } from '../schema';
 import { addDays, clampNonNegative, daysBetween, formatMinor } from '../money';
 import { AgingBuckets, Availability, CreditDecision } from './types';
 
@@ -56,6 +56,8 @@ export interface DecideCreditOptions {
     poProvided: boolean;
     /** Currency of the order being paid; checked against the account when given. */
     orderCurrencyCode?: string | null;
+    /** How the customer reaches the account (`resolveAccountForCustomer`); `viewer` members cannot buy. */
+    role?: MemberRole | null;
 }
 
 function toDate(v: Date | string | null | undefined): Date | null {
@@ -165,6 +167,9 @@ export function decideCredit(availability: Availability | null | undefined, amou
         return { ok: false, reason: 'no_account', message: 'No business credit account is set up for this customer.' };
     }
     const cur = availability.currencyCode || 'GBP';
+    if (opts.role === 'viewer') {
+        return { ok: false, reason: 'member_viewer', message: 'Your account role does not allow placing orders on account.' };
+    }
     if (availability.status === 'suspended') {
         return { ok: false, reason: 'suspended', message: 'Your business credit account is on hold. Please contact us to settle any outstanding invoices.' };
     }

@@ -14,6 +14,7 @@ export const DEFAULT_TEMPLATES: Record<EmailKind, EmailTemplate> = {
         body:
             'Hi {{customerName}},\n\n' +
             'A friendly reminder that invoice {{invoiceNumber}} for {{amount}} is due for payment on {{dueDate}}.\n\n' +
+            '{{instalmentLine}}\n\n' +
             'You can view and pay it here:\n{{payUrl}}\n\n' +
             '{{remittanceText}}\n\n' +
             'If you have already arranged payment, thank you — please ignore this email.' + SIGN_OFF,
@@ -23,6 +24,7 @@ export const DEFAULT_TEMPLATES: Record<EmailKind, EmailTemplate> = {
         body:
             'Hi {{customerName}},\n\n' +
             'Invoice {{invoiceNumber}} for {{amount}} is due for payment today ({{dueDate}}).\n\n' +
+            '{{instalmentLine}}\n\n' +
             'You can view and pay it here:\n{{payUrl}}\n\n' +
             '{{remittanceText}}\n\n' +
             'If payment is already on its way, thank you — please ignore this email.' + SIGN_OFF,
@@ -32,6 +34,7 @@ export const DEFAULT_TEMPLATES: Record<EmailKind, EmailTemplate> = {
         body:
             'Hi {{customerName}},\n\n' +
             'Our records show that invoice {{invoiceNumber}} for {{amount}} was due on {{dueDate}} and is now {{daysOverdue}} days overdue.\n\n' +
+            '{{instalmentLine}}\n\n' +
             'Please settle it as soon as possible to keep your credit account in good standing:\n{{payUrl}}\n\n' +
             '{{remittanceText}}\n\n' +
             'If you believe this is a mistake, or payment has already been made, please reply to this email so we can update our records.' + SIGN_OFF,
@@ -104,6 +107,76 @@ export const DEFAULT_TEMPLATES: Record<EmailKind, EmailTemplate> = {
             'Available credit: {{availableCredit}} (limit {{creditLimit}})\n\n' +
             'Your up-to-date statement is here:\n{{statementUrl}}' + SIGN_OFF,
     },
+    // ── 0.3.0 ──────────────────────────────────────────────────────────
+    invitation: {
+        subject: '{{businessName}} has invited you to open a credit account',
+        body:
+            'Hi {{customerName}},\n\n' +
+            '{{businessName}} would like to offer {{companyName}} a trade credit account so you can order now and pay later on invoice.\n\n' +
+            'Credit limit: {{creditLimit}}\n' +
+            'Payment terms: {{termsDays}} days\n\n' +
+            '{{message}}\n\n' +
+            'Accept the invitation here (sign in or create an account with this email address first):\n{{acceptUrl}}\n\n' +
+            'The invitation expires on {{expiresAt}}. If you were not expecting it you can simply ignore this email.' + SIGN_OFF,
+    },
+    invitation_accepted: {
+        subject: 'Credit account invitation accepted: {{companyName}}',
+        body:
+            'Hi,\n\n' +
+            '{{customerName}} <{{email}}> has accepted the credit account invitation for {{companyName}}.\n\n' +
+            'Credit limit: {{creditLimit}}\n' +
+            'Payment terms: {{termsDays}} days\n\n' +
+            'The account is now active. Review it under Sales → Business credit → Accounts.' + SIGN_OFF,
+    },
+    member_added: {
+        subject: 'You have been added to the {{companyName}} credit account at {{businessName}}',
+        body:
+            'Hi {{customerName}},\n\n' +
+            'You have been added to the {{companyName}} trade credit account with {{businessName}} as a {{role}}.\n\n' +
+            '{{roleLine}}\n\n' +
+            'You can see the account, its invoices and statements here:\n{{accountUrl}}' + SIGN_OFF,
+    },
+    plan_created: {
+        subject: 'Payment plan for invoice {{invoiceNumber}} from {{businessName}}',
+        body:
+            'Hi {{customerName}},\n\n' +
+            'We have set up a payment plan for invoice {{invoiceNumber}}. The outstanding {{amount}} is now due in the following instalments:\n\n' +
+            '{{scheduleLines}}\n\n' +
+            '{{note}}\n\n' +
+            'Each instalment can be paid from the invoice page:\n{{payUrl}}\n\n' +
+            '{{remittanceText}}\n\n' +
+            'Please keep to the dates above — a missed instalment puts the whole invoice back into arrears.' + SIGN_OFF,
+    },
+    plan_requested: {
+        subject: 'Payment plan requested: invoice {{invoiceNumber}} ({{companyName}})',
+        body:
+            'Hi,\n\n' +
+            '{{customerName}} ({{companyName}}) has asked for a payment plan on invoice {{invoiceNumber}}.\n\n' +
+            'Outstanding: {{amount}}\n' +
+            'Due date: {{dueDate}}\n' +
+            'Requested instalments: {{instalments}}\n\n' +
+            '{{message}}\n\n' +
+            'Set one up (or decline) under Sales → Business credit → Invoices.' + SIGN_OFF,
+    },
+    review_due: {
+        subject: 'Credit account review due: {{companyName}}',
+        body:
+            'Hi,\n\n' +
+            'The periodic review of the credit account for {{companyName}} ({{customerName}}) was due on {{reviewDate}}.\n\n' +
+            'Credit limit: {{creditLimit}}\n' +
+            'Available credit: {{availableCredit}}\n' +
+            'Payment terms: {{termsDays}} days\n\n' +
+            '{{note}}\n\n' +
+            'Open the account under Sales → Business credit → Accounts and mark it reviewed (or adjust the limit).' + SIGN_OFF,
+    },
+    tier_changed: {
+        subject: 'You are now {{tier}} in {{programmeName}} at {{businessName}}',
+        body:
+            'Hi {{customerName}},\n\n' +
+            'Thank you for your loyalty — you have reached the {{tier}} tier of {{programmeName}}.\n\n' +
+            'Points balance: {{points}}\n\n' +
+            'You can see your points and rewards here:\n{{accountUrl}}' + SIGN_OFF,
+    },
 };
 
 /** Sample values used by the admin "preview" button. */
@@ -128,6 +201,21 @@ export function sampleVars(config: Pick<DunningConfig, 'businessName' | 'remitta
         purchaseOrderLine: 'Purchase order: PO-77812',
         reference: ' (ref BACS-9921)',
         allocationLines: 'Allocated to INV-000123: £1,234.56',
+        instalmentLine: 'This is instalment 2 of 4 of your payment plan.',
+        acceptUrl: `${base}/account/credit/accept?token=sample-token`,
+        expiresAt: '30 September 2026',
+        message: 'We look forward to working with you.',
+        companyName: 'Example Trading Ltd',
+        email: 'alex@example.com',
+        role: 'buyer',
+        roleLine: 'As a buyer you can place orders on account.',
+        accountUrl: `${base}/account/credit`,
+        scheduleLines: '1. 30 September 2026: £411.52\n2. 30 October 2026: £411.52\n3. 29 November 2026: £411.52',
+        instalments: '3',
+        reviewDate: '1 September 2026',
+        programmeName: 'Reward points',
+        tier: 'Silver',
+        points: '2,150',
     };
 }
 

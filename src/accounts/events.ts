@@ -22,6 +22,14 @@ import { T } from '../schema';
  *   application.received · application.approved · application.rejected ·
  *   invoice.issued · account.suspended · account.reactivated ·
  *   account.limit_changed
+ *
+ * 0.3.0 additions (payloads documented on the publishing method):
+ *   account.created      — every new account (manual, approval, invitation)
+ *   invitation.created   — new or re-sent invitation; payload has `token` + `acceptUrl` (e-mail to the invitee)
+ *   invitation.accepted  — the invitee has an account now (e-mail to `notifyEmail`)
+ *   member.added / member.removed — multi-user account membership (e-mail the member)
+ *   account.reviewed     — an admin completed a credit review
+ *   account.review_due   — published by the dunning cron (module P) when `reviewAt` has passed
  */
 export class BusinessCreditEvent extends VendureEvent {
     constructor(
@@ -45,6 +53,14 @@ export const PUBLISHED_EVENT_TYPES = new Set<string>([
     'account.suspended',
     'account.reactivated',
     'account.limit_changed',
+    // 0.3.0
+    'account.created',
+    'invitation.created',
+    'invitation.accepted',
+    'member.added',
+    'member.removed',
+    'account.reviewed',
+    'account.review_due',
 ]);
 
 /**

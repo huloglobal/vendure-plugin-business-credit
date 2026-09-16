@@ -1,8 +1,8 @@
-import { Body, Controller, Get, Param, Post, Query, Req, Res } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Post, Query, Req, Res } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { AdministratorService, Ctx, Permission, RequestContext } from '@vendure/core';
 
-import { AccountStatus, ApplicationStatus } from '../schema';
+import { AccountStatus, ApplicationStatus, InvitationStatus } from '../schema';
 import { hasPremium } from '../runtime';
 import { AccountsService } from './accounts.service';
 import { ConfigService } from './config.service';
@@ -49,10 +49,17 @@ function bool(v: unknown): boolean {
  *   POST accounts/:id/status { status, reason? }
  *   POST accounts/:id/limit  { newLimitMinor, kind, expiresAt?, reason? }
  *   GET  accounts/:id/limit-history   GET accounts/:id/events?limit
+ *   POST accounts/:id/review { note? }            (credit review done → reviewAt moves on one cycle)
+ *   GET  accounts/:id/members         POST accounts/:id/members { email|customerId, role }
+ *   POST accounts/:id/members/:memberId { role }  DELETE accounts/:id/members/:memberId
  *   GET  applications?channelId&status&page&pageSize
  *   POST applications (admin-created) { customerId?|email, companyName, ... }
  *   POST applications/:id/approve { creditLimitMinor, termsDays?, note? }
  *   POST applications/:id/reject  { note? }
+ *   GET  invitations?channelId&status&email&page&pageSize
+ *   POST invitations { channelId?, email, creditLimitMinor, termsDays?, companyName?, message? }   (premium `invitations`)
+ *   POST invitations/:id/revoke       POST invitations/:id/resend
+ *   GET  invitations/:token           PUBLIC — the accept page's lookup (masked e-mail, terms, status)
  *   GET  customers/search?q=&channelId=
  */
 @Controller('business-credit')
@@ -112,13 +119,14 @@ export class AccountsController {
     async listAccounts(
         @Ctx() ctx: RequestContext, @Res() res: Response,
         @Query('channelId') channelId?: string, @Query('status') status?: string, @Query('search') search?: string,
-        @Query('overdueOnly') overdueOnly?: string, @Query('page') page?: string, @Query('pageSize') pageSize?: string,
+        @Query('overdueOnly') overdueOnly?: string, @Query('reviewDueOnly') reviewDueOnly?: string,
+        @Query('page') page?: string, @Query('pageSize') pageSize?: string,
     ) {
         if (denyUnlessAdmin(ctx, res, false)) return;
         await respond(res, () => this.accounts.listAccounts({
             channelId: this.channelFrom(ctx, channelId),
             status: (status || 'all') as AccountStatus | 'all',
-            search, overdueOnly: bool(overdueOnly),
+            search, overdueOnly: bool(overdueOnly), reviewDueOnly: bool(reviewDueOnly),
             page: Number(page) || 1, pageSize: Number(pageSize) || 50,
         }));
     }
@@ -142,9 +150,58 @@ export class AccountsController {
         await respond(res, async () => {
             const account = await this.accounts.getAccount(Number(id));
             if (!account) throw new BusinessCreditError(404, 'account_not_found');
-            const [events, limitHistory] = await Promise.all([this.accounts.listEvents(account.id, 20), this.accounts.limitHistory(account.id)]);
-            return { account, availability: this.accounts.availabilityFor(account), events, limitHistory, premium: hasPremium() };
+            const [events, limitHistory, members] = await Promise.all([
+                this.accounts.listEvents(account.id, 20), this.accounts.limitHistory(account.id), this.accounts.listMembers(account.id),
+            ]);
+            return { account, availability: this.accounts.availabilityFor(account), events, limitHistory, members, premium: hasPremium() };
         });
+    }
+
+    @Post('accounts/:id/review')
+    async markReviewed(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        const actor = await this.actor(ctx);
+        await respond(res, async () => ({ account: await this.accounts.markReviewed(Number(id), body?.note ?? null, actor) }));
+    }
+
+    // ── Members ─────────────────────────────────────────────────────────
+    @Get('accounts/:id/members')
+    async listMembers(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        await respond(res, async () => {
+            const account = await this.accounts.getAccount(Number(id));
+            if (!account) throw new BusinessCreditError(404, 'account_not_found');
+            return {
+                items: await this.accounts.listMembers(account.id),
+                owner: { customerId: account.customerId, name: account.customerName, email: account.customerEmail },
+                premium: hasPremium(),
+            };
+        });
+    }
+
+    @Post('accounts/:id/members')
+    async addMember(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        const actor = await this.actor(ctx);
+        await respond(res, async () => ({
+            member: await this.accounts.addMember(Number(id), {
+                customerId: body?.customerId ? Number(body.customerId) : null, email: body?.email ? String(body.email) : null, role: body?.role ?? 'buyer',
+            }, actor),
+        }), 201);
+    }
+
+    @Post('accounts/:id/members/:memberId')
+    async updateMember(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Param('memberId') memberId: string, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        const actor = await this.actor(ctx);
+        await respond(res, async () => ({ member: await this.accounts.updateMemberRole(Number(id), Number(memberId), String(body?.role || ''), actor) }));
+    }
+
+    @Delete('accounts/:id/members/:memberId')
+    async removeMember(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Param('memberId') memberId: string) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        const actor = await this.actor(ctx);
+        await respond(res, async () => ({ ok: true, member: await this.accounts.removeMember(Number(id), Number(memberId), actor) }));
     }
 
     @Post('accounts/:id')
@@ -224,6 +281,60 @@ export class AccountsController {
         if (denyUnlessAdmin(ctx, res, true)) return;
         const actor = await this.actor(ctx);
         await respond(res, async () => ({ application: await this.accounts.rejectApplication(Number(id), body?.note, actor) }));
+    }
+
+    // ── Invitations ─────────────────────────────────────────────────────
+    @Get('invitations')
+    async listInvitations(
+        @Ctx() ctx: RequestContext, @Res() res: Response,
+        @Query('channelId') channelId?: string, @Query('status') status?: string, @Query('email') email?: string,
+        @Query('page') page?: string, @Query('pageSize') pageSize?: string,
+    ) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        await respond(res, async () => ({
+            ...(await this.accounts.listInvitations({
+                channelId: this.channelFrom(ctx, channelId), status: (status || 'all') as InvitationStatus | 'all', email,
+                page: Number(page) || 1, pageSize: Number(pageSize) || 50,
+            })),
+            premium: hasPremium(),
+        }));
+    }
+
+    @Post('invitations')
+    async createInvitation(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        const actor = await this.actor(ctx);
+        const channelId = this.channelFrom(ctx, body?.channelId != null ? String(body.channelId) : undefined, false) as number;
+        await respond(res, async () => ({
+            invitation: await this.accounts.createInvitation(channelId, {
+                email: String(body?.email || ''), creditLimitMinor: Number(body?.creditLimitMinor), termsDays: body?.termsDays != null ? Number(body.termsDays) : null,
+                companyName: body?.companyName ?? null, message: body?.message ?? null, currencyCode: body?.currencyCode ?? null,
+            }, actor),
+        }), 201);
+    }
+
+    @Post('invitations/:id/revoke')
+    async revokeInvitation(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        const actor = await this.actor(ctx);
+        await respond(res, async () => ({ invitation: await this.accounts.revokeInvitation(Number(id), actor) }));
+    }
+
+    @Post('invitations/:id/resend')
+    async resendInvitation(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        const actor = await this.actor(ctx);
+        await respond(res, async () => ({ invitation: await this.accounts.resendInvitation(Number(id), actor) }));
+    }
+
+    /** PUBLIC (no session needed): what the storefront accept page shows before the invitee signs in. Unknown token → 404. */
+    @Get('invitations/:token')
+    async invitationByToken(@Res() res: Response, @Param('token') token: string) {
+        await respond(res, async () => {
+            const invitation = await this.accounts.getInvitationByToken(String(token || ''));
+            if (!invitation) throw new BusinessCreditError(404, 'invitation_not_found', 'Invitation not found');
+            return { invitation };
+        });
     }
 
     // ── Customer picker ─────────────────────────────────────────────────

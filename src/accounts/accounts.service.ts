@@ -2,7 +2,9 @@ import { adapterFor } from '@huloglobal/vendure-licence-sdk';
 import { Injectable, OnModuleInit } from '@nestjs/common';
 import { EventBus, Logger, Order, RequestContext, TransactionalConnection } from '@vendure/core';
 
-import { ACCOUNT_STATUSES, AccountStatus, ApplicationStatus, ensureBusinessCreditSchema, T } from '../schema';
+import {
+    ACCOUNT_STATUSES, AccountStatus, ApplicationStatus, ensureBusinessCreditSchema, INVITATION_STATUSES, InvitationStatus, MemberRole, T,
+} from '../schema';
 import { hasPremium, noteLocked } from '../runtime';
 import { ConfigService } from './config.service';
 import {
@@ -11,8 +13,13 @@ import {
 } from './credit-math';
 import { BusinessCreditEvent, PUBLISHED_EVENT_TYPES, writeEventRow } from './events';
 import {
-    AccountRow, AdjustLimitInput, ApplicationRow, ApproveApplicationInput, Availability, BusinessCreditError, CreateAccountInput,
-    CustomerSearchRow, Dashboard, EventRow, InvoiceRow, LimitChangeRow, ListAccountsParams, Paged, SubmitApplicationInput,
+    buildAcceptUrl, canAcceptInvitation, effectiveInvitationStatus, evaluateAutoApproval, generateInvitationToken, initialReviewAt,
+    invitationExpiry, isInvitationTokenShape, isReviewDue, maskEmail, nextReviewAt,
+} from './rules';
+import {
+    AcceptInvitationInput, AccountRow, AddMemberInput, AdjustLimitInput, ApplicationRow, ApproveApplicationInput, Availability,
+    BusinessCreditError, CreateAccountInput, CreateInvitationInput, CustomerSearchRow, Dashboard, EventRow, InvitationRow, InvoiceRow,
+    LimitChangeRow, ListAccountsParams, ListInvitationsParams, MemberRow, Paged, PublicInvitation, ResolvedAccount, SubmitApplicationInput,
     UpdateAccountPatch,
 } from './types';
 
@@ -72,6 +79,12 @@ function pageParams(page?: number, pageSize?: number): { page: number; pageSize:
 
 const ACCOUNT_SELECT = `a.*, c.firstName AS customerFirstName, c.lastName AS customerLastName, c.emailAddress AS customerEmail`;
 const ACCOUNT_FROM = `${T.account} a LEFT JOIN customer c ON c.id = a.customerId`;
+const MEMBER_SELECT = `m.*, c.firstName AS customerFirstName, c.lastName AS customerLastName, c.emailAddress AS customerEmail`;
+const MEMBER_FROM = `${T.member} m LEFT JOIN customer c ON c.id = m.customerId`;
+/** Order states that count as "settled" for the auto-approval rule. */
+const SETTLED_ORDER_STATES = ['PaymentSettled', 'Shipped', 'PartiallyShipped', 'Delivered'];
+
+interface CustomerLite { id: number; firstName: string; lastName: string; emailAddress: string }
 
 interface OpenInvoiceLite extends InvoiceLike {
     id: number;
@@ -106,7 +119,7 @@ export class AccountsService implements OnModuleInit {
     }
 
     // ── Mapping ─────────────────────────────────────────────────────────
-    private baseAccount(row: any): Omit<AccountRow, 'exposureMinor' | 'creditBalanceMinor' | 'effectiveLimitMinor' | 'availableMinor' | 'overdueMinor' | 'oldestOverdueDays' | 'openInvoiceCount'> {
+    private baseAccount(row: any): Omit<AccountRow, 'exposureMinor' | 'creditBalanceMinor' | 'effectiveLimitMinor' | 'availableMinor' | 'overdueMinor' | 'oldestOverdueDays' | 'openInvoiceCount' | 'reviewDue'> {
         return {
             id: Number(row.id),
             channelId: Number(row.channelId),
@@ -130,6 +143,8 @@ export class AccountsService implements OnModuleInit {
             approvedAt: toIso(row.approvedAt),
             approvedBy: row.approvedBy ?? null,
             closedAt: toIso(row.closedAt),
+            reviewAt: toIso(row.reviewAt),
+            reviewNote: row.reviewNote ?? null,
             createdAt: toIso(row.createdAt) || '',
             updatedAt: toIso(row.updatedAt) || '',
             customerFirstName: row.customerFirstName ?? null,
@@ -284,8 +299,50 @@ export class AccountsService implements OnModuleInit {
                 overdueMinor: summary.overdueMinor,
                 oldestOverdueDays: summary.oldestOverdueDays,
                 openInvoiceCount: summary.openCount,
+                reviewDue: isReviewDue(base.reviewAt, base.status, now),
             };
         });
+    }
+
+    private rowToMember(row: any): MemberRow {
+        return {
+            id: Number(row.id),
+            accountId: Number(row.accountId),
+            customerId: Number(row.customerId),
+            role: String(row.role) as MemberRole,
+            addedBy: row.addedBy ?? null,
+            createdAt: toIso(row.createdAt) || '',
+            customerFirstName: row.customerFirstName ?? null,
+            customerLastName: row.customerLastName ?? null,
+            customerName: customerName(row.customerFirstName, row.customerLastName, row.customerEmail || ''),
+            customerEmail: row.customerEmail ?? null,
+        };
+    }
+
+    private rowToInvitation(row: any, storefrontBaseUrl: string, now: Date = new Date()): InvitationRow {
+        const token = String(row.token || '');
+        return {
+            id: Number(row.id),
+            channelId: Number(row.channelId),
+            email: String(row.email || ''),
+            customerId: numOrNull(row.customerId),
+            token,
+            creditLimitMinor: money(row.creditLimitMinor),
+            termsDays: Number(row.termsDays ?? 30),
+            currencyCode: String(row.currencyCode || 'GBP'),
+            companyName: row.companyName ?? null,
+            message: row.message ?? null,
+            status: effectiveInvitationStatus({ status: String(row.status), expiresAt: row.expiresAt }, now),
+            expiresAt: toIso(row.expiresAt) || '',
+            acceptedAt: toIso(row.acceptedAt),
+            accountId: numOrNull(row.accountId),
+            sentCount: Number(row.sentCount || 0),
+            lastSentAt: toIso(row.lastSentAt),
+            createdBy: row.createdBy ?? null,
+            createdAt: toIso(row.createdAt) || '',
+            updatedAt: toIso(row.updatedAt) || '',
+            acceptUrl: buildAcceptUrl(storefrontBaseUrl, token),
+        };
     }
 
     // ── Accounts: read ──────────────────────────────────────────────────
@@ -332,6 +389,10 @@ export class AccountsService implements OnModuleInit {
             where.push(`EXISTS (SELECT 1 FROM ${T.invoice} i WHERE i.accountId = a.id AND (i.status = 'overdue'
                 OR (i.status IN ('open', 'part_paid') AND i.dueAt < NOW(3))))`);
         }
+        if (params.reviewDueOnly) {
+            where.push(`a.reviewAt IS NOT NULL AND a.reviewAt <= ? AND a.status <> 'closed'`);
+            sqlParams.push(toSqlDateTime(new Date()));
+        }
         const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
 
         if (params.overdueOnly) {
@@ -374,7 +435,7 @@ export class AccountsService implements OnModuleInit {
     }
 
     // ── Accounts: write ─────────────────────────────────────────────────
-    private async customerById(customerId: number): Promise<{ id: number; firstName: string; lastName: string; emailAddress: string } | null> {
+    private async customerById(customerId: number): Promise<CustomerLite | null> {
         const rows = await this.db.query(
             `SELECT id, firstName, lastName, emailAddress FROM customer WHERE id = ? AND deletedAt IS NULL`, [Number(customerId)],
         );
@@ -383,7 +444,7 @@ export class AccountsService implements OnModuleInit {
         return { id: Number(r.id), firstName: String(r.firstName || ''), lastName: String(r.lastName || ''), emailAddress: String(r.emailAddress || '') };
     }
 
-    private async customerByEmail(email: string): Promise<{ id: number; firstName: string; lastName: string; emailAddress: string } | null> {
+    private async customerByEmail(email: string): Promise<CustomerLite | null> {
         const e = String(email || '').trim().toLowerCase();
         if (!e) return null;
         const rows = await this.db.query(
@@ -411,20 +472,26 @@ export class AccountsService implements OnModuleInit {
         const graceDays = intIn(input.graceDays ?? cfg.graceDays, 0, 365, cfg.graceDays);
         const requirePo = input.requirePurchaseOrder ?? cfg.requirePurchaseOrder;
         const currency = String(input.currencyCode || cfg.currencyCode || 'GBP').toUpperCase().slice(0, 8);
+        // The first credit review falls one cycle after approval; pending accounts get theirs on activation.
+        const reviewAt = status === 'active' ? initialReviewAt(new Date(), cfg.reviewEveryMonths) : null;
         const res = await this.db.query(
             `INSERT INTO ${T.account} (channelId, customerId, status, currencyCode, creditLimitMinor, termsDays, graceDays, requirePurchaseOrder,
-                companyName, companyNumber, vatNumber, billingEmail, notes, approvedAt, approvedBy, createdAt, updatedAt)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${status === 'active' ? 'NOW(3)' : 'NULL'}, ?, NOW(3), NOW(3))`,
+                companyName, companyNumber, vatNumber, billingEmail, notes, approvedAt, approvedBy, reviewAt, createdAt, updatedAt)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${status === 'active' ? 'NOW(3)' : 'NULL'}, ?, ?, NOW(3), NOW(3))`,
             [channelId, customerId, status, currency, creditLimitMinor, termsDays, graceDays, requirePo ? 1 : 0,
              strOrNull(input.companyName, 191), strOrNull(input.companyNumber, 64), strOrNull(input.vatNumber, 64),
-             strOrNull(input.billingEmail, 191)?.toLowerCase() ?? null, strOrNull(input.notes, 4000), status === 'active' ? actor : null],
+             strOrNull(input.billingEmail, 191)?.toLowerCase() ?? null, strOrNull(input.notes, 4000), status === 'active' ? actor : null,
+             reviewAt ? toSqlDateTime(reviewAt) : null],
             { needInsertId: true },
         );
         const id = Number(res.insertId);
         const accountRef = `BC-${String(id).padStart(6, '0')}`;
         await this.db.query(`UPDATE ${T.account} SET accountRef = ? WHERE id = ?`, [accountRef, id]);
         await this.logEvent(channelId, id, 'account.created', {
-            customerId, customerEmail: customer.emailAddress, status, creditLimitMinor, termsDays, currencyCode: currency, accountRef,
+            customerId, customerEmail: customer.emailAddress, customerName: customerName(customer.firstName, customer.lastName), status,
+            creditLimitMinor, termsDays, currencyCode: currency, accountRef, companyName: strOrNull(input.companyName, 191),
+            reviewAt: reviewAt ? reviewAt.toISOString() : null, approvedBy: status === 'active' ? actor : null, businessName: cfg.businessName,
+            notifyEmail: cfg.notifyEmail,
         }, actor);
         if (creditLimitMinor > 0) {
             await this.db.query(
@@ -492,10 +559,14 @@ export class AccountsService implements OnModuleInit {
             }, actor);
         } else {
             const wasPending = acc.status === 'pending';
+            let firstReview: Date | null = null;
+            if (!acc.reviewAt) {
+                try { firstReview = initialReviewAt(new Date(), (await this.configService.getConfig(acc.channelId)).reviewEveryMonths); } catch { /* reviews off */ }
+            }
             await this.db.query(
                 `UPDATE ${T.account} SET status = 'active', holdReason = NULL, suspendedAt = NULL,
-                    approvedAt = COALESCE(approvedAt, NOW(3)), approvedBy = COALESCE(approvedBy, ?), updatedAt = NOW(3) WHERE id = ?`,
-                [actor, acc.id],
+                    approvedAt = COALESCE(approvedAt, NOW(3)), approvedBy = COALESCE(approvedBy, ?), reviewAt = COALESCE(reviewAt, ?), updatedAt = NOW(3) WHERE id = ?`,
+                [actor, firstReview ? toSqlDateTime(firstReview) : null, acc.id],
             );
             await this.logEvent(acc.channelId, acc.id, wasPending ? 'account.activated' : 'account.reactivated', {
                 reason: why, previousStatus: acc.status, customerEmail: acc.customerEmail, billingEmail: acc.billingEmail,
@@ -690,7 +761,56 @@ export class AccountsService implements OnModuleInit {
             notifyEmail: cfg.notifyEmail, byAdmin: !!opts.byAdmin,
         }, opts.byAdmin ? (opts.actor ?? 'admin') : 'customer');
         Logger.info(`Credit application #${id} received from ${email} (${companyName}) in channel ${chId}`, loggerCtx);
+
+        // Auto-approval (storefront path only, premium `auto_approval`). A failure here leaves the application pending for a human.
+        if (!opts.byAdmin && customerId && cfg.autoApproveEnabled) {
+            try {
+                await this.tryAutoApprove(id, cfg, customerId, { companyNumber: strOrNull(input.companyNumber, 64), requestedLimitMinor: requestedLimit });
+            } catch (e: any) {
+                Logger.error(`Auto-approval of application #${id} failed (left pending): ${e.message}`, loggerCtx);
+            }
+        }
         return (await this.getApplication(id)) as ApplicationRow;
+    }
+
+    /** Settled-order history of a customer in a channel — the facts the auto-approval rule is judged on.
+     *  `totalWithTax` is a computed property of Vendure's Order, not a column: it is `subTotalWithTax + shippingWithTax`. */
+    async settledOrderFacts(channelId: number, customerId: number): Promise<{ orderCount: number; spendMinor: number }> {
+        const states = SETTLED_ORDER_STATES.map(() => '?').join(', ');
+        const [row] = await this.db.query(
+            `SELECT COUNT(*) AS n, COALESCE(SUM(COALESCE(o.subTotalWithTax, 0) + COALESCE(o.shippingWithTax, 0)), 0) AS spend
+             FROM \`order\` o JOIN order_channels_channel oc ON oc.orderId = o.id AND oc.channelId = ?
+             WHERE o.customerId = ? AND o.state IN (${states})`,
+            [Number(channelId), Number(customerId), ...SETTLED_ORDER_STATES],
+        );
+        return { orderCount: Number(row?.n || 0), spendMinor: money(row?.spend) };
+    }
+
+    /**
+     * Apply the channel's auto-approval rule to a fresh storefront
+     * application. Approves as actor `auto` with the requested limit (or
+     * the channel default) capped at `autoApproveMaxLimitMinor` and the
+     * channel's default terms. Returns whether it approved.
+     */
+    private async tryAutoApprove(
+        applicationId: number, cfg: { autoApproveEnabled: boolean; autoApproveMaxLimitMinor: number; autoApproveMinOrders: number; autoApproveMinSpendMinor: number;
+            autoApproveRequireCompanyNumber: boolean; defaultLimitMinor: number; defaultTermsDays: number; channelId: number },
+        customerId: number, applicant: { companyNumber: string | null; requestedLimitMinor: number },
+    ): Promise<boolean> {
+        const premium = hasPremium();
+        if (!premium) noteLocked('auto_approval');
+        const facts = await this.settledOrderFacts(cfg.channelId, customerId);
+        const decision = evaluateAutoApproval(cfg, {
+            premium, companyNumber: applicant.companyNumber, orderCount: facts.orderCount, spendMinor: facts.spendMinor,
+            requestedLimitMinor: applicant.requestedLimitMinor,
+        });
+        if (!decision.eligible) {
+            Logger.verbose(`Application #${applicationId} not auto-approved: ${decision.reason} (orders ${facts.orderCount}, spend ${facts.spendMinor})`, loggerCtx);
+            return false;
+        }
+        await this.approveApplication(applicationId, { creditLimitMinor: decision.creditLimitMinor, termsDays: cfg.defaultTermsDays, note: 'Auto-approved by rule' }, 'auto');
+        Logger.info(`Application #${applicationId} auto-approved by rule (limit ${decision.creditLimitMinor}, ${facts.orderCount} settled orders, spend ${facts.spendMinor})`, loggerCtx);
+        return true;
     }
 
     /** Approve: creates the account (or updates an existing one) and activates it. */
@@ -717,6 +837,9 @@ export class AccountsService implements OnModuleInit {
                 await this.adjustLimit(account.id, { newLimitMinor: limit, kind: 'permanent', reason: `Application #${app.id} approved` }, actor);
             }
             if (account.status !== 'active') await this.setStatus(account.id, 'active', `Application #${app.id} approved`, actor);
+            // A (re)approval restarts the review cycle.
+            const reviewAt = initialReviewAt(new Date(), cfg.reviewEveryMonths);
+            await this.db.query(`UPDATE ${T.account} SET reviewAt = ?, updatedAt = NOW(3) WHERE id = ?`, [reviewAt ? toSqlDateTime(reviewAt) : null, account.id]);
             account = await this.requireAccount(account.id);
         } else {
             account = await this.createAccount({
@@ -971,6 +1094,14 @@ export class AccountsService implements OnModuleInit {
         const [pendingRow] = await this.db.query(
             `SELECT COUNT(*) AS n FROM ${T.application} WHERE status = 'pending' ${channelId ? 'AND channelId = ?' : ''}`, chParams,
         );
+        const [reviewRow] = await this.db.query(
+            `SELECT COUNT(*) AS n FROM ${T.account} a WHERE a.reviewAt IS NOT NULL AND a.reviewAt <= ? AND a.status <> 'closed' ${channelId ? 'AND a.channelId = ?' : ''}`,
+            [toSqlDateTime(now), ...chParams],
+        ).catch(() => [{ n: 0 }]);
+        const [invRow] = await this.db.query(
+            `SELECT COUNT(*) AS n FROM ${T.invitation} WHERE status = 'pending' AND expiresAt > ? ${channelId ? 'AND channelId = ?' : ''}`,
+            [toSqlDateTime(now), ...chParams],
+        ).catch(() => [{ n: 0 }]);
         let currencyCode = 'GBP';
         if (channelId) {
             try { currencyCode = (await this.configService.getConfig(Number(channelId))).currencyCode; } catch { /* default */ }
@@ -985,10 +1116,389 @@ export class AccountsService implements OnModuleInit {
             dueIn7Days: due7,
             openInvoiceCount, overdueInvoiceCount,
             pendingApplications: Number(pendingRow?.n || 0),
+            reviewsDue: Number(reviewRow?.n || 0),
+            pendingInvitations: Number(invRow?.n || 0),
             aging: agingBuckets(invoices, now),
             topExposures,
             currencyCode,
         };
+    }
+
+    // ── Members (multi-user accounts) ───────────────────────────────────
+    /**
+     * The account a customer acts on in a channel: their own (`owner`),
+     * else the one they were added to as `buyer` / `viewer`. Every shop
+     * path, the payment handler and the eligibility checker go through
+     * this. A closed own account only wins when there is no membership.
+     * A customer added to several accounts in one channel gets the
+     * earliest membership (deterministic; admins can remove the others).
+     */
+    async resolveAccountForCustomer(channelId: number, customerId: number): Promise<ResolvedAccount | null> {
+        const own = await this.getAccountForCustomer(channelId, customerId);
+        if (own && own.status !== 'closed') return { account: own, role: 'owner', isOwner: true, memberId: null };
+        const rows: any[] = await this.db.query(
+            `SELECT ${ACCOUNT_SELECT}, m.id AS memberId, m.role AS memberRole
+             FROM ${T.member} m JOIN ${T.account} a ON a.id = m.accountId LEFT JOIN customer c ON c.id = a.customerId
+             WHERE m.customerId = ? AND a.channelId = ? ORDER BY m.createdAt ASC, m.id ASC LIMIT 1`,
+            [Number(customerId), Number(channelId)],
+        );
+        if (rows?.length) {
+            const [account] = await this.enrich(rows);
+            const role = String(rows[0].memberRole) as MemberRole;
+            return { account, role: role === 'owner' ? 'buyer' : role, isOwner: false, memberId: Number(rows[0].memberId) };
+        }
+        return own ? { account: own, role: 'owner', isOwner: true, memberId: null } : null;
+    }
+
+    async listMembers(accountId: number): Promise<MemberRow[]> {
+        const rows: any[] = await this.db.query(
+            `SELECT ${MEMBER_SELECT} FROM ${MEMBER_FROM} WHERE m.accountId = ? ORDER BY m.createdAt ASC, m.id ASC`, [Number(accountId)],
+        );
+        return (rows ?? []).map(r => this.rowToMember(r));
+    }
+
+    async getMember(accountId: number, memberId: number): Promise<MemberRow | null> {
+        const rows: any[] = await this.db.query(
+            `SELECT ${MEMBER_SELECT} FROM ${MEMBER_FROM} WHERE m.accountId = ? AND m.id = ?`, [Number(accountId), Number(memberId)],
+        );
+        return rows?.length ? this.rowToMember(rows[0]) : null;
+    }
+
+    private async requireMember(accountId: number, memberId: number): Promise<MemberRow> {
+        const m = await this.getMember(accountId, memberId);
+        if (!m) throw new BusinessCreditError(404, 'member_not_found', `Member ${memberId} not found on account ${accountId}`);
+        return m;
+    }
+
+    private memberRoleFrom(raw: unknown, fallback: MemberRole = 'buyer'): MemberRole {
+        const role = raw == null || raw === '' ? fallback : String(raw).toLowerCase();
+        if (role === 'owner') throw new BusinessCreditError(400, 'bad_role', 'The owner is the account holder; members are buyer or viewer');
+        if (role !== 'buyer' && role !== 'viewer') throw new BusinessCreditError(400, 'bad_role', `Unknown role ${role}`);
+        return role;
+    }
+
+    /** True when the customer is assigned to the channel (Vendure `customer_channels_channel`). Errors default to true so an unusual schema never blocks admins. */
+    private async customerInChannel(customerId: number, channelId: number): Promise<boolean> {
+        try {
+            const rows = await this.db.query(
+                `SELECT 1 AS ok FROM customer_channels_channel WHERE customerId = ? AND channelId = ? LIMIT 1`, [Number(customerId), Number(channelId)],
+            );
+            return !!rows?.length;
+        } catch (e: any) {
+            Logger.warn(`customer_channels_channel lookup failed, skipping channel check: ${e.message}`, loggerCtx);
+            return true;
+        }
+    }
+
+    /**
+     * Add a customer (by id or e-mail) to an account as `buyer` or `viewer`.
+     * 404 `no_customer` when they do not exist in the channel, 409
+     * `is_owner` / `already_member` / `owns_account`. Publishes
+     * `member.added` (module P e-mails the new member).
+     */
+    async addMember(accountId: number, input: AddMemberInput, actor: string | null): Promise<MemberRow> {
+        const acc = await this.requireAccount(accountId);
+        if (acc.status === 'closed') throw new BusinessCreditError(409, 'account_closed', 'A closed account cannot take members');
+        const role = this.memberRoleFrom(input?.role);
+        let customer: CustomerLite | null = null;
+        if (input?.customerId) customer = await this.customerById(Number(input.customerId));
+        else if (input?.email) customer = await this.customerByEmail(String(input.email));
+        else throw new BusinessCreditError(400, 'customer_required', 'customerId or email is required');
+        if (!customer || !(await this.customerInChannel(customer.id, acc.channelId))) {
+            throw new BusinessCreditError(404, 'no_customer', 'No customer with that e-mail exists in this channel — ask them to register first');
+        }
+        if (customer.id === acc.customerId) throw new BusinessCreditError(409, 'is_owner', 'That customer is the account holder');
+        const existing = await this.db.query(`SELECT id, role FROM ${T.member} WHERE accountId = ? AND customerId = ?`, [acc.id, customer.id]);
+        if (existing?.length) throw new BusinessCreditError(409, 'already_member', 'That customer is already a member', { memberId: Number(existing[0].id), role: existing[0].role });
+        const owns = await this.getAccountForCustomer(acc.channelId, customer.id);
+        if (owns && owns.status !== 'closed') throw new BusinessCreditError(409, 'owns_account', 'That customer holds their own credit account in this channel', { accountId: owns.id });
+
+        const res = await this.db.query(
+            `INSERT INTO ${T.member} (accountId, customerId, role, addedBy, createdAt) VALUES (?, ?, ?, ?, NOW(3))`,
+            [acc.id, customer.id, role, actor], { needInsertId: true },
+        );
+        const memberId = Number(res.insertId);
+        let storefrontUrl = '';
+        let businessName: string | null = null;
+        try {
+            storefrontUrl = `${await this.configService.resolveStorefrontBaseUrl(acc.channelId)}/account/credit`;
+            businessName = (await this.configService.getConfig(acc.channelId)).businessName;
+        } catch { /* optional */ }
+        await this.logEvent(acc.channelId, acc.id, 'member.added', {
+            memberId, accountId: acc.id, accountRef: acc.accountRef, companyName: acc.companyName, role,
+            customerId: customer.id, customerEmail: customer.emailAddress, customerName: customerName(customer.firstName, customer.lastName),
+            ownerName: acc.customerName, ownerEmail: acc.customerEmail, creditLimitMinor: acc.creditLimitMinor, currencyCode: acc.currencyCode,
+            storefrontUrl, businessName,
+        }, actor);
+        Logger.info(`Member ${customer.emailAddress} added to ${acc.accountRef || acc.id} as ${role}`, loggerCtx);
+        return this.requireMember(acc.id, memberId);
+    }
+
+    async updateMemberRole(accountId: number, memberId: number, role: MemberRole | string, actor: string | null): Promise<MemberRow> {
+        const m = await this.requireMember(accountId, memberId);
+        const next = this.memberRoleFrom(role, m.role);
+        if (next === m.role) return m;
+        await this.db.query(`UPDATE ${T.member} SET role = ? WHERE id = ?`, [next, m.id]);
+        const acc = await this.requireAccount(accountId);
+        await this.logEvent(acc.channelId, acc.id, 'member.role_changed', {
+            memberId: m.id, accountId: acc.id, accountRef: acc.accountRef, customerId: m.customerId, customerEmail: m.customerEmail,
+            customerName: m.customerName, oldRole: m.role, role: next,
+        }, actor);
+        return this.requireMember(accountId, memberId);
+    }
+
+    async removeMember(accountId: number, memberId: number, actor: string | null): Promise<MemberRow> {
+        const m = await this.requireMember(accountId, memberId);
+        await this.db.query(`DELETE FROM ${T.member} WHERE id = ?`, [m.id]);
+        const acc = await this.requireAccount(accountId);
+        await this.logEvent(acc.channelId, acc.id, 'member.removed', {
+            memberId: m.id, accountId: acc.id, accountRef: acc.accountRef, companyName: acc.companyName, customerId: m.customerId,
+            customerEmail: m.customerEmail, customerName: m.customerName, role: m.role, ownerEmail: acc.customerEmail,
+        }, actor);
+        Logger.info(`Member ${m.customerEmail} removed from ${acc.accountRef || acc.id}`, loggerCtx);
+        return m;
+    }
+
+    // ── Invitations ─────────────────────────────────────────────────────
+    private async invitationRow(where: string, params: any[]): Promise<any | null> {
+        const rows = await this.db.query(`SELECT * FROM ${T.invitation} WHERE ${where} LIMIT 1`, params);
+        return rows?.length ? rows[0] : null;
+    }
+
+    private async mapInvitation(row: any, baseUrlByChannel: Map<number, string> = new Map()): Promise<InvitationRow> {
+        const channelId = Number(row.channelId);
+        let base = baseUrlByChannel.get(channelId);
+        if (base === undefined) {
+            base = await this.configService.resolveStorefrontBaseUrl(channelId).catch(() => '');
+            baseUrlByChannel.set(channelId, base);
+        }
+        return this.rowToInvitation(row, base);
+    }
+
+    async getInvitation(id: number): Promise<InvitationRow | null> {
+        const row = await this.invitationRow('id = ?', [Number(id)]);
+        return row ? this.mapInvitation(row) : null;
+    }
+
+    private async requireInvitation(id: number): Promise<InvitationRow> {
+        const inv = await this.getInvitation(id);
+        if (!inv) throw new BusinessCreditError(404, 'invitation_not_found', `Invitation ${id} not found`);
+        return inv;
+    }
+
+    async listInvitations(params: ListInvitationsParams = {}): Promise<Paged<InvitationRow>> {
+        const { page, pageSize, offset } = pageParams(params.page, params.pageSize);
+        const where: string[] = [];
+        const sqlParams: any[] = [];
+        if (params.channelId) { where.push('channelId = ?'); sqlParams.push(Number(params.channelId)); }
+        if (params.status && params.status !== 'all' && INVITATION_STATUSES.includes(params.status)) {
+            if (params.status === 'pending') { where.push(`status = 'pending' AND expiresAt > ?`); sqlParams.push(toSqlDateTime(new Date())); }
+            else if (params.status === 'expired') { where.push(`(status = 'expired' OR (status = 'pending' AND expiresAt <= ?))`); sqlParams.push(toSqlDateTime(new Date())); }
+            else { where.push('status = ?'); sqlParams.push(params.status); }
+        }
+        const email = String(params.email || '').trim().toLowerCase();
+        if (email) { where.push('LOWER(email) LIKE ?'); sqlParams.push(`%${email}%`); }
+        const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+        const [countRow] = await this.db.query(`SELECT COUNT(*) AS n FROM ${T.invitation} ${whereSql}`, sqlParams);
+        const rows: any[] = await this.db.query(
+            `SELECT * FROM ${T.invitation} ${whereSql} ORDER BY (CASE WHEN status = 'pending' THEN 0 ELSE 1 END), createdAt DESC, id DESC LIMIT ${pageSize} OFFSET ${offset}`,
+            sqlParams,
+        );
+        const cache = new Map<number, string>();
+        const items: InvitationRow[] = [];
+        for (const r of rows ?? []) items.push(await this.mapInvitation(r, cache));
+        return { items, total: Number(countRow?.n || 0), page, pageSize };
+    }
+
+    /** What an `invitation.created` e-mail needs; `resend` marks a second send of the same link. */
+    private invitationEventPayload(inv: InvitationRow, cfg: { businessName: string | null; notifyEmail: string | null; invitationDays: number }, resend: boolean, customer: CustomerLite | null): Record<string, unknown> {
+        return {
+            invitationId: inv.id, email: inv.email, customerEmail: inv.email, customerId: inv.customerId,
+            customerName: customer ? customerName(customer.firstName, customer.lastName) : '', companyName: inv.companyName,
+            creditLimitMinor: inv.creditLimitMinor, termsDays: inv.termsDays, currencyCode: inv.currencyCode, message: inv.message,
+            token: inv.token, acceptUrl: inv.acceptUrl, expiresAt: inv.expiresAt, invitationDays: cfg.invitationDays,
+            businessName: cfg.businessName, notifyEmail: cfg.notifyEmail, sentCount: inv.sentCount, resend,
+        };
+    }
+
+    /**
+     * Invite a business to open an account on pre-agreed terms (premium
+     * `invitations`). The link expires after `invitationDays`. Publishes
+     * `invitation.created` with the token and `acceptUrl`
+     * (`<storefrontBaseUrl>/account/credit/accept?token=…`).
+     */
+    async createInvitation(channelId: number, input: CreateInvitationInput, actor: string | null): Promise<InvitationRow> {
+        const chId = Number(channelId);
+        if (!chId) throw new BusinessCreditError(400, 'bad_channel', 'channelId is required');
+        if (!hasPremium()) {
+            noteLocked('invitations');
+            throw new BusinessCreditError(402, 'licence_required', 'Credit invitations need a licence', { feature: 'invitations' });
+        }
+        const email = strOrNull(input?.email, 191)?.toLowerCase() ?? null;
+        if (!email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new BusinessCreditError(400, 'email_required', 'A valid e-mail address is required');
+        const cfg = await this.configService.getConfig(chId);
+        const limit = Math.max(0, money(input?.creditLimitMinor));
+        if (limit <= 0) throw new BusinessCreditError(400, 'bad_limit', 'creditLimitMinor must be > 0');
+        const terms = intIn(input?.termsDays ?? cfg.defaultTermsDays, 0, 365, cfg.defaultTermsDays);
+        const currency = String(input?.currencyCode || cfg.currencyCode || 'GBP').toUpperCase().slice(0, 8);
+        const customer = await this.customerByEmail(email);
+        if (customer) {
+            const existing = await this.getAccountForCustomer(chId, customer.id);
+            if (existing && existing.status !== 'closed') {
+                throw new BusinessCreditError(409, 'account_exists', 'That customer already has a credit account in this channel', { accountId: existing.id });
+            }
+        }
+        const open = await this.invitationRow('channelId = ? AND LOWER(email) = ? AND status = ? AND expiresAt > ?', [chId, email, 'pending', toSqlDateTime(new Date())]);
+        if (open) throw new BusinessCreditError(409, 'invitation_pending', 'An invitation for that e-mail is still open — resend or revoke it', { invitationId: Number(open.id) });
+
+        const now = new Date();
+        const token = generateInvitationToken();
+        const res = await this.db.query(
+            `INSERT INTO ${T.invitation} (channelId, email, customerId, token, creditLimitMinor, termsDays, currencyCode, companyName, message, status,
+                expiresAt, sentCount, lastSentAt, createdBy, createdAt, updatedAt)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, 1, NOW(3), ?, NOW(3), NOW(3))`,
+            [chId, email, customer?.id ?? null, token, limit, terms, currency, strOrNull(input?.companyName, 191), strOrNull(input?.message, 4000),
+             toSqlDateTime(invitationExpiry(now, cfg.invitationDays)), actor],
+            { needInsertId: true },
+        );
+        const inv = await this.requireInvitation(Number(res.insertId));
+        await this.logEvent(chId, null, 'invitation.created', this.invitationEventPayload(inv, cfg, false, customer), actor);
+        Logger.info(`Credit invitation #${inv.id} created for ${email} (limit ${limit} ${currency}, expires ${inv.expiresAt.slice(0, 10)})`, loggerCtx);
+        return inv;
+    }
+
+    async revokeInvitation(id: number, actor: string | null): Promise<InvitationRow> {
+        const inv = await this.requireInvitation(id);
+        if (inv.status === 'accepted') throw new BusinessCreditError(409, 'invitation_accepted', 'An accepted invitation cannot be revoked');
+        if (inv.status === 'revoked') return inv;
+        await this.db.query(`UPDATE ${T.invitation} SET status = 'revoked', updatedAt = NOW(3) WHERE id = ?`, [inv.id]);
+        await this.logEvent(inv.channelId, null, 'invitation.revoked', { invitationId: inv.id, email: inv.email, companyName: inv.companyName }, actor);
+        return this.requireInvitation(inv.id);
+    }
+
+    /** Send the same link again: bumps `sentCount` / `lastSentAt` and republishes `invitation.created` (`resend: true`). Only pending invitations. */
+    async resendInvitation(id: number, actor: string | null): Promise<InvitationRow> {
+        if (!hasPremium()) {
+            noteLocked('invitations');
+            throw new BusinessCreditError(402, 'licence_required', 'Credit invitations need a licence', { feature: 'invitations' });
+        }
+        const inv = await this.requireInvitation(id);
+        if (inv.status !== 'pending') throw new BusinessCreditError(409, 'not_pending', `Invitation is ${inv.status}`);
+        await this.db.query(`UPDATE ${T.invitation} SET sentCount = sentCount + 1, lastSentAt = NOW(3), updatedAt = NOW(3) WHERE id = ?`, [inv.id]);
+        const fresh = await this.requireInvitation(inv.id);
+        const cfg = await this.configService.getConfig(inv.channelId);
+        const customer = fresh.customerId ? await this.customerById(fresh.customerId) : await this.customerByEmail(fresh.email);
+        await this.logEvent(inv.channelId, null, 'invitation.created', this.invitationEventPayload(fresh, cfg, true, customer), actor);
+        return fresh;
+    }
+
+    /** Public, token-addressed lookup for the accept page: no e-mail in full, no token echoed back. `null` for unknown tokens. */
+    async getInvitationByToken(token: string): Promise<PublicInvitation | null> {
+        if (!isInvitationTokenShape(token)) return null;
+        const row = await this.invitationRow('token = ?', [token]);
+        if (!row) return null;
+        const inv = this.rowToInvitation(row, '');
+        let businessName: string | null = null;
+        try { businessName = (await this.configService.getConfig(inv.channelId)).businessName; } catch { /* optional */ }
+        return {
+            status: inv.status, email: maskEmail(inv.email), companyName: inv.companyName, creditLimitMinor: inv.creditLimitMinor,
+            termsDays: inv.termsDays, currencyCode: inv.currencyCode, message: inv.message, expiresAt: inv.expiresAt, businessName, channelId: inv.channelId,
+        };
+    }
+
+    /**
+     * The invitee (signed in, same e-mail) accepts: an active account on
+     * the invited terms, `approvedBy: 'invitation'`, first review one
+     * cycle out. A closed account of theirs is reopened on those terms;
+     * any other existing account → 409 `account_exists`. Publishes
+     * `account.created` + `invitation.accepted`.
+     */
+    async acceptInvitation(token: string, input: AcceptInvitationInput): Promise<{ invitation: InvitationRow; account: AccountRow }> {
+        if (!isInvitationTokenShape(token)) throw new BusinessCreditError(404, 'invitation_not_found', 'Invitation not found');
+        const row = await this.invitationRow('token = ?', [token]);
+        if (!row) throw new BusinessCreditError(404, 'invitation_not_found', 'Invitation not found');
+        const customerId = Number(input?.customerId);
+        const customer = await this.customerById(customerId);
+        if (!customer) throw new BusinessCreditError(409, 'no_customer', `Customer ${customerId} does not exist`);
+        const check = canAcceptInvitation({ status: String(row.status), expiresAt: row.expiresAt, email: String(row.email) }, input?.email || customer.emailAddress);
+        if (!check.ok) {
+            if (check.reason === 'email_mismatch') throw new BusinessCreditError(403, 'email_mismatch', 'This invitation was sent to a different e-mail address');
+            throw new BusinessCreditError(409, check.reason === 'expired' ? 'invitation_expired' : 'invitation_not_pending', `Invitation is ${check.status}`, { status: check.status });
+        }
+        const inv = await this.mapInvitation(row);
+        const cfg = await this.configService.getConfig(inv.channelId);
+        const existing = await this.getAccountForCustomer(inv.channelId, customer.id);
+        if (existing && existing.status !== 'closed') {
+            throw new BusinessCreditError(409, 'account_exists', 'You already have a credit account in this channel', { accountId: existing.id });
+        }
+        const actor = 'invitation';
+        let account: AccountRow;
+        if (existing) {
+            // Reopen the closed account on the invited terms.
+            await this.db.query(`UPDATE ${T.account} SET status = 'suspended', closedAt = NULL, updatedAt = NOW(3) WHERE id = ?`, [existing.id]);
+            await this.updateAccount(existing.id, { termsDays: inv.termsDays, companyName: inv.companyName || existing.companyName, billingEmail: existing.billingEmail || inv.email }, actor);
+            await this.adjustLimit(existing.id, { newLimitMinor: inv.creditLimitMinor, kind: 'permanent', reason: `Invitation #${inv.id} accepted` }, actor);
+            await this.setStatus(existing.id, 'active', `Invitation #${inv.id} accepted`, actor);
+            const reviewAt = initialReviewAt(new Date(), cfg.reviewEveryMonths);
+            await this.db.query(`UPDATE ${T.account} SET reviewAt = ?, approvedBy = ?, updatedAt = NOW(3) WHERE id = ?`, [reviewAt ? toSqlDateTime(reviewAt) : null, actor, existing.id]);
+            account = await this.requireAccount(existing.id);
+        } else {
+            account = await this.createAccount({
+                channelId: inv.channelId, customerId: customer.id, creditLimitMinor: inv.creditLimitMinor, termsDays: inv.termsDays,
+                currencyCode: inv.currencyCode, companyName: inv.companyName, billingEmail: inv.email, status: 'active',
+            }, actor);
+        }
+        await this.db.query(
+            `UPDATE ${T.invitation} SET status = 'accepted', acceptedAt = NOW(3), accountId = ?, customerId = ?, updatedAt = NOW(3) WHERE id = ?`,
+            [account.id, customer.id, inv.id],
+        );
+        await this.logEvent(inv.channelId, account.id, 'invitation.accepted', {
+            invitationId: inv.id, accountId: account.id, accountRef: account.accountRef, email: inv.email, customerId: customer.id,
+            customerEmail: customer.emailAddress, customerName: customerName(customer.firstName, customer.lastName), companyName: account.companyName,
+            creditLimitMinor: account.creditLimitMinor, termsDays: account.termsDays, currencyCode: account.currencyCode,
+            reviewAt: account.reviewAt, businessName: cfg.businessName, notifyEmail: cfg.notifyEmail,
+        }, actor);
+        Logger.info(`Credit invitation #${inv.id} accepted by ${customer.emailAddress} → account ${account.accountRef}`, loggerCtx);
+        return { invitation: await this.requireInvitation(inv.id), account };
+    }
+
+    /** Daily sweep (dunning cron): pending invitations past `expiresAt` → `expired`. Returns how many. */
+    async expireInvitations(now: Date = new Date()): Promise<number> {
+        const rows: any[] = await this.db.query(
+            `SELECT id, channelId, email, companyName FROM ${T.invitation} WHERE status = 'pending' AND expiresAt <= ?`, [toSqlDateTime(now)],
+        );
+        let n = 0;
+        for (const r of rows ?? []) {
+            try {
+                await this.db.query(`UPDATE ${T.invitation} SET status = 'expired', updatedAt = NOW(3) WHERE id = ? AND status = 'pending'`, [Number(r.id)]);
+                await this.logEvent(Number(r.channelId), null, 'invitation.expired', { invitationId: Number(r.id), email: r.email, companyName: r.companyName ?? null }, 'system');
+                n++;
+            } catch (e: any) {
+                Logger.error(`Could not expire invitation ${r.id}: ${e.message}`, loggerCtx);
+            }
+        }
+        return n;
+    }
+
+    // ── Reviews ─────────────────────────────────────────────────────────
+    /** An admin completed a credit review: `reviewAt += reviewEveryMonths` (from now when that would still be in the past). Event `account.reviewed`. */
+    async markReviewed(accountId: number, note: string | null | undefined, actor: string | null): Promise<AccountRow> {
+        const acc = await this.requireAccount(accountId);
+        if (acc.status === 'closed') throw new BusinessCreditError(409, 'account_closed', 'A closed account is not reviewed');
+        const cfg = await this.configService.getConfig(acc.channelId);
+        const now = new Date();
+        const next = nextReviewAt(acc.reviewAt, now, cfg.reviewEveryMonths);
+        const why = strOrNull(note, 500);
+        await this.db.query(
+            `UPDATE ${T.account} SET reviewAt = ?, reviewNote = ?, updatedAt = NOW(3) WHERE id = ?`, [next ? toSqlDateTime(next) : null, why, acc.id],
+        );
+        await this.logEvent(acc.channelId, acc.id, 'account.reviewed', {
+            accountId: acc.id, accountRef: acc.accountRef, companyName: acc.companyName, customerEmail: acc.customerEmail, customerName: acc.customerName,
+            note: why, previousReviewAt: acc.reviewAt, reviewAt: next ? next.toISOString() : null, reviewEveryMonths: cfg.reviewEveryMonths,
+            creditLimitMinor: acc.creditLimitMinor, exposureMinor: acc.exposureMinor, overdueMinor: acc.overdueMinor, currencyCode: acc.currencyCode,
+        }, actor);
+        Logger.info(`Credit review done on ${acc.accountRef || acc.id}; next ${next ? next.toISOString().slice(0, 10) : 'never'}`, loggerCtx);
+        return this.requireAccount(acc.id);
     }
 
     // ── Customer picker ─────────────────────────────────────────────────

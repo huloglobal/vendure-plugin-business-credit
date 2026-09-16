@@ -31,9 +31,11 @@ function purchaseOrderFrom(metadata: any, order: any): string | null {
  * Lifecycle:
  *   1. The storefront transitions the order to ArrangingPayment and calls
  *      `addPaymentToOrder({ method: '<code of the method using this handler>', metadata: { purchaseOrder?: '…' } })`.
- *   2. `createPayment` looks up the customer's account in the order's
- *      channel, runs `decideCredit` (state, currency, PO, overdue hold,
- *      limit) and on success raises the invoice with `dueAt = now + terms`.
+ *   2. `createPayment` resolves the customer's account in the order's
+ *      channel (`resolveAccountForCustomer`: their own, or one they are a
+ *      member of — `viewer` members are declined `member_viewer`), runs
+ *      `decideCredit` (role, state, currency, PO, overdue hold, limit) and
+ *      on success raises the invoice with `dueAt = now + terms`.
  *      The payment is returned `Settled` so the order lands in
  *      `PaymentSettled` and the host fulfils as for any paid order. The
  *      invoice details travel in `metadata.public` — the only slice Vendure
@@ -74,13 +76,16 @@ export const businessCreditPaymentHandler = new PaymentMethodHandler({
             const customerId = order.customer?.id;
             if (!customerId) return declined('no_account', 'Pay on account is available to signed-in business customers only.');
             const channelId = Number(ctx.channelId);
-            const account = await accountsService.getAccountForCustomer(channelId, Number(customerId));
+            // Own account or a membership (buyer may order; viewer is declined by decideCredit).
+            const resolved = await accountsService.resolveAccountForCustomer(channelId, Number(customerId));
+            const account = resolved?.account ?? null;
             const availability = account ? accountsService.availabilityFor(account) : null;
             const purchaseOrder = purchaseOrderFrom(metadata, order);
             const decision = decideCredit(availability, amount, {
                 requirePo: !!account?.requirePurchaseOrder,
                 poProvided: !!purchaseOrder,
                 orderCurrencyCode: order.currencyCode,
+                role: resolved?.role ?? null,
             });
             if (!decision.ok || !account || !availability) {
                 Logger.info(`Pay on account declined for order ${order.code}: ${decision.reason}`, loggerCtx);
@@ -90,7 +95,9 @@ export const businessCreditPaymentHandler = new PaymentMethodHandler({
                     currencyCode: availability?.currencyCode ?? order.currencyCode,
                 });
             }
-            const invoice = await accountsService.issueInvoiceForOrder(ctx, order, { accountId: account.id, purchaseOrder, amountMinor: amount, actor: 'customer' });
+            const invoice = await accountsService.issueInvoiceForOrder(ctx, order, {
+                accountId: account.id, purchaseOrder, amountMinor: amount, actor: resolved?.isOwner ? 'customer' : `member:${customerId}`,
+            });
             let remittanceText: string | null = null;
             try { remittanceText = (await configService?.getConfig(channelId))?.remittanceText ?? null; } catch { /* optional */ }
             return {
@@ -104,6 +111,8 @@ export const businessCreditPaymentHandler = new PaymentMethodHandler({
                     dueAt: invoice.dueAt,
                     termsDays: account.termsDays,
                     purchaseOrder,
+                    placedByCustomerId: Number(customerId),
+                    placedByRole: resolved?.role ?? 'owner',
                     public: {
                         invoiceNumber: invoice.invoiceNumber,
                         dueAt: invoice.dueAt,

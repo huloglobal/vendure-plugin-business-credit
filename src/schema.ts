@@ -17,7 +17,22 @@ export const T = {
     ledger: 'business_credit_ledger',
     settlement: 'business_credit_settlement',
     event: 'business_credit_event',
+    invitation: 'business_credit_invitation',
+    member: 'business_credit_member',
+    plan: 'business_credit_plan',
+    loyaltyConfig: 'business_credit_loyalty_config',
+    loyaltyAccount: 'business_credit_loyalty_account',
+    loyaltyTx: 'business_credit_loyalty_tx',
 } as const;
+
+export const INVITATION_STATUSES = ['pending', 'accepted', 'expired', 'revoked'] as const;
+export type InvitationStatus = (typeof INVITATION_STATUSES)[number];
+export const MEMBER_ROLES = ['owner', 'buyer', 'viewer'] as const;
+export type MemberRole = (typeof MEMBER_ROLES)[number];
+export const PLAN_STATUSES = ['active', 'completed', 'cancelled', 'defaulted'] as const;
+export type PlanStatus = (typeof PLAN_STATUSES)[number];
+export const LOYALTY_TX_KINDS = ['earn', 'redeem', 'release', 'adjust', 'expire', 'bonus', 'reversal'] as const;
+export type LoyaltyTxKind = (typeof LOYALTY_TX_KINDS)[number];
 
 export const ACCOUNT_STATUSES = ['pending', 'active', 'suspended', 'closed'] as const;
 export type AccountStatus = (typeof ACCOUNT_STATUSES)[number];
@@ -236,7 +251,151 @@ export async function ensureBusinessCreditSchema(db: DbAdapter): Promise<void> {
             INDEX idx_bce_type_created (type, createdAt)
         )
     `);
+    await db.query(`
+        CREATE TABLE IF NOT EXISTS ${T.invitation} (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            channelId INT NOT NULL,
+            email VARCHAR(191) NOT NULL,
+            customerId INT NULL,
+            token VARCHAR(64) NOT NULL,
+            creditLimitMinor BIGINT NOT NULL DEFAULT 0,
+            termsDays INT NOT NULL DEFAULT 30,
+            currencyCode VARCHAR(8) NOT NULL DEFAULT 'GBP',
+            companyName VARCHAR(191) NULL,
+            message TEXT NULL,
+            status ENUM('pending','accepted','expired','revoked') NOT NULL DEFAULT 'pending',
+            expiresAt DATETIME(3) NOT NULL,
+            acceptedAt DATETIME(3) NULL,
+            accountId INT NULL,
+            sentCount INT NOT NULL DEFAULT 0,
+            lastSentAt DATETIME(3) NULL,
+            createdBy VARCHAR(191) NULL,
+            createdAt DATETIME(3) NOT NULL,
+            updatedAt DATETIME(3) NOT NULL,
+            UNIQUE INDEX uq_bcinv_token (token),
+            INDEX idx_bcinv_email (email),
+            INDEX idx_bcinv_status (status)
+        )
+    `);
+    await db.query(`
+        CREATE TABLE IF NOT EXISTS ${T.member} (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            accountId INT NOT NULL,
+            customerId INT NOT NULL,
+            role ENUM('owner','buyer','viewer') NOT NULL DEFAULT 'buyer',
+            addedBy VARCHAR(191) NULL,
+            createdAt DATETIME(3) NOT NULL,
+            UNIQUE INDEX uq_bcm_account_customer (accountId, customerId),
+            INDEX idx_bcm_customer (customerId)
+        )
+    `);
+    await db.query(`
+        CREATE TABLE IF NOT EXISTS ${T.plan} (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            invoiceId INT NOT NULL,
+            accountId INT NOT NULL,
+            channelId INT NOT NULL,
+            status ENUM('active','completed','cancelled','defaulted') NOT NULL DEFAULT 'active',
+            instalments TEXT NOT NULL,
+            note VARCHAR(500) NULL,
+            createdBy VARCHAR(191) NULL,
+            createdAt DATETIME(3) NOT NULL,
+            updatedAt DATETIME(3) NOT NULL,
+            INDEX idx_bcp_invoice (invoiceId),
+            INDEX idx_bcp_account_status (accountId, status)
+        )
+    `);
+    await db.query(`
+        CREATE TABLE IF NOT EXISTS ${T.loyaltyConfig} (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            channelId INT NOT NULL,
+            enabled TINYINT NOT NULL DEFAULT 0,
+            programmeName VARCHAR(64) NOT NULL DEFAULT 'Reward points',
+            earnPointsPer100Minor DECIMAL(10,4) NOT NULL DEFAULT 1,
+            redeemValueMinorPerPoint DECIMAL(10,4) NOT NULL DEFAULT 1,
+            minRedeemPoints INT NOT NULL DEFAULT 100,
+            maxRedeemPercent INT NOT NULL DEFAULT 50,
+            expiryMonths INT NULL DEFAULT 12,
+            signupBonusPoints INT NOT NULL DEFAULT 0,
+            earnOnAccountOrders TINYINT NOT NULL DEFAULT 1,
+            tiers TEXT NOT NULL DEFAULT '[]',
+            createdAt DATETIME(3) NOT NULL,
+            updatedAt DATETIME(3) NOT NULL,
+            UNIQUE INDEX uq_bclc_channel (channelId)
+        )
+    `);
+    await db.query(`
+        CREATE TABLE IF NOT EXISTS ${T.loyaltyAccount} (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            channelId INT NOT NULL,
+            customerId INT NOT NULL,
+            balancePoints INT NOT NULL DEFAULT 0,
+            lifetimePoints INT NOT NULL DEFAULT 0,
+            tier VARCHAR(64) NULL,
+            createdAt DATETIME(3) NOT NULL,
+            updatedAt DATETIME(3) NOT NULL,
+            UNIQUE INDEX uq_bcla_channel_customer (channelId, customerId),
+            INDEX idx_bcla_lifetime (lifetimePoints)
+        )
+    `);
+    await db.query(`
+        CREATE TABLE IF NOT EXISTS ${T.loyaltyTx} (
+            id BIGINT AUTO_INCREMENT PRIMARY KEY,
+            loyaltyAccountId INT NOT NULL,
+            channelId INT NOT NULL,
+            customerId INT NOT NULL,
+            kind ENUM('earn','redeem','release','adjust','expire','bonus','reversal') NOT NULL,
+            points INT NOT NULL,
+            orderId INT NULL,
+            orderCode VARCHAR(64) NULL,
+            surchargeId INT NULL,
+            valueMinor BIGINT NULL,
+            status VARCHAR(16) NOT NULL DEFAULT 'final',
+            note VARCHAR(500) NULL,
+            expiresAt DATETIME(3) NULL,
+            actorName VARCHAR(191) NULL,
+            createdAt DATETIME(3) NOT NULL,
+            INDEX idx_bclt_account_created (loyaltyAccountId, createdAt),
+            INDEX idx_bclt_order (orderId),
+            INDEX idx_bclt_kind_status (kind, status)
+        )
+    `);
+    // Additive columns (0.3.0)
+    await addColumnIfMissing(db, T.account, 'reviewAt', 'DATETIME(3) NULL');
+    await addColumnIfMissing(db, T.account, 'reviewNote', 'VARCHAR(500) NULL');
+    await addColumnIfMissing(db, T.config, 'autoApproveEnabled', 'TINYINT NOT NULL DEFAULT 0');
+    await addColumnIfMissing(db, T.config, 'autoApproveMaxLimitMinor', 'BIGINT NOT NULL DEFAULT 0');
+    await addColumnIfMissing(db, T.config, 'autoApproveMinOrders', 'INT NOT NULL DEFAULT 1');
+    await addColumnIfMissing(db, T.config, 'autoApproveMinSpendMinor', 'BIGINT NOT NULL DEFAULT 0');
+    await addColumnIfMissing(db, T.config, 'autoApproveRequireCompanyNumber', 'TINYINT NOT NULL DEFAULT 1');
+    await addColumnIfMissing(db, T.config, 'reviewEveryMonths', 'INT NOT NULL DEFAULT 12');
+    await addColumnIfMissing(db, T.config, 'invitationDays', 'INT NOT NULL DEFAULT 14');
+    await addColumnIfMissing(db, T.config, 'allowCustomerPlanRequests', 'TINYINT NOT NULL DEFAULT 1');
+    await addColumnIfMissing(db, T.config, 'allowMemberManagement', 'TINYINT NOT NULL DEFAULT 1');
     ensured = true;
+}
+
+/** Add a column when it does not exist yet (MySQL/MariaDB + Postgres; unquoted
+ *  identifiers are stored lower-case on Postgres, hence the LOWER()). */
+export async function addColumnIfMissing(db: DbAdapter, table: string, column: string, ddl: string): Promise<void> {
+    // Scope the lookup to THIS database: `information_schema.columns` spans every
+    // database on the server, so a sibling database (staging next to production,
+    // a second Vendure instance) that already has the column would otherwise hide
+    // that this one does not — and the ALTER would be skipped for good.
+    const scope = db.dialect === 'postgres'
+        ? 'table_catalog = current_database() AND table_schema = current_schema()'
+        : 'table_schema = DATABASE()';
+    const rows: any[] = await db.query(
+        `SELECT COUNT(*) AS n FROM information_schema.columns WHERE ${scope} AND LOWER(table_name) = LOWER(?) AND LOWER(column_name) = LOWER(?)`,
+        [table, column],
+    );
+    const n = Number(rows?.[0]?.n ?? rows?.[0]?.N ?? 0);
+    if (n > 0) return;
+    try {
+        await db.query(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
+    } catch (e: any) {
+        if (!/duplicate|exists/i.test(String(e?.message || ''))) throw e;
+    }
 }
 
 /** For tests that recreate the database between runs. */

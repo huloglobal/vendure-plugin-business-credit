@@ -14,6 +14,14 @@ export const EMAIL_KINDS = [
     'application_rejected',
     'invoice_issued',
     'settlement_received',
+    // 0.3.0 — credit customer platform
+    'invitation',
+    'invitation_accepted',
+    'member_added',
+    'plan_created',
+    'plan_requested',
+    'review_due',
+    'tier_changed',
 ] as const;
 export type EmailKind = (typeof EMAIL_KINDS)[number];
 
@@ -34,7 +42,9 @@ export interface EmailVars {
     remittanceText: string;
     creditLimit: string;
     availableCredit: string;
-    /** Extra per-kind variables (e.g. `reason`, `period`, `reference`). */
+    /** Extra per-kind variables (e.g. `reason`, `period`, `reference`, `instalmentLine`,
+     *  `acceptUrl`, `expiresAt`, `message`, `companyName`, `role`, `accountUrl`, `scheduleLines`,
+     *  `programmeName`, `tier`, `points`, `email`, `reviewDate`). */
     [key: string]: string;
 }
 
@@ -115,6 +125,12 @@ export interface DunningReport {
     tempLimitsExpired: number;
     statementsSent: number;
     creditApplied: number;
+    /** Pending invitations past their expiry that were marked `expired`. */
+    invitationsExpired: number;
+    /** Accounts whose `reviewAt` has passed and were flagged (`account.review_due`) on this run. */
+    reviewsDue: number;
+    /** Payment-plan instalments newly marked `overdue` on this run. */
+    planInstalmentsOverdue: number;
     /** Number of failures; the first 50 messages are in `errorDetails`. */
     errors: number;
     errorDetails: string[];

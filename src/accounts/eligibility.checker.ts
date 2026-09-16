@@ -14,8 +14,10 @@ let customerService: CustomerService | undefined;
 /**
  * `business-credit-eligibility` — attach to the Pay-on-Account payment
  * method (Payment Methods → Eligibility checker). Offers the method only
- * when the signed-in customer has an ACTIVE account in this channel with
- * enough available credit for `order.totalWithTax` and no overdue hold.
+ * when the signed-in customer has an ACTIVE account in this channel (their
+ * own, or one they are a `buyer` member of — `viewer` members are not
+ * eligible) with enough available credit for `order.totalWithTax` and no
+ * overdue hold.
  * Otherwise returns the reason string Vendure exposes as
  * `eligiblePaymentMethods[].eligibilityMessage`.
  *
@@ -53,9 +55,11 @@ export const businessCreditEligibilityChecker = new PaymentMethodEligibilityChec
             let customerId = order.customer?.id;
             if (!customerId && customerService) customerId = (await customerService.findOneByUserId(ctx, ctx.activeUserId))?.id;
             if (!customerId) return 'Pay on account is available to signed-in business customers only.';
-            const account = await accountsService.getAccountForCustomer(Number(ctx.channelId), Number(customerId));
-            const availability = account ? accountsService.availabilityFor(account) : null;
-            const decision = decideCredit(availability, order.totalWithTax, { requirePo: false, poProvided: true, orderCurrencyCode: order.currencyCode });
+            const resolved = await accountsService.resolveAccountForCustomer(Number(ctx.channelId), Number(customerId));
+            const availability = resolved ? accountsService.availabilityFor(resolved.account) : null;
+            const decision = decideCredit(availability, order.totalWithTax, {
+                requirePo: false, poProvided: true, orderCurrencyCode: order.currencyCode, role: resolved?.role ?? null,
+            });
             return decision.ok ? true : (decision.message || 'Pay on account is not available for this order.');
         } catch (e: any) {
             Logger.error(`Business-credit eligibility check failed for order ${order.code}: ${e.message}`, loggerCtx);

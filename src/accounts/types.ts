@@ -1,4 +1,6 @@
-import { AccountStatus, ApplicationStatus, InvoiceStatus } from '../schema';
+import { AccountStatus, ApplicationStatus, InvitationStatus, InvoiceStatus, MemberRole } from '../schema';
+
+export type { MemberRole, InvitationStatus };
 
 /**
  * Shared shapes of Module A. Every row type mirrors the column names in
@@ -42,6 +44,22 @@ export interface ChannelConfig {
     replyTo: string | null;
     storefrontBaseUrl: string | null;
     emailFooter: string | null;
+    // ── 0.3.0 ──
+    /** Auto-approve storefront applications that pass the rule below (premium `auto_approval`). */
+    autoApproveEnabled: boolean;
+    /** Cap on an auto-approved limit; 0 = the rule never approves. */
+    autoApproveMaxLimitMinor: number;
+    autoApproveMinOrders: number;
+    autoApproveMinSpendMinor: number;
+    autoApproveRequireCompanyNumber: boolean;
+    /** Credit-review cycle; 0 = no reviews. */
+    reviewEveryMonths: number;
+    /** Invitation links expire after this many days. */
+    invitationDays: number;
+    /** Customers may request a payment plan on an invoice (module P). */
+    allowCustomerPlanRequests: boolean;
+    /** Account owners may add/remove members from the storefront (premium `members`). */
+    allowMemberManagement: boolean;
     createdAt: string;
     updatedAt: string;
 }
@@ -73,6 +91,9 @@ export interface AccountRow {
     approvedAt: string | null;
     approvedBy: string | null;
     closedAt: string | null;
+    /** Next credit review (set on approval, moved on by `markReviewed`); null = reviews off. */
+    reviewAt: string | null;
+    reviewNote: string | null;
     createdAt: string;
     updatedAt: string;
     // ── joined from `customer` ──
@@ -90,6 +111,8 @@ export interface AccountRow {
     overdueMinor: number;
     oldestOverdueDays: number;
     openInvoiceCount: number;
+    /** `reviewAt` has passed (never for closed accounts). */
+    reviewDue: boolean;
 }
 
 export interface Availability {
@@ -114,7 +137,9 @@ export interface Availability {
 }
 
 export type CreditDecisionReason =
-    | 'no_account' | 'not_active' | 'suspended' | 'over_limit' | 'overdue_hold' | 'po_required' | 'currency_mismatch';
+    | 'no_account' | 'not_active' | 'suspended' | 'over_limit' | 'overdue_hold' | 'po_required' | 'currency_mismatch'
+    /** The customer reaches the account as a `viewer` member — they may look but not buy. */
+    | 'member_viewer';
 
 export interface CreditDecision {
     ok: boolean;
@@ -215,6 +240,8 @@ export interface ListAccountsParams {
     status?: AccountStatus | 'all';
     search?: string;
     overdueOnly?: boolean;
+    /** Only accounts whose credit review is due. */
+    reviewDueOnly?: boolean;
     page?: number;
     pageSize?: number;
 }
@@ -297,6 +324,10 @@ export interface Dashboard {
     openInvoiceCount: number;
     overdueInvoiceCount: number;
     pendingApplications: number;
+    /** Accounts whose `reviewAt` has passed (not closed). */
+    reviewsDue: number;
+    /** Invitations still open (pending, unexpired). */
+    pendingInvitations: number;
     aging: AgingBuckets;
     topExposures: Array<{
         accountId: number; accountRef: string | null; companyName: string | null; customerName: string;
@@ -314,4 +345,99 @@ export interface CustomerSearchRow {
     hasAccount: boolean;
     accountId: number | null;
     accountStatus: AccountStatus | null;
+}
+
+// ── 0.3.0: members ──────────────────────────────────────────────────────
+/** A row of `business_credit_member` joined with the customer it names. The owner is `account.customerId`, not a row. */
+export interface MemberRow {
+    id: number;
+    accountId: number;
+    customerId: number;
+    role: MemberRole;
+    addedBy: string | null;
+    createdAt: string;
+    customerFirstName: string | null;
+    customerLastName: string | null;
+    customerName: string;
+    customerEmail: string | null;
+}
+
+/** What `resolveAccountForCustomer` answers: the customer's own account (`owner`) or the one they are a member of. */
+export interface ResolvedAccount {
+    account: AccountRow;
+    role: MemberRole;
+    isOwner: boolean;
+    /** The membership row id when `role !== 'owner'`. */
+    memberId: number | null;
+}
+
+export interface AddMemberInput {
+    customerId?: number | null;
+    email?: string | null;
+    /** `buyer` (may order on account) or `viewer` (read-only). Defaults to `buyer`. */
+    role?: MemberRole | string | null;
+}
+
+// ── 0.3.0: invitations ──────────────────────────────────────────────────
+export interface InvitationRow {
+    id: number;
+    channelId: number;
+    email: string;
+    customerId: number | null;
+    /** Only admins see the token (the customer receives it by e-mail as the accept link). */
+    token: string;
+    creditLimitMinor: number;
+    termsDays: number;
+    currencyCode: string;
+    companyName: string | null;
+    message: string | null;
+    /** Stored status; a pending row past `expiresAt` is reported as `expired`. */
+    status: InvitationStatus;
+    expiresAt: string;
+    acceptedAt: string | null;
+    accountId: number | null;
+    sentCount: number;
+    lastSentAt: string | null;
+    createdBy: string | null;
+    createdAt: string;
+    updatedAt: string;
+    acceptUrl: string;
+}
+
+/** The unauthenticated shape behind `GET /business-credit/invitations/:token`. */
+export interface PublicInvitation {
+    status: InvitationStatus;
+    /** Masked, e.g. `wa***@example.com`. */
+    email: string;
+    companyName: string | null;
+    creditLimitMinor: number;
+    termsDays: number;
+    currencyCode: string;
+    message: string | null;
+    expiresAt: string;
+    businessName: string | null;
+    channelId: number;
+}
+
+export interface CreateInvitationInput {
+    email: string;
+    creditLimitMinor: number;
+    termsDays?: number | null;
+    companyName?: string | null;
+    message?: string | null;
+    currencyCode?: string | null;
+}
+
+export interface AcceptInvitationInput {
+    customerId: number;
+    /** The signed-in customer's e-mail; must match the invitation (case-insensitive). */
+    email: string;
+}
+
+export interface ListInvitationsParams {
+    channelId?: number;
+    status?: InvitationStatus | 'all';
+    email?: string;
+    page?: number;
+    pageSize?: number;
 }

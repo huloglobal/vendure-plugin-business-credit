@@ -6,8 +6,9 @@ import { NotificationService, ModalService, DataService } from '@vendure/admin-u
 /** REST prefix shared with the plugin controllers. */
 const API = '/business-credit';
 
-type Tab = 'overview' | 'accounts' | 'applications' | 'invoices' | 'settlements' | 'settings';
-type Pane = 'summary' | 'invoices' | 'ledger' | 'settle' | 'funds' | 'statement' | 'events';
+type Tab = 'overview' | 'accounts' | 'applications' | 'invoices' | 'invitations' | 'settlements' | 'loyalty' | 'settings';
+type Pane = 'summary' | 'team' | 'invoices' | 'ledger' | 'settle' | 'funds' | 'statement' | 'events';
+type InvActionKind = 'write_off' | 'void' | 'fee' | 'plan';
 
 interface ChannelOpt { id: number | string; code: string; }
 
@@ -45,6 +46,40 @@ const EMAIL_KINDS: Array<{ key: string; label: string; premium: boolean }> = [
     { key: 'application_approved', label: 'Application approved', premium: false },
     { key: 'application_rejected', label: 'Application rejected', premium: false },
     { key: 'invoice_issued', label: 'Invoice issued', premium: false },
+    { key: 'settlement_received', label: 'Settlement received', premium: false },
+    { key: 'invitation', label: 'Credit invitation', premium: true },
+    { key: 'invitation_accepted', label: 'Invitation accepted (to you)', premium: true },
+    { key: 'member_added', label: 'Team member added', premium: true },
+    { key: 'plan_created', label: 'Payment plan created', premium: true },
+    { key: 'plan_requested', label: 'Payment plan requested (to you)', premium: true },
+    { key: 'review_due', label: 'Account review due (to you)', premium: false },
+    { key: 'tier_changed', label: 'Loyalty tier changed', premium: true },
+];
+const INVITATION_STATUSES: Array<{ key: string; label: string }> = [
+    { key: 'pending', label: 'Pending' },
+    { key: 'accepted', label: 'Accepted' },
+    { key: 'expired', label: 'Expired' },
+    { key: 'revoked', label: 'Revoked' },
+];
+const MEMBER_ROLES: Array<{ key: string; label: string; hint: string }> = [
+    { key: 'buyer', label: 'Buyer', hint: 'can place orders on account and see invoices' },
+    { key: 'viewer', label: 'Viewer', hint: 'can see invoices and statements but not order' },
+    { key: 'owner', label: 'Owner', hint: 'full control, including the team' },
+];
+const PLAN_STATUSES: Array<{ key: string; label: string }> = [
+    { key: 'active', label: 'Active' },
+    { key: 'completed', label: 'Completed' },
+    { key: 'cancelled', label: 'Cancelled' },
+    { key: 'defaulted', label: 'Defaulted' },
+];
+const LOYALTY_TX_KINDS: Array<{ key: string; label: string }> = [
+    { key: 'earn', label: 'Earned' },
+    { key: 'bonus', label: 'Bonus' },
+    { key: 'redeem', label: 'Redeemed' },
+    { key: 'release', label: 'Released' },
+    { key: 'adjust', label: 'Adjustment' },
+    { key: 'expire', label: 'Expired' },
+    { key: 'reversal', label: 'Reversed' },
 ];
 const AGING_BUCKETS: Array<{ key: string; label: string }> = [
     { key: 'current', label: 'Not yet due' },
@@ -76,7 +111,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                 </div>
                 <div class="hulo-hero-text">
                     <h2 class="hulo-hero-title">Business credit</h2>
-                    <p class="hulo-hero-sub">Trade credit for B2B customers: credit applications and approvals, per-customer limits with temporary increases and a full audit trail, Pay-on-Account invoices with net terms, settlements with automatic allocation, prepaid funds held on account, statements with aging, reminders, late fees and auto-suspend.</p>
+                    <p class="hulo-hero-sub">Trade credit for B2B customers: credit applications, invitations and auto-approval, per-customer limits with temporary increases, periodic reviews and a full audit trail, multi-user accounts, Pay-on-Account invoices with net terms and payment plans, settlements with automatic allocation, prepaid funds, statements with aging, reminders, late fees, auto-suspend and a loyalty points programme.</p>
                 </div>
                 <div class="hulo-hero-actions">
                     <button class="gbtn gbtn-hero" (click)="helpOpen = !helpOpen" [attr.aria-expanded]="helpOpen">
@@ -207,7 +242,11 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                         <button class="tab" role="tab" [attr.aria-selected]="tab === 'invoices'" [class.active]="tab === 'invoices'" (click)="go('invoices')">
                             Invoices<span class="tab-count" *ngIf="kpiNum('invoicesOverdue')">{{ kpiNum('invoicesOverdue') }}</span>
                         </button>
+                        <button class="tab" role="tab" [attr.aria-selected]="tab === 'invitations'" [class.active]="tab === 'invitations'" (click)="go('invitations')">
+                            Invitations<span class="tab-count" *ngIf="pendingInvitations()">{{ pendingInvitations() }}</span>
+                        </button>
                         <button class="tab" role="tab" [attr.aria-selected]="tab === 'settlements'" [class.active]="tab === 'settlements'" (click)="go('settlements')">Settlements</button>
+                        <button class="tab" role="tab" [attr.aria-selected]="tab === 'loyalty'" [class.active]="tab === 'loyalty'" (click)="go('loyalty')">Loyalty</button>
                         <button class="tab" role="tab" [attr.aria-selected]="tab === 'settings'" [class.active]="tab === 'settings'" (click)="go('settings')">Settings</button>
                     </div>
                 </div>
@@ -242,6 +281,26 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                         <div class="kpi-label">Applications</div>
                         <div class="kpi-num">{{ pendingApplications() }}</div>
                         <div class="kpi-sub"><a href="javascript:void(0)" (click)="go('applications')">waiting for a decision →</a></div>
+                    </div>
+                    <div class="kpi" *ngIf="hasKpi('reviewsDue')" [class.kpi-alert]="reviewsDueCount() > 0">
+                        <div class="kpi-label">Reviews due</div>
+                        <div class="kpi-num">{{ reviewsDueCount() }}</div>
+                        <div class="kpi-sub"><a href="javascript:void(0)" (click)="goReviewsDue()">accounts to review →</a></div>
+                    </div>
+                    <div class="kpi" *ngIf="hasKpi('pendingInvitations') || pendingInvitationsCount != null">
+                        <div class="kpi-label">Pending invitations</div>
+                        <div class="kpi-num">{{ pendingInvitations() }}</div>
+                        <div class="kpi-sub"><a href="javascript:void(0)" (click)="go('invitations')">businesses invited →</a></div>
+                    </div>
+                    <div class="kpi" *ngIf="hasKpi('activePlans') || activePlansCount != null">
+                        <div class="kpi-label">Active plans</div>
+                        <div class="kpi-num">{{ activePlans() }}</div>
+                        <div class="kpi-sub"><a href="javascript:void(0)" (click)="goPlans()">payment plans →</a></div>
+                    </div>
+                    <div class="kpi" *ngIf="hasKpi('pointsOutstanding') || loyaltyStats">
+                        <div class="kpi-label">Points outstanding</div>
+                        <div class="kpi-num">{{ pointsOutstanding() | number }}</div>
+                        <div class="kpi-sub"><a href="javascript:void(0)" (click)="go('loyalty')">{{ loyaltyStats ? fmt(statNum('valueOutstandingMinor'), dashCurrency()) + ' in rewards' : 'loyalty programme' }} →</a></div>
                     </div>
                 </div>
             </vdr-page-block>
@@ -291,6 +350,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                                 <li><span class="status-dot" [class.on]="!premiumLocked"></span> Card pay links via Stripe <span class="mini-chip" *ngIf="premiumLocked">licence required</span></li>
                                 <li><span class="status-dot" [class.on]="!premiumLocked"></span> Reminders and dunning emails, late fees, auto-suspend, statement emails <span class="mini-chip" *ngIf="premiumLocked">licence required</span></li>
                                 <li><span class="status-dot" [class.on]="!premiumLocked"></span> CSV exports, storefront credit applications <span class="mini-chip" *ngIf="premiumLocked">licence required</span></li>
+                                <li><span class="status-dot" [class.on]="!premiumLocked"></span> Invitations, auto-approval, multi-user accounts, payment plans, loyalty points <span class="mini-chip" *ngIf="premiumLocked">licence required</span></li>
                             </ul>
                         </div>
                     </div>
@@ -312,6 +372,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                                     <option *ngFor="let s of accountStatuses" [value]="s.key">{{ s.label }}</option>
                                 </select>
                                 <label class="check-inline"><input type="checkbox" [(ngModel)]="accountOverdueOnly" (ngModelChange)="loadAccounts(true)"> Overdue only</label>
+                                <label class="check-inline"><input type="checkbox" [(ngModel)]="accountReviewDueOnly" (ngModelChange)="loadAccounts(true)"> Review due</label>
                                 <button class="gbtn gbtn-outline gbtn-sm" (click)="loadAccounts(true)" [disabled]="accountsLoading">{{ accountsLoading ? 'Loading…' : 'Search' }}</button>
                                 <button class="gbtn gbtn-primary gbtn-sm" (click)="newAccountOpen = !newAccountOpen">{{ newAccountOpen ? 'Close' : 'New account' }}</button>
                             </div>
@@ -342,15 +403,15 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                             </div>
                         </div>
 
-                        <table class="table" *ngIf="accounts.length; else noAccounts">
+                        <table class="table" *ngIf="visibleAccounts().length; else noAccounts">
                             <thead>
                                 <tr><th>Account</th><th>Customer</th><th>Status</th><th class="num-col">Limit</th><th class="num-col">Exposure</th><th class="num-col">Available</th><th class="num-col">Overdue</th><th>Terms</th><th></th></tr>
                             </thead>
                             <tbody>
-                                <tr *ngFor="let a of accounts">
+                                <tr *ngFor="let a of visibleAccounts()">
                                     <td><a href="javascript:void(0)" (click)="openAccount(a.id)">{{ a.companyName || a.accountRef || ('#' + a.id) }}</a><div class="small muted mono" *ngIf="a.accountRef && a.companyName">{{ a.accountRef }}</div></td>
                                     <td>{{ customerName(a) }}<div class="small muted" *ngIf="a.emailAddress">{{ a.emailAddress }}</div></td>
-                                    <td><span class="level-pill" [ngClass]="statusClass(a.status)">{{ a.status }}</span><div class="small muted" *ngIf="a.status === 'suspended' && a.holdReason">{{ a.holdReason }}</div></td>
+                                    <td><span class="level-pill" [ngClass]="statusClass(a.status)">{{ a.status }}</span><span class="level-pill lvl-warn" *ngIf="a.reviewDue" style="margin-left:4px" title="Periodic review is due">Review due</span><div class="small muted" *ngIf="a.status === 'suspended' && a.holdReason">{{ a.holdReason }}</div></td>
                                     <td class="num-col">{{ fmt(a.creditLimitMinor, a.currencyCode) }}<div class="small muted" *ngIf="tempActive(a)">temp {{ fmt(a.tempLimitMinor, a.currencyCode) }}</div></td>
                                     <td class="num-col">{{ fmt(a.exposureMinor, a.currencyCode) }}</td>
                                     <td class="num-col">{{ fmt(a.availableMinor, a.currencyCode) }}</td>
@@ -360,7 +421,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                                 </tr>
                             </tbody>
                         </table>
-                        <ng-template #noAccounts><p class="hint" *ngIf="!accountsLoading">No accounts match. Approve an application or create an account for a customer.</p></ng-template>
+                        <ng-template #noAccounts><p class="hint" *ngIf="!accountsLoading">{{ accountReviewDueOnly && accounts.length ? 'No account on this page is due for review.' : 'No accounts match. Approve an application, invite a business or create an account for a customer.' }}</p></ng-template>
                         <div class="pager" *ngIf="accounts.length || accountPage > 1">
                             <button class="gbtn gbtn-ghost gbtn-sm" (click)="accountPage = accountPage - 1; loadAccounts(false)" [disabled]="accountPage <= 1 || accountsLoading">← Previous</button>
                             <span class="small muted">Page {{ accountPage }}<span *ngIf="accountsTotal"> · {{ accountsTotal }} total</span></span>
@@ -387,7 +448,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                             <ng-container *ngIf="acct(); else detailEmpty">
                                 <div class="detail-head">
                                     <div>
-                                        <h3 class="step-title" style="font-size:18px">{{ acct().companyName || accountLabel(acct()) }} <span class="level-pill" [ngClass]="statusClass(acct().status)">{{ acct().status }}</span></h3>
+                                        <h3 class="step-title" style="font-size:18px">{{ acct().companyName || accountLabel(acct()) }} <span class="level-pill" [ngClass]="statusClass(acct().status)">{{ acct().status }}</span><span class="level-pill lvl-warn" *ngIf="acct().reviewDue" style="margin-left:4px">Review due</span></h3>
                                         <div class="small muted">
                                             {{ customerName(acct()) }} · {{ acct().emailAddress || acct().billingEmail || '' }}
                                             <span *ngIf="acct().accountRef"> · ref <span class="mono">{{ acct().accountRef }}</span></span>
@@ -444,6 +505,13 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                                     <button class="gbtn gbtn-outline gbtn-sm" *ngIf="acct().status !== 'closed'" (click)="setStatus('closed')" [disabled]="!!busyKey || num(avail().exposureMinor) > 0" [title]="num(avail().exposureMinor) > 0 ? 'Settle all invoices before closing' : ''">Close account</button>
                                 </div>
                                 <p class="hint" *ngIf="num(avail().exposureMinor) > 0">An account can only be closed once every invoice is settled.</p>
+                                <div class="subsection-title">Periodic review <span class="level-pill lvl-warn" *ngIf="acct().reviewDue">Review due</span></div>
+                                <p class="hint">{{ reviewText() }}</p>
+                                <div class="form-row"><label>Review note <small>(optional, kept on the account and in the audit trail)</small></label><input class="form-input" type="text" [(ngModel)]="reviewNote" placeholder="e.g. trading normally, limit unchanged, references re-checked"></div>
+                                <div class="picker">
+                                    <button class="gbtn gbtn-sm" [ngClass]="acct().reviewDue ? 'gbtn-primary' : 'gbtn-outline'" (click)="markReviewed()" [disabled]="busyKey === 'account:review'">{{ busyKey === 'account:review' ? 'Saving…' : 'Mark reviewed' }}</button>
+                                    <span class="small muted" *ngIf="cfg?.reviewEveryMonths">Next review is scheduled {{ cfg.reviewEveryMonths }} months later.</span>
+                                </div>
                             </div>
                         </div>
                         <div class="card">
@@ -478,6 +546,66 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                                 </table>
                                 <ng-template #noLimitHistory><p class="hint">No limit changes recorded.</p></ng-template>
                             </div>
+                        </div>
+                    </div>
+                </vdr-page-block>
+
+                <!-- ── Team pane: members of a multi-user account -->
+                <vdr-page-block *ngIf="acct() && pane === 'team'">
+                    <div class="card">
+                        <div class="card-block">
+                            <div class="row-between">
+                                <h3 class="step-title">Team <small>people who can use this account</small></h3>
+                                <div class="picker" style="margin:0">
+                                    <button class="gbtn gbtn-outline gbtn-sm" (click)="loadMembers()" [disabled]="membersLoading">{{ membersLoading ? 'Loading…' : 'Refresh' }}</button>
+                                    <button class="gbtn gbtn-primary gbtn-sm" (click)="addMemberOpen = !addMemberOpen">{{ addMemberOpen ? 'Close' : 'Add member' }}<span class="lock" *ngIf="premiumLocked" title="Needs a licence">🔒</span></button>
+                                </div>
+                            </div>
+                            <p class="hint">The account owner is the customer the account was opened for. Buyers place orders on account under the same limit and terms; viewers can see invoices and statements but cannot order. Members must already have a customer record in this channel.<span *ngIf="premiumLocked" class="warn-inline"> Multi-user accounts need a licence.</span><span *ngIf="cfg && !cfg.allowMemberManagement"> Owners cannot manage their own team from the storefront (Settings → Customer self-service).</span></p>
+
+                            <div class="inline-form" *ngIf="addMemberOpen">
+                                <h4 class="inline-form-title">Add a team member</h4>
+                                <div class="form-grid">
+                                    <div class="form-row"><label>Customer email</label><input class="form-input" type="email" [(ngModel)]="memberForm.email" placeholder="buyer@company.com" (keyup.enter)="submitMember()"></div>
+                                    <div class="form-row"><label>Role</label>
+                                        <select class="form-select" [(ngModel)]="memberForm.role">
+                                            <option *ngFor="let r of memberRoles" [value]="r.key">{{ r.label }} — {{ r.hint }}</option>
+                                        </select>
+                                    </div>
+                                </div>
+                                <div class="picker">
+                                    <button class="gbtn gbtn-primary" (click)="submitMember()" [disabled]="busyKey === 'member:add' || !memberForm.email">{{ busyKey === 'member:add' ? 'Adding…' : 'Add member' }}</button>
+                                    <button class="gbtn gbtn-ghost" (click)="addMemberOpen = false">Cancel</button>
+                                </div>
+                            </div>
+
+                            <table class="table">
+                                <thead><tr><th>Person</th><th>Role</th><th>Added</th><th>By</th><th></th></tr></thead>
+                                <tbody>
+                                    <tr>
+                                        <td>{{ customerName(acct()) || '—' }}<div class="small muted" *ngIf="acct().emailAddress">{{ acct().emailAddress }}</div></td>
+                                        <td><span class="level-pill lvl-ok">Owner</span></td>
+                                        <td class="nowrap">{{ acct().createdAt | date: 'd MMM y' }}</td>
+                                        <td class="small muted">account holder</td>
+                                        <td><div class="case-actions"><a *ngIf="acct().customerId" [routerLink]="['/customer/customers', acct().customerId]" class="gbtn gbtn-ghost gbtn-sm">Customer ↗</a></div></td>
+                                    </tr>
+                                    <tr *ngFor="let m of members">
+                                        <td>{{ memberName(m) || '—' }}<div class="small muted" *ngIf="memberEmail(m)">{{ memberEmail(m) }}</div></td>
+                                        <td>
+                                            <select class="form-select" style="min-width:120px;min-height:30px;padding:3px 8px" [ngModel]="m.role" (ngModelChange)="changeRole(m, $event)" [disabled]="!!busyKey">
+                                                <option *ngFor="let r of memberRoles" [value]="r.key">{{ r.label }}</option>
+                                            </select>
+                                        </td>
+                                        <td class="nowrap">{{ m.createdAt | date: 'd MMM y' }}</td>
+                                        <td class="small">{{ m.addedBy || '—' }}</td>
+                                        <td><div class="case-actions">
+                                            <a *ngIf="m.customerId" [routerLink]="['/customer/customers', m.customerId]" class="gbtn gbtn-ghost gbtn-sm">Customer ↗</a>
+                                            <button class="gbtn gbtn-danger gbtn-sm" (click)="removeMember(m)" [disabled]="!!busyKey">Remove</button>
+                                        </div></td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                            <p class="hint" *ngIf="!members.length && !membersLoading">No additional members — only the owner can use this account.</p>
                         </div>
                     </div>
                 </vdr-page-block>
@@ -760,7 +888,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                                     <td>{{ a.contactName || '—' }}<div class="small muted">{{ a.email }}<span *ngIf="a.phone"> · {{ a.phone }}</span></div><div class="small muted" *ngIf="!a.customerId">no customer record yet</div></td>
                                     <td class="num-col">{{ fmt(a.requestedLimitMinor, a.currencyCode) }}<div class="small muted">net {{ a.requestedTermsDays }}</div></td>
                                     <td>{{ a.tradingSince || '—' }}<div class="small muted detail-cell" *ngIf="a.tradeReferences">{{ a.tradeReferences }}</div></td>
-                                    <td><span class="level-pill" [ngClass]="statusClass(a.status)">{{ a.status }}</span><div class="small muted" *ngIf="a.decidedAt">{{ a.decidedAt | date: 'd MMM y' }}<span *ngIf="a.decidedBy"> · {{ a.decidedBy }}</span></div><div class="small muted detail-cell" *ngIf="a.decisionNote">{{ a.decisionNote }}</div></td>
+                                    <td><span class="level-pill" [ngClass]="statusClass(a.status)">{{ a.status }}</span><span class="mini-chip" *ngIf="a.decidedBy === 'auto'" title="Approved automatically by the auto-approval rule">Auto-approved</span><div class="small muted" *ngIf="a.decidedAt">{{ a.decidedAt | date: 'd MMM y' }}<span *ngIf="a.decidedBy"> · {{ a.decidedBy === 'auto' ? 'rule' : a.decidedBy }}</span></div><div class="small muted detail-cell" *ngIf="a.decisionNote">{{ a.decisionNote }}</div></td>
                                     <td>
                                         <div class="case-actions" *ngIf="a.status === 'pending'">
                                             <button class="gbtn gbtn-primary gbtn-sm" (click)="startApprove(a)" [disabled]="!!busyKey">Approve…</button>
@@ -788,8 +916,13 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                 <div class="card">
                     <div class="card-block">
                         <div class="row-between">
-                            <h3 class="step-title">Invoices</h3>
                             <div class="picker" style="margin:0">
+                                <span class="mode-seg" role="radiogroup" aria-label="Invoices or payment plans">
+                                    <button class="seg" role="radio" [attr.aria-checked]="invView === 'invoices'" [class.active]="invView === 'invoices'" (click)="setInvView('invoices')">Invoices</button>
+                                    <button class="seg" role="radio" [attr.aria-checked]="invView === 'plans'" [class.active]="invView === 'plans'" (click)="setInvView('plans')">Payment plans<span class="tab-count" *ngIf="activePlans()" style="margin-left:6px">{{ activePlans() }}</span></button>
+                                </span>
+                            </div>
+                            <div class="picker" style="margin:0" *ngIf="invView === 'invoices'">
                                 <select class="form-select" [(ngModel)]="invStatus" (ngModelChange)="loadInvoices(true)">
                                     <option value="">All statuses</option>
                                     <option *ngFor="let s of invoiceStatuses" [value]="s.key">{{ s.label }}</option>
@@ -798,18 +931,72 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                                 <button class="gbtn gbtn-outline gbtn-sm" (click)="exportCsv('invoices', {})" [disabled]="busyKey === 'export:invoices'">Export CSV<span class="lock" *ngIf="premiumLocked" title="Needs a licence">🔒</span></button>
                                 <button class="gbtn gbtn-outline gbtn-sm" (click)="loadInvoices(false)" [disabled]="invoicesLoading">{{ invoicesLoading ? 'Loading…' : 'Refresh' }}</button>
                             </div>
+                            <div class="picker" style="margin:0" *ngIf="invView === 'plans'">
+                                <select class="form-select" [(ngModel)]="planStatus" (ngModelChange)="loadPlans()">
+                                    <option value="">All statuses</option>
+                                    <option *ngFor="let s of planStatuses" [value]="s.key">{{ s.label }}</option>
+                                </select>
+                                <button class="gbtn gbtn-outline gbtn-sm" (click)="loadPlans()" [disabled]="plansLoading">{{ plansLoading ? 'Loading…' : 'Refresh' }}</button>
+                            </div>
                         </div>
-                        <p class="hint">Every order paid on account becomes an invoice. Balance = amount + late fees − paid. Overdue invoices are marked by the daily run after the account's grace days.</p>
-                        <ng-container *ngTemplateOutlet="invoiceTable; context: { rows: invoices, loading: invoicesLoading, showAccount: true }"></ng-container>
-                        <div class="pager" *ngIf="invoices.length || invPage > 1">
-                            <button class="gbtn gbtn-ghost gbtn-sm" (click)="invPage = invPage - 1; loadInvoices(false)" [disabled]="invPage <= 1 || invoicesLoading">← Previous</button>
-                            <span class="small muted">Page {{ invPage }}<span *ngIf="invoicesTotal"> · {{ invoicesTotal }} total</span></span>
-                            <button class="gbtn gbtn-ghost gbtn-sm" (click)="invPage = invPage + 1; loadInvoices(false)" [disabled]="!hasMore(invoices.length, invPage, invoicesTotal) || invoicesLoading">Next →</button>
-                        </div>
+                        <ng-container *ngIf="invView === 'invoices'">
+                            <p class="hint">Every order paid on account becomes an invoice. Balance = amount + late fees − paid. Overdue invoices are marked by the daily run after the account's grace days — or, with a payment plan, when an instalment is late.</p>
+                            <ng-container *ngTemplateOutlet="invoiceTable; context: { rows: invoices, loading: invoicesLoading, showAccount: true }"></ng-container>
+                            <div class="pager" *ngIf="invoices.length || invPage > 1">
+                                <button class="gbtn gbtn-ghost gbtn-sm" (click)="invPage = invPage - 1; loadInvoices(false)" [disabled]="invPage <= 1 || invoicesLoading">← Previous</button>
+                                <span class="small muted">Page {{ invPage }}<span *ngIf="invoicesTotal"> · {{ invoicesTotal }} total</span></span>
+                                <button class="gbtn gbtn-ghost gbtn-sm" (click)="invPage = invPage + 1; loadInvoices(false)" [disabled]="!hasMore(invoices.length, invPage, invoicesTotal) || invoicesLoading">Next →</button>
+                            </div>
+                        </ng-container>
+                        <ng-container *ngIf="invView === 'plans'">
+                            <p class="hint">A payment plan splits an invoice balance into instalments. While a plan is active, reminders and overdue marking follow the next unpaid instalment, no late fees accrue, and settlements against the invoice pay instalments in order.<span *ngIf="premiumLocked" class="warn-inline"> Payment plans need a licence.</span><span *ngIf="cfg && cfg.allowCustomerPlanRequests"> Customers can request a plan from the storefront; requests arrive by email at the notify address.</span></p>
+                            <table class="table" *ngIf="plans.length; else noPlans">
+                                <thead><tr><th>Invoice</th><th>Account</th><th>Status</th><th>Progress</th><th>Next due</th><th class="num-col">Remaining</th><th>Created</th><th></th></tr></thead>
+                                <tbody>
+                                    <ng-container *ngFor="let p of plans">
+                                        <tr>
+                                            <td class="mono">{{ p.invoiceNumber || ('invoice #' + p.invoiceId) }}<div class="small muted" *ngIf="p.note">{{ p.note }}</div></td>
+                                            <td><a href="javascript:void(0)" (click)="openAccount(p.accountId)">{{ p.companyName || p.accountRef || ('#' + p.accountId) }}</a></td>
+                                            <td><span class="level-pill" [ngClass]="statusClass(p.status)">{{ p.status }}</span></td>
+                                            <td class="nowrap">{{ planPaidCount(p) }} of {{ p.instalments.length }} paid<div class="small exp-soon" *ngIf="planOverdueCount(p)">{{ planOverdueCount(p) }} overdue</div></td>
+                                            <td class="nowrap">{{ planNextDue(p) ? (planNextDue(p) | date: 'd MMM y') : '—' }}</td>
+                                            <td class="num-col">{{ fmt(planRemainingMinor(p), p.currencyCode) }}</td>
+                                            <td class="nowrap">{{ p.createdAt | date: 'd MMM y' }}<div class="small muted" *ngIf="p.createdBy">{{ p.createdBy }}</div></td>
+                                            <td><div class="case-actions">
+                                                <button class="gbtn gbtn-outline gbtn-sm" (click)="expandedPlanId = expandedPlanId === p.id ? null : p.id">{{ expandedPlanId === p.id ? 'Hide' : 'Instalments' }}</button>
+                                                <button class="gbtn gbtn-danger gbtn-sm" *ngIf="p.status === 'active'" (click)="cancelPlan(p)" [disabled]="!!busyKey">Cancel plan</button>
+                                            </div></td>
+                                        </tr>
+                                        <tr *ngIf="expandedPlanId === p.id">
+                                            <td colspan="8" style="padding:0 10px 12px">
+                                                <ng-container *ngTemplateOutlet="instalmentTable; context: { plan: p }"></ng-container>
+                                            </td>
+                                        </tr>
+                                    </ng-container>
+                                </tbody>
+                            </table>
+                            <ng-template #noPlans><p class="hint" *ngIf="!plansLoading">No payment plans{{ planStatus ? ' with status ' + planStatus : '' }}. Create one from an open invoice's "Plan" action.</p></ng-template>
+                        </ng-container>
                     </div>
                 </div>
             </vdr-page-block>
         </ng-container>
+
+        <!-- Shared instalment table (plan viewer + plans list) -->
+        <ng-template #instalmentTable let-plan="plan">
+            <table class="table" style="max-width:720px">
+                <thead><tr><th>#</th><th>Due</th><th class="num-col">Amount</th><th class="num-col">Paid</th><th>Status</th></tr></thead>
+                <tbody>
+                    <tr *ngFor="let i of plan.instalments">
+                        <td>{{ i.n }}</td>
+                        <td class="nowrap" [class.exp-soon]="i.status === 'overdue'">{{ i.dueAt | date: 'd MMM y' }}</td>
+                        <td class="num-col">{{ fmt(i.amountMinor, plan.currencyCode) }}</td>
+                        <td class="num-col">{{ num(i.paidMinor) > 0 ? fmt(i.paidMinor, plan.currencyCode) : '—' }}</td>
+                        <td><span class="level-pill" [ngClass]="i.status === 'paid' ? 'lvl-ok' : (i.status === 'overdue' ? 'lvl-bad' : 'lvl-info')">{{ i.status || 'due' }}</span></td>
+                    </tr>
+                </tbody>
+            </table>
+        </ng-template>
 
         <!-- Shared invoice table (Invoices tab + account detail) -->
         <ng-template #invoiceTable let-rows="rows" let-isLoading="loading" let-showAccount="showAccount">
@@ -818,19 +1005,46 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                     <ng-container *ngIf="invAction.kind === 'write_off'">Write off {{ invAction.inv.invoiceNumber }}</ng-container>
                     <ng-container *ngIf="invAction.kind === 'void'">Void {{ invAction.inv.invoiceNumber }}</ng-container>
                     <ng-container *ngIf="invAction.kind === 'fee'">Add a fee to {{ invAction.inv.invoiceNumber }}</ng-container>
+                    <ng-container *ngIf="invAction.kind === 'plan'">Payment plan for {{ invAction.inv.invoiceNumber }}</ng-container>
                     <span class="muted small"> · balance {{ fmt(balanceOf(invAction.inv), invAction.inv.currencyCode) }}</span>
                 </h4>
                 <p class="hint" *ngIf="invAction.kind === 'write_off'">The remaining balance is written off as bad debt: a write-off ledger entry is created and the invoice closes. This cannot be undone.</p>
                 <p class="hint" *ngIf="invAction.kind === 'void'">Only possible while nothing has been paid. The invoice is cancelled and its charge reversed.</p>
                 <p class="hint" *ngIf="invAction.kind === 'fee'">A manual late or admin fee. It is added to the invoice balance and appears on the statement.<span *ngIf="premiumLocked" class="warn-inline"> Automatic late fees need a licence.</span></p>
+                <p class="hint" *ngIf="invAction.kind === 'plan'">Splits the balance equally across the instalments (the last one takes the rounding). An overdue invoice returns to open, late fees pause, and the customer is emailed the schedule.<span *ngIf="premiumLocked" class="warn-inline"> Payment plans need a licence.</span></p>
                 <div class="form-grid">
                     <div class="form-row" *ngIf="invAction.kind === 'fee'"><label>Fee amount ({{ invAction.inv.currencyCode }})</label><input class="form-input" type="number" step="0.01" min="0" [(ngModel)]="invAction.amount"></div>
+                    <div class="form-row" *ngIf="invAction.kind === 'plan'"><label>Instalments</label><input class="form-input" type="number" min="1" max="60" [(ngModel)]="invAction.instalments"></div>
+                    <div class="form-row" *ngIf="invAction.kind === 'plan'"><label>First due</label><input class="form-input" type="date" [(ngModel)]="invAction.startAt"></div>
+                    <div class="form-row" *ngIf="invAction.kind === 'plan'"><label>Interval (days)</label><input class="form-input" type="number" min="1" [(ngModel)]="invAction.intervalDays"></div>
                     <div class="form-row wide"><label>Note</label><input class="form-input" type="text" [(ngModel)]="invAction.note"></div>
                 </div>
+                <div class="small muted" *ngIf="invAction.kind === 'plan' && planPreview().length" style="margin-bottom:10px">
+                    Schedule: <span *ngFor="let s of planPreview(); let last = last"><strong>{{ fmt(s.amountMinor, invAction.inv.currencyCode) }}</strong> on {{ s.dueAt | date: 'd MMM y' }}{{ last ? '' : ' · ' }}</span>
+                </div>
                 <div class="picker">
-                    <button class="gbtn" [ngClass]="invAction.kind === 'fee' ? 'gbtn-primary' : 'gbtn-danger'" (click)="submitInvAction()" [disabled]="busyKey === 'invoice:' + invAction.inv.id || (invAction.kind === 'fee' && toMinor(invAction.amount) <= 0)">{{ busyKey === 'invoice:' + invAction.inv.id ? 'Working…' : (invAction.kind === 'write_off' ? 'Write off' : (invAction.kind === 'void' ? 'Void invoice' : 'Add fee')) }}</button>
+                    <button class="gbtn" [ngClass]="invAction.kind === 'fee' || invAction.kind === 'plan' ? 'gbtn-primary' : 'gbtn-danger'" (click)="submitInvAction()" [disabled]="busyKey === 'invoice:' + invAction.inv.id || (invAction.kind === 'fee' && toMinor(invAction.amount) <= 0) || (invAction.kind === 'plan' && num(invAction.instalments) < 1)">{{ busyKey === 'invoice:' + invAction.inv.id ? 'Working…' : (invAction.kind === 'write_off' ? 'Write off' : (invAction.kind === 'void' ? 'Void invoice' : (invAction.kind === 'plan' ? 'Create plan' : 'Add fee'))) }}</button>
                     <button class="gbtn gbtn-ghost" (click)="cancelInvAction()">Cancel</button>
                 </div>
+            </div>
+            <div class="inline-form" *ngIf="planView">
+                <div class="row-between">
+                    <h4 class="inline-form-title" style="margin:0">Payment plan — {{ planView.inv.invoiceNumber }} <span class="level-pill" *ngIf="planView.plan" [ngClass]="statusClass(planView.plan.status)">{{ planView.plan.status }}</span></h4>
+                    <div class="picker" style="margin:0">
+                        <button class="gbtn gbtn-outline gbtn-sm" (click)="viewPlan(planView.inv)" [disabled]="planViewLoading">{{ planViewLoading ? 'Loading…' : 'Refresh' }}</button>
+                        <button class="gbtn gbtn-ghost gbtn-sm" (click)="planView = null">Close</button>
+                    </div>
+                </div>
+                <ng-container *ngIf="planView.plan; else noPlanYet">
+                    <p class="hint" *ngIf="planView.plan.note">{{ planView.plan.note }}</p>
+                    <ng-container *ngTemplateOutlet="instalmentTable; context: { plan: planView.plan }"></ng-container>
+                    <div class="picker" *ngIf="planView.plan.status === 'active'" style="margin-top:10px">
+                        <input class="form-input" type="text" style="min-width:260px" placeholder="Reason for cancelling (optional)" [(ngModel)]="planCancelNote">
+                        <button class="gbtn gbtn-danger gbtn-sm" (click)="cancelPlan(planView.plan, planView.inv)" [disabled]="!!busyKey">Cancel plan</button>
+                        <span class="small muted">The invoice goes back to its original due date; if that has passed it becomes overdue again.</span>
+                    </div>
+                </ng-container>
+                <ng-template #noPlanYet><p class="hint" *ngIf="!planViewLoading">No plan is recorded for this invoice.</p></ng-template>
             </div>
             <div class="update-banner" *ngIf="lastPayLink" style="margin-bottom:12px">
                 <div><strong>💳 Pay link for {{ lastPayLink.invoiceNumber }}</strong> — <a [href]="lastPayLink.url" target="_blank" class="mono small">{{ lastPayLink.url }}</a></div>
@@ -841,7 +1055,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
             </div>
             <table class="table" *ngIf="rows.length; else noInvoices">
                 <thead>
-                    <tr><th>Invoice</th><th *ngIf="showAccount">Account</th><th>Order</th><th>Issued</th><th>Due</th><th>Status</th><th class="num-col">Amount</th><th class="num-col">Paid</th><th class="num-col">Balance</th><th></th></tr>
+                    <tr><th>Invoice</th><th *ngIf="showAccount">Account</th><th>Order</th><th>Issued</th><th>Due</th><th>Status</th><th>Plan</th><th class="num-col">Amount</th><th class="num-col">Paid</th><th class="num-col">Balance</th><th></th></tr>
                 </thead>
                 <tbody>
                     <tr *ngFor="let inv of rows">
@@ -851,12 +1065,21 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                         <td class="nowrap">{{ inv.issuedAt | date: 'd MMM y' }}</td>
                         <td class="nowrap" [class.exp-soon]="inv.status === 'overdue'">{{ inv.dueAt | date: 'd MMM y' }}<div class="small" *ngIf="num(inv.daysOverdue) > 0">{{ inv.daysOverdue }} days late</div></td>
                         <td><span class="level-pill" [ngClass]="statusClass(inv.status)">{{ invStatusLabel(inv.status) }}</span><div class="small muted" *ngIf="inv.payLinkRef">pay link sent</div></td>
+                        <td>
+                            <ng-container *ngIf="planOf(inv); else noPlanCell">
+                                <a href="javascript:void(0)" class="level-pill" [ngClass]="planClass(planOf(inv))" (click)="viewPlan(inv)" title="View the instalment schedule">{{ planLabel(planOf(inv)) }}</a>
+                                <div class="small muted" *ngIf="planNextDue(planOf(inv))">next {{ planNextDue(planOf(inv)) | date: 'd MMM' }}</div>
+                            </ng-container>
+                            <ng-template #noPlanCell><span class="muted">—</span></ng-template>
+                        </td>
                         <td class="num-col">{{ fmt(inv.amountMinor, inv.currencyCode) }}<div class="small muted" *ngIf="num(inv.lateFeeMinor) > 0">+ {{ fmt(inv.lateFeeMinor, inv.currencyCode) }} fees</div></td>
                         <td class="num-col">{{ fmt(inv.paidMinor, inv.currencyCode) }}</td>
                         <td class="num-col"><strong>{{ fmt(balanceOf(inv), inv.currencyCode) }}</strong></td>
                         <td>
                             <div class="case-actions" *ngIf="isOpenInvoice(inv)">
                                 <button class="gbtn gbtn-outline gbtn-sm" (click)="payLink(inv)" [disabled]="busyKey === 'paylink:' + inv.id" title="Create a Stripe Checkout link to send to the customer">{{ busyKey === 'paylink:' + inv.id ? 'Creating…' : 'Pay link' }}<span class="lock" *ngIf="premiumLocked">🔒</span></button>
+                                <button class="gbtn gbtn-ghost gbtn-sm" *ngIf="!planOf(inv)" (click)="startInvAction(inv, 'plan')" [disabled]="!!busyKey" title="Split the balance into instalments">Plan<span class="lock" *ngIf="premiumLocked">🔒</span></button>
+                                <button class="gbtn gbtn-ghost gbtn-sm" *ngIf="planOf(inv)" (click)="viewPlan(inv)" [disabled]="!!busyKey">View plan</button>
                                 <button class="gbtn gbtn-ghost gbtn-sm" (click)="startInvAction(inv, 'fee')" [disabled]="!!busyKey">Fee</button>
                                 <button class="gbtn gbtn-ghost gbtn-sm" (click)="startInvAction(inv, 'void')" [disabled]="!!busyKey || num(inv.paidMinor) > 0" [title]="num(inv.paidMinor) > 0 ? 'Cannot void a part-paid invoice' : ''">Void</button>
                                 <button class="gbtn gbtn-danger gbtn-sm" (click)="startInvAction(inv, 'write_off')" [disabled]="!!busyKey">Write off</button>
@@ -927,6 +1150,251 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
             </vdr-page-block>
         </ng-container>
 
+        <!-- ============================================================ INVITATIONS -->
+        <ng-container *ngIf="tab === 'invitations'">
+            <vdr-page-block>
+                <div class="card">
+                    <div class="card-block">
+                        <div class="row-between">
+                            <h3 class="step-title">Credit invitations</h3>
+                            <div class="picker" style="margin:0">
+                                <span class="mode-seg" role="radiogroup" aria-label="Invitation status">
+                                    <button class="seg" role="radio" *ngFor="let s of invitationStatuses" [attr.aria-checked]="invitationStatus === s.key" [class.active]="invitationStatus === s.key" (click)="setInvitationStatus(s.key)">{{ s.label }}</button>
+                                    <button class="seg" role="radio" [attr.aria-checked]="invitationStatus === ''" [class.active]="invitationStatus === ''" (click)="setInvitationStatus('')">All</button>
+                                </span>
+                                <button class="gbtn gbtn-outline gbtn-sm" (click)="loadInvitations()" [disabled]="invitationsLoading">{{ invitationsLoading ? 'Loading…' : 'Refresh' }}</button>
+                                <button class="gbtn gbtn-primary gbtn-sm" (click)="inviteOpen = !inviteOpen">{{ inviteOpen ? 'Close' : 'Invite a business' }}<span class="lock" *ngIf="premiumLocked" title="Needs a licence">🔒</span></button>
+                            </div>
+                        </div>
+                        <p class="hint">Invite a business to trade on account without an application: they receive an email with the offered limit and terms and a link that opens the account as soon as they accept while signed in with that email address. Invitations expire after {{ cfg?.invitationDays || 14 }} days (Settings → Reviews and invitations).<span *ngIf="premiumLocked" class="warn-inline"> Invitations need a licence.</span></p>
+
+                        <div class="inline-form" *ngIf="inviteOpen">
+                            <h4 class="inline-form-title">Invite a business</h4>
+                            <div class="form-grid">
+                                <div class="form-row"><label>Email</label><input class="form-input" type="email" [(ngModel)]="inviteForm.email" placeholder="accounts@company.com"></div>
+                                <div class="form-row"><label>Company name <small>(optional)</small></label><input class="form-input" type="text" [(ngModel)]="inviteForm.companyName"></div>
+                                <div class="form-row"><label>Credit limit ({{ cfgCurrency() }})</label><input class="form-input" type="number" step="0.01" min="0" [(ngModel)]="inviteForm.creditLimit"></div>
+                                <div class="form-row"><label>Terms (days)</label><input class="form-input" type="number" min="0" [(ngModel)]="inviteForm.termsDays"></div>
+                                <div class="form-row wide"><label>Message <small>(optional, included in the email)</small></label><textarea class="form-input" rows="2" [(ngModel)]="inviteForm.message" placeholder="e.g. Thanks for your enquiry — here is the trade account we discussed."></textarea></div>
+                            </div>
+                            <div class="picker">
+                                <button class="gbtn gbtn-primary" (click)="submitInvite()" [disabled]="busyKey === 'invitation:create' || !inviteForm.email || inviteForm.creditLimit === ''">{{ busyKey === 'invitation:create' ? 'Sending…' : 'Send invitation' }}</button>
+                                <button class="gbtn gbtn-ghost" (click)="inviteOpen = false">Cancel</button>
+                            </div>
+                        </div>
+
+                        <div class="update-banner" *ngIf="lastInviteLink" style="margin-bottom:12px">
+                            <div><strong>✉️ Invitation sent to {{ lastInviteLink.email }}</strong><span *ngIf="lastInviteLink.url"> — <a [href]="lastInviteLink.url" target="_blank" class="mono small">{{ lastInviteLink.url }}</a></span></div>
+                            <div class="actions">
+                                <button class="gbtn gbtn-outline gbtn-sm" *ngIf="lastInviteLink.url" (click)="copyText(lastInviteLink.url)">Copy link</button>
+                                <button class="gbtn gbtn-outline gbtn-sm" (click)="lastInviteLink = null">Dismiss</button>
+                            </div>
+                        </div>
+
+                        <table class="table" *ngIf="invitations.length; else noInvitations">
+                            <thead><tr><th>Sent</th><th>Business</th><th class="num-col">Offer</th><th>Status</th><th>Emails</th><th>By</th><th></th></tr></thead>
+                            <tbody>
+                                <tr *ngFor="let i of invitations">
+                                    <td class="nowrap">{{ i.createdAt | date: 'd MMM y' }}</td>
+                                    <td>{{ i.companyName || '—' }}<div class="small muted">{{ i.email }}</div><div class="small muted" *ngIf="i.customerId">customer #{{ i.customerId }}</div><div class="small muted detail-cell" *ngIf="i.message">{{ i.message }}</div></td>
+                                    <td class="num-col">{{ fmt(i.creditLimitMinor, i.currencyCode) }}<div class="small muted">net {{ i.termsDays }}</div></td>
+                                    <td>
+                                        <span class="level-pill" [ngClass]="invitationClass(i)">{{ invitationStatusLabel(i) }}</span>
+                                        <div class="small muted" *ngIf="i.status === 'pending'">{{ invitationExpired(i) ? 'expired' : 'expires' }} {{ i.expiresAt | date: 'd MMM y' }}</div>
+                                        <div class="small muted" *ngIf="i.status === 'accepted' && i.acceptedAt">accepted {{ i.acceptedAt | date: 'd MMM y' }}</div>
+                                    </td>
+                                    <td class="small">{{ num(i.sentCount) || 0 }} sent<div class="muted" *ngIf="i.lastSentAt">last {{ i.lastSentAt | date: 'd MMM y' }}</div></td>
+                                    <td class="small">{{ i.createdBy || '—' }}</td>
+                                    <td><div class="case-actions">
+                                        <button class="gbtn gbtn-outline gbtn-sm" *ngIf="i.status === 'accepted' && i.accountId" (click)="openAccount(i.accountId)">Account</button>
+                                        <button class="gbtn gbtn-ghost gbtn-sm" *ngIf="i.status === 'pending' && inviteLink(i)" (click)="copyText(inviteLink(i), 'Accept link copied to the clipboard')" title="Copy the accept link to send by hand">Copy link</button>
+                                        <button class="gbtn gbtn-outline gbtn-sm" *ngIf="i.status === 'pending' || i.status === 'expired'" (click)="resendInvitation(i)" [disabled]="busyKey === 'invitation:' + i.id">{{ busyKey === 'invitation:' + i.id ? 'Sending…' : 'Resend' }}</button>
+                                        <button class="gbtn gbtn-danger gbtn-sm" *ngIf="i.status === 'pending'" (click)="revokeInvitation(i)" [disabled]="!!busyKey">Revoke</button>
+                                    </div></td>
+                                </tr>
+                            </tbody>
+                        </table>
+                        <ng-template #noInvitations><p class="hint" *ngIf="!invitationsLoading">No invitations{{ invitationStatus ? ' with status ' + invitationStatus : '' }}.</p></ng-template>
+                    </div>
+                </div>
+            </vdr-page-block>
+        </ng-container>
+
+        <!-- ============================================================ LOYALTY -->
+        <ng-container *ngIf="tab === 'loyalty'">
+            <vdr-page-block>
+                <div class="card top-bar">
+                    <div class="card-block">
+                        <div class="row-between">
+                            <div>
+                                <h3 class="step-title">{{ loyaltyCfg?.programmeName || 'Loyalty points' }} <span class="level-pill" [ngClass]="loyaltyCfg?.enabled && !premiumLocked ? 'lvl-ok' : ''">{{ !loyaltyCfg ? '…' : (premiumLocked ? 'licence required' : (loyaltyCfg.enabled ? 'live' : 'off')) }}</span></h3>
+                                <p class="hint" style="margin-bottom:0">Customers earn points on settled orders and redeem them at checkout as a discount. Tiers multiply earning by lifetime points; unused points expire.<span *ngIf="premiumLocked" class="warn-inline"> The loyalty programme needs a licence — nothing is earned or redeemed until one is active.</span></p>
+                            </div>
+                            <div class="picker" style="margin:0">
+                                <ng-container *ngIf="channels.length > 1">
+                                    <span class="lbl">Channel</span>
+                                    <select class="form-select" [(ngModel)]="settingsChannelId" (ngModelChange)="loadLoyalty()">
+                                        <option *ngFor="let c of channels" [ngValue]="c.id">{{ c.code }}</option>
+                                    </select>
+                                </ng-container>
+                                <button class="gbtn gbtn-outline gbtn-sm" (click)="exportLoyaltyCsv()" [disabled]="busyKey === 'export:loyalty'">Export CSV<span class="lock" *ngIf="premiumLocked" title="Needs a licence">🔒</span></button>
+                                <button class="gbtn gbtn-outline gbtn-sm" (click)="loadLoyalty()" [disabled]="loyaltyStatsLoading">{{ loyaltyStatsLoading ? 'Loading…' : 'Refresh' }}</button>
+                            </div>
+                        </div>
+                        <div class="kpi-row" style="margin-top:12px">
+                            <div class="kpi"><div class="kpi-label">Members</div><div class="kpi-num">{{ statNum('members') | number }}</div><div class="kpi-sub">customers with a points balance</div></div>
+                            <div class="kpi"><div class="kpi-label">Points outstanding</div><div class="kpi-num">{{ statNum('pointsOutstanding') | number }}</div><div class="kpi-sub">worth {{ fmt(statNum('valueOutstandingMinor'), dashCurrency()) }}</div></div>
+                            <div class="kpi"><div class="kpi-label">Earned · 30 days</div><div class="kpi-num">{{ statNum('earnedLast30') | number }}</div><div class="kpi-sub">points</div></div>
+                            <div class="kpi"><div class="kpi-label">Redeemed · 30 days</div><div class="kpi-num">{{ statNum('redeemedLast30') | number }}</div><div class="kpi-sub">points</div></div>
+                        </div>
+                    </div>
+                </div>
+            </vdr-page-block>
+
+            <vdr-page-block *ngIf="loyaltyDetail">
+                <div class="card">
+                    <div class="card-block">
+                        <div class="row-between">
+                            <div>
+                                <button class="gbtn gbtn-ghost gbtn-sm" (click)="closeLoyaltyAccount()">← All members</button>
+                            </div>
+                            <div class="picker" style="margin:0">
+                                <a *ngIf="loyaltyDetail.customerId" [routerLink]="['/customer/customers', loyaltyDetail.customerId]" class="gbtn gbtn-outline gbtn-sm">Customer record ↗</a>
+                                <button class="gbtn gbtn-outline gbtn-sm" (click)="openLoyaltyAccount(loyaltyDetail)" [disabled]="loyaltyDetailLoading">{{ loyaltyDetailLoading ? 'Loading…' : 'Refresh' }}</button>
+                            </div>
+                        </div>
+                        <h3 class="step-title" style="font-size:18px">{{ memberName(loyaltyDetail) || ('customer #' + loyaltyDetail.customerId) }} <span class="level-pill lvl-info" *ngIf="loyaltyDetail.tier">{{ loyaltyDetail.tier }}</span></h3>
+                        <div class="small muted" *ngIf="memberEmail(loyaltyDetail)">{{ memberEmail(loyaltyDetail) }}</div>
+                        <div class="kpi-row" style="margin:12px 0">
+                            <div class="kpi"><div class="kpi-label">Balance</div><div class="kpi-num">{{ num(loyaltyDetail.balancePoints) | number }}</div><div class="kpi-sub">worth {{ fmt(pointsValueMinor(loyaltyDetail.balancePoints), dashCurrency()) }}</div></div>
+                            <div class="kpi"><div class="kpi-label">Lifetime</div><div class="kpi-num">{{ num(loyaltyDetail.lifetimePoints) | number }}</div><div class="kpi-sub" *ngIf="loyaltyDetail.nextTier">{{ num(loyaltyDetail.nextTier.pointsToGo) | number }} to {{ loyaltyDetail.nextTier.name }}</div><div class="kpi-sub" *ngIf="!loyaltyDetail.nextTier">top tier reached</div></div>
+                            <div class="kpi"><div class="kpi-label">Expiring soon</div><div class="kpi-num">{{ loyaltyDetail.expiringSoon ? (num(loyaltyDetail.expiringSoon.points) | number) : '—' }}</div><div class="kpi-sub" *ngIf="loyaltyDetail.expiringSoon?.at">on {{ loyaltyDetail.expiringSoon.at | date: 'd MMM y' }}</div></div>
+                        </div>
+                        <div class="two-col">
+                            <div>
+                                <div class="subsection-title" style="margin-top:0">Adjust points</div>
+                                <div class="form-grid">
+                                    <div class="form-row"><label>Points <small>(negative to deduct)</small></label><input class="form-input" type="number" step="1" [(ngModel)]="adjustForm.points" placeholder="e.g. 500 or -200"></div>
+                                    <div class="form-row"><label>Note <small>(shown to the customer)</small></label><input class="form-input" type="text" [(ngModel)]="adjustForm.note" placeholder="e.g. goodwill for late delivery"></div>
+                                </div>
+                                <div class="picker">
+                                    <button class="gbtn gbtn-primary gbtn-sm" (click)="submitAdjust()" [disabled]="busyKey === 'loyalty:adjust' || !num(adjustForm.points) || !adjustForm.note">{{ busyKey === 'loyalty:adjust' ? 'Saving…' : 'Apply adjustment' }}<span class="lock" *ngIf="premiumLocked">🔒</span></button>
+                                </div>
+                            </div>
+                            <div>
+                                <div class="row-between" style="margin-bottom:0">
+                                    <div class="subsection-title" style="margin-top:0">Transactions</div>
+                                    <button class="gbtn gbtn-ghost gbtn-sm" (click)="loadLoyaltyTx()" [disabled]="loyaltyTxLoading">{{ loyaltyTxLoading ? 'Loading…' : 'Refresh' }}</button>
+                                </div>
+                                <table class="table" *ngIf="loyaltyTx.length; else noTx">
+                                    <thead><tr><th>When</th><th>Kind</th><th class="num-col">Points</th><th>Detail</th></tr></thead>
+                                    <tbody>
+                                        <tr *ngFor="let t of loyaltyTx">
+                                            <td class="nowrap">{{ t.createdAt | date: 'd MMM y, HH:mm' }}</td>
+                                            <td><span class="level-pill" [ngClass]="txClass(t.kind)">{{ txLabel(t.kind) }}</span><div class="small muted" *ngIf="t.status && t.status !== 'final'">{{ t.status }}</div></td>
+                                            <td class="num-col" [class.exp-soon]="num(t.points) < 0">{{ num(t.points) > 0 ? '+' : '' }}{{ num(t.points) | number }}</td>
+                                            <td class="detail-cell small"><a *ngIf="t.orderId" [routerLink]="['/orders', t.orderId]">{{ t.orderCode || ('order #' + t.orderId) }}</a><span *ngIf="t.valueMinor != null"> · {{ fmt(t.valueMinor, dashCurrency()) }}</span><span *ngIf="t.note"> · {{ t.note }}</span><span *ngIf="t.expiresAt" class="muted"> · expires {{ t.expiresAt | date: 'd MMM y' }}</span><span *ngIf="t.actorName" class="muted"> · {{ t.actorName }}</span></td>
+                                        </tr>
+                                    </tbody>
+                                </table>
+                                <ng-template #noTx><p class="hint" *ngIf="!loyaltyTxLoading">No transactions yet.</p></ng-template>
+                                <div class="pager" *ngIf="loyaltyTx.length || loyaltyTxPage > 1">
+                                    <button class="gbtn gbtn-ghost gbtn-sm" (click)="loyaltyTxPage = loyaltyTxPage - 1; loadLoyaltyTx()" [disabled]="loyaltyTxPage <= 1 || loyaltyTxLoading">← Previous</button>
+                                    <span class="small muted">Page {{ loyaltyTxPage }}</span>
+                                    <button class="gbtn gbtn-ghost gbtn-sm" (click)="loyaltyTxPage = loyaltyTxPage + 1; loadLoyaltyTx()" [disabled]="!hasMore(loyaltyTx.length, loyaltyTxPage, loyaltyTxTotal) || loyaltyTxLoading">Next →</button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </vdr-page-block>
+
+            <vdr-page-block *ngIf="!loyaltyDetail">
+                <div class="two-col">
+                    <div class="card">
+                        <div class="card-block">
+                            <h3 class="step-title">Programme settings <small>per channel</small></h3>
+                            <p class="hint" *ngIf="loyaltyCfgLoading">Loading…</p>
+                            <ng-container *ngIf="loyaltyCfg">
+                                <div class="form-grid">
+                                    <div class="form-row"><label>Programme <span class="lock" *ngIf="premiumLocked" title="Needs a licence">🔒</span></label>
+                                        <span class="gb-switch-group">
+                                            <button class="gb-switch" role="switch" [attr.aria-checked]="!!loyaltyCfg.enabled" [class.on]="!!loyaltyCfg.enabled" (click)="loyaltyCfg.enabled = !loyaltyCfg.enabled"><span class="gb-switch-knob"></span></button>
+                                            <span class="gb-switch-label">{{ loyaltyCfg.enabled ? 'Enabled — customers earn and redeem' : 'Off' }}</span>
+                                        </span>
+                                    </div>
+                                    <div class="form-row"><label>Programme name <small>(shown at checkout and in emails)</small></label><input class="form-input" type="text" maxlength="64" [(ngModel)]="loyaltyCfg.programmeName" placeholder="Reward points"></div>
+                                    <div class="form-row"><label>Points earned per {{ fmt(100, dashCurrency()) }} spent</label><input class="form-input" type="number" step="0.01" min="0" [(ngModel)]="loyaltyCfg.earnPointsPer100Minor"></div>
+                                    <div class="form-row"><label>Value of one point <small>(minor units, e.g. pence)</small></label><input class="form-input" type="number" step="0.01" min="0" [(ngModel)]="loyaltyCfg.redeemValueMinorPerPoint"><div class="hint">{{ examplePoints() | number }} points = {{ fmt(pointsValueMinor(examplePoints()), dashCurrency()) }}</div></div>
+                                    <div class="form-row"><label>Minimum redemption <small>(points)</small></label><input class="form-input" type="number" min="0" [(ngModel)]="loyaltyCfg.minRedeemPoints"></div>
+                                    <div class="form-row"><label>Max % of an order paid with points</label><input class="form-input" type="number" min="0" max="100" [(ngModel)]="loyaltyCfg.maxRedeemPercent"></div>
+                                    <div class="form-row"><label>Points expire after <small>(months; blank = never)</small></label><input class="form-input" type="number" min="1" [(ngModel)]="loyaltyCfg.expiryMonths"></div>
+                                    <div class="form-row"><label>Sign-up bonus <small>(points on first activity)</small></label><input class="form-input" type="number" min="0" [(ngModel)]="loyaltyCfg.signupBonusPoints"></div>
+                                    <div class="form-row wide"><label>Orders paid on account</label>
+                                        <span class="gb-switch-group">
+                                            <button class="gb-switch" role="switch" [attr.aria-checked]="!!loyaltyCfg.earnOnAccountOrders" [class.on]="!!loyaltyCfg.earnOnAccountOrders" (click)="loyaltyCfg.earnOnAccountOrders = !loyaltyCfg.earnOnAccountOrders"><span class="gb-switch-knob"></span></button>
+                                            <span class="gb-switch-label">{{ loyaltyCfg.earnOnAccountOrders ? 'Earn points on Pay-on-Account orders too' : 'Only card and other settled payments earn points' }}</span>
+                                        </span>
+                                    </div>
+                                </div>
+                                <div class="subsection-title">Tiers <small class="muted" style="text-transform:none;letter-spacing:0;font-weight:500">by lifetime points; the multiplier scales earning</small></div>
+                                <div class="tier-grid tier-head"><span>Name</span><span>From lifetime points</span><span>Multiplier</span><span></span></div>
+                                <div class="tier-grid" *ngFor="let t of loyaltyCfg.tiers; let i = index">
+                                    <input class="form-input" type="text" maxlength="64" [(ngModel)]="t.name" placeholder="Silver">
+                                    <input class="form-input" type="number" min="0" [(ngModel)]="t.minLifetimePoints">
+                                    <input class="form-input" type="number" step="0.05" min="0" [(ngModel)]="t.multiplier">
+                                    <button class="gbtn gbtn-ghost gbtn-sm" type="button" (click)="removeTier(i)" title="Remove tier">✕</button>
+                                </div>
+                                <div class="picker">
+                                    <button class="gbtn gbtn-outline gbtn-sm" type="button" (click)="addTier()">Add tier</button>
+                                    <span class="small muted" *ngIf="!loyaltyCfg.tiers.length">No tiers — every member earns at the base rate.</span>
+                                </div>
+                                <div class="picker">
+                                    <button class="gbtn gbtn-primary" (click)="saveLoyaltyConfig()" [disabled]="loyaltyCfgSaving">{{ loyaltyCfgSaving ? 'Saving…' : 'Save programme' }}</button>
+                                </div>
+                            </ng-container>
+                            <p class="hint" *ngIf="!loyaltyCfg && !loyaltyCfgLoading">{{ loyaltyCfgError || 'The programme settings could not be loaded.' }}</p>
+                        </div>
+                    </div>
+                    <div class="card">
+                        <div class="card-block">
+                            <div class="row-between">
+                                <h3 class="step-title">Members</h3>
+                                <div class="picker" style="margin:0">
+                                    <input class="form-input" style="min-width:200px" type="text" placeholder="Search name or email…" [(ngModel)]="loyaltySearch" (keyup.enter)="loadLoyaltyMembers(true)">
+                                    <button class="gbtn gbtn-outline gbtn-sm" (click)="loadLoyaltyMembers(true)" [disabled]="loyaltyMembersLoading">{{ loyaltyMembersLoading ? 'Loading…' : 'Search' }}</button>
+                                </div>
+                            </div>
+                            <table class="table" *ngIf="loyaltyMembers.length; else noLoyaltyMembers">
+                                <thead><tr><th>Customer</th><th>Tier</th><th class="num-col">Balance</th><th class="num-col">Lifetime</th><th></th></tr></thead>
+                                <tbody>
+                                    <tr *ngFor="let m of loyaltyMembers">
+                                        <td><a href="javascript:void(0)" (click)="openLoyaltyAccount(m)">{{ memberName(m) || ('customer #' + m.customerId) }}</a><div class="small muted" *ngIf="memberEmail(m)">{{ memberEmail(m) }}</div></td>
+                                        <td><span class="level-pill lvl-info" *ngIf="m.tier">{{ m.tier }}</span><span class="muted" *ngIf="!m.tier">—</span></td>
+                                        <td class="num-col">{{ num(m.balancePoints) | number }}<div class="small muted">{{ fmt(pointsValueMinor(m.balancePoints), dashCurrency()) }}</div></td>
+                                        <td class="num-col">{{ num(m.lifetimePoints) | number }}</td>
+                                        <td><div class="case-actions"><button class="gbtn gbtn-outline gbtn-sm" (click)="openLoyaltyAccount(m)">Open</button></div></td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                            <ng-template #noLoyaltyMembers><p class="hint" *ngIf="!loyaltyMembersLoading">No members yet — accounts are created the first time a customer earns points.</p></ng-template>
+                            <div class="pager" *ngIf="loyaltyMembers.length || loyaltyPage > 1">
+                                <button class="gbtn gbtn-ghost gbtn-sm" (click)="loyaltyPage = loyaltyPage - 1; loadLoyaltyMembers(false)" [disabled]="loyaltyPage <= 1 || loyaltyMembersLoading">← Previous</button>
+                                <span class="small muted">Page {{ loyaltyPage }}<span *ngIf="loyaltyTotal"> · {{ loyaltyTotal }} total</span></span>
+                                <button class="gbtn gbtn-ghost gbtn-sm" (click)="loyaltyPage = loyaltyPage + 1; loadLoyaltyMembers(false)" [disabled]="!hasMore(loyaltyMembers.length, loyaltyPage, loyaltyTotal) || loyaltyMembersLoading">Next →</button>
+                            </div>
+                            <div class="subsection-title">Storefront</div>
+                            <ul class="feature-list">
+                                <li><span class="status-dot" [class.on]="!!loyaltyCfg?.enabled && !premiumLocked"></span> <span><code class="mono">GET /business-credit/my/loyalty</code> — balance, tier, earn and redeem rules for the account page</span></li>
+                                <li><span class="status-dot" [class.on]="!!loyaltyCfg?.enabled && !premiumLocked"></span> <span><code class="mono">POST /business-credit/my/loyalty/redeem</code> with <code class="mono">points</code> in the body — applies a discount to the active order; <code class="mono">POST …/unredeem</code> removes it</span></li>
+                                <li><span class="status-dot" [class.on]="!!loyaltyCfg?.enabled && !premiumLocked"></span> <span><code class="mono">GET /business-credit/loyalty/preview?amountMinor=</code> — "earn N points" hint for product pages</span></li>
+                            </ul>
+                        </div>
+                    </div>
+                </div>
+            </vdr-page-block>
+        </ng-container>
+
         <!-- ============================================================ SETTINGS -->
         <ng-container *ngIf="tab === 'settings'">
             <vdr-page-block>
@@ -973,6 +1441,48 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                                     </span>
                                 </div>
                                 <div class="form-row wide"><label>Remittance text <small>(bank details shown on invoices and in emails)</small></label><textarea class="form-input" rows="3" [(ngModel)]="cfg.remittanceText" placeholder="Pay by bank transfer to: Sort 00-00-00 · Account 12345678 · Reference: invoice number"></textarea></div>
+                            </div>
+
+                            <div class="subsection-title">Auto-approval <span class="lock" *ngIf="premiumLocked" title="Needs a licence">🔒</span></div>
+                            <p class="hint">Storefront applications that meet every rule are approved on the spot with the smaller of the requested and maximum limits; everything else waits in the Applications queue. Only the customer's settled order history in this channel counts.</p>
+                            <div class="form-grid">
+                                <div class="form-row"><label>Auto-approve applications</label>
+                                    <span class="gb-switch-group">
+                                        <button class="gb-switch" role="switch" [attr.aria-checked]="!!cfg.autoApproveEnabled" [class.on]="!!cfg.autoApproveEnabled" (click)="cfg.autoApproveEnabled = !cfg.autoApproveEnabled"><span class="gb-switch-knob"></span></button>
+                                        <span class="gb-switch-label">{{ cfg.autoApproveEnabled ? 'On — qualifying applications open an account immediately' : 'Off — every application is reviewed by hand' }}</span>
+                                    </span>
+                                </div>
+                                <div class="form-row"><label>Maximum auto-approved limit ({{ cfgCurrency() }})</label><input class="form-input" type="number" step="0.01" min="0" [(ngModel)]="cfgAutoApproveMaxLimit"></div>
+                                <div class="form-row"><label>Minimum settled orders</label><input class="form-input" type="number" min="0" [(ngModel)]="cfg.autoApproveMinOrders"></div>
+                                <div class="form-row"><label>Minimum total spend ({{ cfgCurrency() }})</label><input class="form-input" type="number" step="0.01" min="0" [(ngModel)]="cfgAutoApproveMinSpend"></div>
+                                <div class="form-row"><label>Company number</label>
+                                    <span class="gb-switch-group">
+                                        <button class="gb-switch" role="switch" [attr.aria-checked]="!!cfg.autoApproveRequireCompanyNumber" [class.on]="!!cfg.autoApproveRequireCompanyNumber" (click)="cfg.autoApproveRequireCompanyNumber = !cfg.autoApproveRequireCompanyNumber"><span class="gb-switch-knob"></span></button>
+                                        <span class="gb-switch-label">{{ cfg.autoApproveRequireCompanyNumber ? 'Required for auto-approval' : 'Not required' }}</span>
+                                    </span>
+                                </div>
+                            </div>
+
+                            <div class="subsection-title">Reviews and invitations</div>
+                            <div class="form-grid">
+                                <div class="form-row"><label>Review accounts every <small>(months; sets the next review date on approval and on "Mark reviewed")</small></label><input class="form-input" type="number" min="1" [(ngModel)]="cfg.reviewEveryMonths"></div>
+                                <div class="form-row"><label>Invitations valid for <small>(days)</small> <span class="lock" *ngIf="premiumLocked" title="Invitations need a licence">🔒</span></label><input class="form-input" type="number" min="1" [(ngModel)]="cfg.invitationDays"></div>
+                            </div>
+
+                            <div class="subsection-title">Customer self-service <span class="lock" *ngIf="premiumLocked" title="Needs a licence">🔒</span></div>
+                            <div class="form-grid">
+                                <div class="form-row"><label>Payment plan requests</label>
+                                    <span class="gb-switch-group">
+                                        <button class="gb-switch" role="switch" [attr.aria-checked]="!!cfg.allowCustomerPlanRequests" [class.on]="!!cfg.allowCustomerPlanRequests" (click)="cfg.allowCustomerPlanRequests = !cfg.allowCustomerPlanRequests"><span class="gb-switch-knob"></span></button>
+                                        <span class="gb-switch-label">{{ cfg.allowCustomerPlanRequests ? 'Customers can ask for a plan on an invoice (emailed to you)' : 'Off' }}</span>
+                                    </span>
+                                </div>
+                                <div class="form-row"><label>Team management</label>
+                                    <span class="gb-switch-group">
+                                        <button class="gb-switch" role="switch" [attr.aria-checked]="!!cfg.allowMemberManagement" [class.on]="!!cfg.allowMemberManagement" (click)="cfg.allowMemberManagement = !cfg.allowMemberManagement"><span class="gb-switch-knob"></span></button>
+                                        <span class="gb-switch-label">{{ cfg.allowMemberManagement ? 'Account owners can add and remove team members from the storefront' : 'Off — only admins manage teams' }}</span>
+                                    </span>
+                                </div>
                             </div>
 
                             <div class="subsection-title">Reminders, fees and suspension <span class="lock" *ngIf="premiumLocked" title="Needs a licence">🔒</span></div>
@@ -1038,7 +1548,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                     </div>
                     <div class="card">
                         <div class="card-block">
-                            <h3 class="step-title">Daily run <small>overdue marking, reminders, fees, suspensions, statements</small></h3>
+                            <h3 class="step-title">Daily run <small>overdue marking, reminders, fees, suspensions, statements, plan instalments, invitation expiry, review reminders</small></h3>
                             <p class="hint">Runs every day at {{ serverSettings?.crons?.dailyAt || '07:00' }} on the worker. Run it now to see what it would do — reminders and statement emails go out for real.<span *ngIf="premiumLocked" class="warn-inline"> On the free tier only overdue marking, temporary-limit expiry and credit application run; reminders, fees, suspension and statements need a licence.</span></p>
                             <div class="picker">
                                 <button class="gbtn gbtn-primary" (click)="runDunning()" [disabled]="dunningRunning">{{ dunningRunning ? 'Running…' : 'Run dunning now' }}</button>
@@ -1072,7 +1582,11 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                                 <tr><td class="mono small">GET /business-credit/my/invoices · POST …/invoices/pay-link · GET …/statement · GET …/ledger</td><td>Storefront</td><td>Customer's invoices, card payment, statements</td></tr>
                                 <tr><td class="mono small">POST /business-credit/my/top-up · GET …/settlements</td><td>Storefront</td><td>Card top-up of prepaid funds; payments and funds held</td></tr>
                                 <tr><td class="mono small">POST /business-credit/accounts/:id/deposit · …/withdraw · …/top-up-link · GET …/funds</td><td>Admin</td><td>Prepaid funds (Accounts → Funds)</td></tr>
-                                <tr><td class="mono small">GET /business-credit/accounts · /applications · /invoices · /settlements</td><td>Admin</td><td>This page</td></tr>
+                                <tr><td class="mono small">GET /business-credit/invitations/:token · POST …/my/invitations/accept</td><td>Public / Storefront</td><td>Invitation details for the accept page; accepting opens the account (licence)</td></tr>
+                                <tr><td class="mono small">GET /business-credit/my/members · POST …/members · DELETE …/members/:id</td><td>Storefront</td><td>Account owner manages the team (licence)</td></tr>
+                                <tr><td class="mono small">POST /business-credit/my/invoices/:id/plan/request</td><td>Storefront</td><td>Customer asks for a payment plan (licence)</td></tr>
+                                <tr><td class="mono small">GET /business-credit/my/loyalty · POST …/loyalty/redeem · …/unredeem · GET /business-credit/loyalty/preview</td><td>Storefront</td><td>Loyalty balance, redeem at checkout, earn preview (licence)</td></tr>
+                                <tr><td class="mono small">GET /business-credit/accounts · /applications · /invoices · /settlements · /invitations · /plans · /loyalty/*</td><td>Admin</td><td>This page</td></tr>
                                 <tr><td class="mono small">GET /business-credit/export/invoices.csv · settlements.csv · ledger.csv</td><td>Admin</td><td>CSV exports (licence)</td></tr>
                             </tbody>
                         </table>
@@ -1088,7 +1602,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                             Licence: <strong>{{ meta.licensed ? '✓ active' : (meta.tier === 'trial' ? 'evaluation' : 'free tier') }}</strong>
                             <span *ngIf="!meta.licensed && meta.licenceMessage"> — {{ meta.licenceMessage }}</span>
                         </p>
-                        <p class="hint">Daily run at {{ serverSettings?.crons?.dailyAt || '07:00' }} on the worker: expire temporary limits → mark overdue → reminders → late fees → auto-suspend → apply held credit → statements.</p>
+                        <p class="hint">Daily run at {{ serverSettings?.crons?.dailyAt || '07:00' }} on the worker: expire temporary limits → mark overdue (next plan instalment when a plan is active) → reminders → late fees → auto-suspend → apply held credit → statements → expire invitations → review reminders.</p>
                     </div>
                 </div>
             </vdr-page-block>
@@ -1305,6 +1819,11 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
         .status-dot.on { background: var(--gb-ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--gb-ok) 25%, transparent); }
         .alloc-cell { display: inline-flex; gap: 4px; align-items: center; }
         .alloc-cell .form-input { width: 110px; min-height: 30px; padding: 4px 8px; text-align: right; }
+        a.level-pill { text-decoration: none; cursor: pointer; }
+        a.level-pill:hover { border-color: var(--gb-amber-edge); }
+        .tier-grid { display: grid; grid-template-columns: minmax(120px, 2fr) minmax(100px, 1fr) minmax(80px, 1fr) 36px; gap: 8px; align-items: center; margin-bottom: 6px; }
+        .tier-grid .form-input { min-height: 32px; padding: 4px 8px; }
+        .tier-head { font-size: 11px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; color: var(--gb-muted); }
 
         .subsection-title {
             margin: 20px 0 10px; font-size: 11px; font-weight: 700;
@@ -1394,6 +1913,7 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
     accountSearch = '';
     accountStatus = '';
     accountOverdueOnly = false;
+    accountReviewDueOnly = false;
     accountPage = 1;
     accountPageSize = 25;
     accountsTotal = 0;
@@ -1413,6 +1933,7 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
     pane: Pane = 'summary';
     panes: Array<{ key: Pane; label: string }> = [
         { key: 'summary', label: 'Summary' },
+        { key: 'team', label: 'Team' },
         { key: 'invoices', label: 'Invoices' },
         { key: 'ledger', label: 'Ledger' },
         { key: 'settle', label: 'Record settlement' },
@@ -1447,6 +1968,13 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
     statementLoading = false;
     acctEvents: any[] = [];
     eventsLoading = false;
+    // Review + team (0.3)
+    reviewNote = '';
+    members: any[] = [];
+    membersLoading = false;
+    addMemberOpen = false;
+    memberForm: any = { email: '', role: 'buyer' };
+    memberRoles = MEMBER_ROLES;
 
     // Applications
     applications: any[] = [];
@@ -1466,8 +1994,51 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
     invPage = 1;
     invoicesTotal = 0;
     invoiceStatuses = INVOICE_STATUSES;
-    invAction: { inv: any; kind: 'write_off' | 'void' | 'fee'; note: string; amount: string } | null = null;
+    invAction: { inv: any; kind: InvActionKind; note: string; amount: string; instalments: any; startAt: string; intervalDays: any } | null = null;
     lastPayLink: { invoiceNumber: string; url: string } | null = null;
+    // Payment plans (0.3)
+    invView: 'invoices' | 'plans' = 'invoices';
+    plans: any[] = [];
+    plansLoading = false;
+    planStatus = 'active';
+    planStatuses = PLAN_STATUSES;
+    expandedPlanId: number | string | null = null;
+    /** invoiceId → active plan, from `GET plans?status=active`, so invoice rows can show a badge even when the row itself carries no `plan`. */
+    plansByInvoice: Record<string, any> = {};
+    activePlansCount: number | null = null;
+    planView: { inv: any; plan: any } | null = null;
+    planViewLoading = false;
+    planCancelNote = '';
+
+    // Invitations (0.3)
+    invitations: any[] = [];
+    invitationsLoading = false;
+    invitationStatus = 'pending';
+    invitationStatuses = INVITATION_STATUSES;
+    inviteOpen = false;
+    inviteForm: any = this.blankInviteForm();
+    lastInviteLink: { email: string; url: string } | null = null;
+    pendingInvitationsCount: number | null = null;
+
+    // Loyalty (0.3)
+    loyaltyCfg: any = null;
+    loyaltyCfgLoading = false;
+    loyaltyCfgSaving = false;
+    loyaltyCfgError = '';
+    loyaltyStats: any = null;
+    loyaltyStatsLoading = false;
+    loyaltyMembers: any[] = [];
+    loyaltyMembersLoading = false;
+    loyaltySearch = '';
+    loyaltyPage = 1;
+    loyaltyTotal = 0;
+    loyaltyDetail: any = null;
+    loyaltyDetailLoading = false;
+    loyaltyTx: any[] = [];
+    loyaltyTxLoading = false;
+    loyaltyTxPage = 1;
+    loyaltyTxTotal = 0;
+    adjustForm: any = { points: '', note: '' };
 
     // Settlements
     settlements: any[] = [];
@@ -1484,6 +2055,8 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
     cfgSaving = false;
     cfgError = '';
     cfgDefaultLimit = '';
+    cfgAutoApproveMaxLimit = '';
+    cfgAutoApproveMinSpend = '';
     reminderScheduleText = '';
     settingsChannelId: number | string | null = null;
     emailKinds = EMAIL_KINDS;
@@ -1531,7 +2104,21 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
         this.loadServerSettings();
         this.loadDashboard();
         this.loadPendingCount();
+        this.loadOverviewExtras();
         this.loadTab(this.tab);
+    }
+
+    goReviewsDue() {
+        this.accountReviewDueOnly = true;
+        this.accountStatus = '';
+        this.selectedId = null;
+        this.go('accounts');
+    }
+
+    goPlans() {
+        this.invView = 'plans';
+        this.planStatus = 'active';
+        this.go('invoices');
     }
 
     go(tab: Tab) {
@@ -1555,9 +2142,27 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
     private loadTab(tab: Tab) {
         if (tab === 'accounts') { if (this.selectedId) this.loadDetail(); else this.loadAccounts(false); }
         else if (tab === 'applications') this.loadApplications();
-        else if (tab === 'invoices') this.loadInvoices(false);
+        else if (tab === 'invoices') { if (this.invView === 'plans') this.loadPlans(); else this.loadInvoices(false); }
+        else if (tab === 'invitations') this.loadInvitations();
         else if (tab === 'settlements') this.loadSettlements(false);
+        else if (tab === 'loyalty') this.loadLoyalty();
         else if (tab === 'settings') { this.loadConfig(); }
+        // The config also feeds hints elsewhere (review months, invitation days, self-service flags).
+        if (!this.cfg && !this.cfgLoading && tab !== 'settings') this.loadConfig();
+    }
+
+    /**
+     * Counts for the Overview KPIs that the dashboard may not carry yet
+     * (pending invitations, active plans, loyalty stats). Each is optional:
+     * a 402/404 leaves the tile hidden rather than raising a toast.
+     */
+    private loadOverviewExtras() {
+        this.http.get<any>(`${API}/invitations`, { params: this.chanParams({ status: 'pending' }) }).subscribe({
+            next: r => { this.pendingInvitationsCount = this.asList<any>(r, 'items', 'invitations', 'rows').length; this.cdr.markForCheck(); },
+            error: () => { this.pendingInvitationsCount = null; },
+        });
+        this.loadActivePlans();
+        this.loadLoyaltyStats(true);
     }
 
     /** Query params shared by the list endpoints; the channel filter only when one is chosen. */
@@ -1626,6 +2231,7 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
         this.accountsLoading = true;
         const params = this.chanParams({
             status: this.accountStatus, search: this.accountSearch.trim(), overdueOnly: this.accountOverdueOnly ? '1' : '',
+            reviewDue: this.accountReviewDueOnly ? '1' : '',
             page: this.accountPage, pageSize: this.accountPageSize,
         });
         this.http.get<any>(`${API}/accounts`, { params }).subscribe({
@@ -1701,8 +2307,18 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
         this.limitForm = { newLimit: '', kind: 'permanent', expiresAt: '', reason: '' };
         this.invAction = null;
         this.lastPayLink = null;
+        this.planView = null;
+        this.reviewNote = '';
+        this.members = [];
+        this.addMemberOpen = false;
+        this.memberForm = { email: '', role: 'buyer' };
         if (this.tab !== 'accounts') this.tab = 'accounts';
         this.loadDetail();
+    }
+
+    /** The list, filtered client-side for "review due" in case the server ignores the `reviewDue` query param. */
+    visibleAccounts(): any[] {
+        return this.accountReviewDueOnly ? this.accounts.filter(a => !!a.reviewDue) : this.accounts;
     }
 
     closeDetail() {
@@ -1714,7 +2330,8 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
 
     setPane(p: Pane) {
         this.pane = p;
-        if (p === 'invoices' && !this.acctInvoices.length) this.loadAcctInvoices();
+        if (p === 'team') this.loadMembers();
+        else if (p === 'invoices' && !this.acctInvoices.length) this.loadAcctInvoices();
         else if (p === 'ledger' && !this.ledger.length) this.loadLedger();
         else if (p === 'settle') this.loadAcctInvoices();
         else if (p === 'funds') this.loadFunds();
@@ -1799,8 +2416,93 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
         if (this.selectedId == null) return;
         this.acctInvoicesLoading = true;
         this.http.get<any>(`${API}/invoices`, { params: { accountId: String(this.selectedId), page: '1', pageSize: '200' } }).subscribe({
-            next: r => { this.acctInvoices = this.asList<any>(r, 'items', 'invoices', 'rows'); this.acctInvoicesLoading = false; this.cdr.markForCheck(); },
+            next: r => { this.acctInvoices = this.asList<any>(r, 'items', 'invoices', 'rows'); this.acctInvoicesLoading = false; this.cdr.markForCheck(); this.loadActivePlans(); },
             error: e => { this.acctInvoicesLoading = false; this.notification.error(this.errMsg(e, 'Could not load invoices')); this.cdr.markForCheck(); },
+        });
+    }
+
+    // ── Periodic review (0.3) ────────────────────────────────────────
+
+    reviewText(): string {
+        const a = this.acct();
+        if (!a) return '';
+        const at = a.reviewAt ? new Date(a.reviewAt) : null;
+        const when = at && !isNaN(at.getTime()) ? at.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : null;
+        let s = !when ? 'No review is scheduled yet — marking the account reviewed schedules the next one.'
+            : (a.reviewDue || at!.getTime() <= Date.now()) ? `Review was due on ${when}. Check the limit, terms and trading history, then mark it reviewed.`
+            : `Next review on ${when}.`;
+        if (a.reviewNote) s += ` Last note: “${a.reviewNote}”`;
+        return s;
+    }
+
+    markReviewed() {
+        if (this.selectedId == null) return;
+        this.post(`${API}/accounts/${this.selectedId}/review`, { note: this.reviewNote || null }, 'account:review', 'Account marked as reviewed', () => {
+            this.reviewNote = '';
+            this.loadDetail();
+            this.loadDashboard();
+        });
+    }
+
+    // ── Team members (0.3) ───────────────────────────────────────────
+
+    loadMembers() {
+        if (this.selectedId == null) return;
+        this.membersLoading = true;
+        this.http.get<any>(`${API}/accounts/${this.selectedId}/members`).subscribe({
+            next: r => { this.members = this.asList<any>(r, 'items', 'members', 'rows'); this.membersLoading = false; this.cdr.markForCheck(); },
+            error: e => { this.membersLoading = false; this.notification.error(this.errMsg(e, 'Could not load the team')); this.cdr.markForCheck(); },
+        });
+    }
+
+    memberName(m: any): string {
+        if (!m) return '';
+        const c = m.customer || {};
+        return m.customerName || m.name || [m.firstName || c.firstName, m.lastName || c.lastName].filter(Boolean).join(' ') || '';
+    }
+
+    memberEmail(m: any): string {
+        if (!m) return '';
+        return m.emailAddress || m.email || m.customerEmail || m.customer?.emailAddress || '';
+    }
+
+    submitMember() {
+        if (this.selectedId == null) return;
+        const email = (this.memberForm.email || '').trim();
+        if (!email) return;
+        this.post(`${API}/accounts/${this.selectedId}/members`, { email, role: this.memberForm.role || 'buyer' }, 'member:add', `${email} added to the team`, () => {
+            this.memberForm = { email: '', role: 'buyer' };
+            this.addMemberOpen = false;
+            this.loadMembers();
+        }, e => this.memberError(e, email));
+    }
+
+    private memberError(e: any, email: string): boolean {
+        const code = e?.error?.error;
+        if (e?.status === 404 && code === 'no_customer') { this.notification.error(`No customer with the email ${email} exists in this channel — ask them to register on the storefront first.`); return true; }
+        if (e?.status === 409 && code === 'already_member') { this.notification.error(`${email} is already on this team.`); return true; }
+        if (e?.status === 409 && code === 'owns_account') { this.notification.error(`${email} owns their own credit account in this channel and cannot join another.`); return true; }
+        return false;
+    }
+
+    changeRole(m: any, role: string) {
+        if (this.selectedId == null || !m || !role || role === m.role) return;
+        const previous = m.role;
+        m.role = role;
+        this.post(`${API}/accounts/${this.selectedId}/members/${m.id}`, { role }, 'member:' + m.id, `${this.memberName(m) || this.memberEmail(m)} is now a ${role}`, () => this.loadMembers(), () => { m.role = previous; return false; });
+    }
+
+    removeMember(m: any) {
+        if (this.selectedId == null || !m || this.busyKey) return;
+        const who = this.memberName(m) || this.memberEmail(m) || 'this member';
+        this.confirm('Remove from the team?', `${who} will no longer be able to use this credit account. Their own customer record is untouched.`, 'Remove', 'danger').then(ok => {
+            if (!ok) return;
+            this.busyKey = 'member:' + m.id;
+            this.cdr.markForCheck();
+            this.http.delete<any>(`${API}/accounts/${this.selectedId}/members/${m.id}`).subscribe({
+                next: () => { this.busyKey = ''; this.notification.success(`${who} removed`); this.loadMembers(); this.cdr.markForCheck(); },
+                error: e => { this.busyKey = ''; this.notification.error(this.errMsg(e, 'Could not remove the member')); this.cdr.markForCheck(); },
+            });
         });
     }
 
@@ -2051,13 +2753,14 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
         this.invoicesLoading = true;
         const params = this.chanParams({ status: this.invStatus, overdueOnly: this.invOverdueOnly ? '1' : '', page: this.invPage, pageSize: 50 });
         this.http.get<any>(`${API}/invoices`, { params }).subscribe({
-            next: r => { this.invoices = this.asList<any>(r, 'items', 'invoices', 'rows'); this.invoicesTotal = this.num(r?.total ?? r?.totalItems); this.invoicesLoading = false; this.cdr.markForCheck(); },
+            next: r => { this.invoices = this.asList<any>(r, 'items', 'invoices', 'rows'); this.invoicesTotal = this.num(r?.total ?? r?.totalItems); this.invoicesLoading = false; this.cdr.markForCheck(); this.loadActivePlans(); },
             error: e => { this.invoicesLoading = false; this.notification.error(this.errMsg(e, 'Could not load invoices')); this.cdr.markForCheck(); },
         });
     }
 
-    startInvAction(inv: any, kind: 'write_off' | 'void' | 'fee') {
-        this.invAction = { inv, kind, note: '', amount: '' };
+    startInvAction(inv: any, kind: InvActionKind) {
+        this.planView = null;
+        this.invAction = { inv, kind, note: '', amount: '', instalments: 3, startAt: this.isoDay(new Date(Date.now() + 30 * 86_400_000)), intervalDays: 30 };
         this.cdr.markForCheck();
     }
 
@@ -2066,6 +2769,7 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
     submitInvAction() {
         const act = this.invAction;
         if (!act) return;
+        if (act.kind === 'plan') { this.submitPlan(); return; }
         const inv = act.inv;
         const cur = inv.currencyCode;
         const path = act.kind === 'write_off' ? 'write-off' : act.kind;
@@ -2103,9 +2807,418 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
     }
 
     private afterInvoiceChange() {
-        if (this.tab === 'invoices') this.loadInvoices(false);
+        if (this.tab === 'invoices') { if (this.invView === 'plans') this.loadPlans(); else this.loadInvoices(false); }
         if (this.selectedId != null) { this.acctInvoices = []; this.ledger = []; this.loadDetail(); if (this.pane === 'invoices' || this.pane === 'settle') this.loadAcctInvoices(); }
         this.loadDashboard();
+        this.loadActivePlans();
+    }
+
+    // ── Payment plans (0.3) ──────────────────────────────────────────
+
+    setInvView(v: 'invoices' | 'plans') {
+        this.invView = v;
+        this.invAction = null;
+        this.planView = null;
+        if (v === 'plans') this.loadPlans(); else this.loadInvoices(false);
+        this.cdr.markForCheck();
+    }
+
+    loadPlans() {
+        this.plansLoading = true;
+        this.http.get<any>(`${API}/plans`, { params: this.chanParams({ status: this.planStatus }) }).subscribe({
+            next: r => { this.plans = this.asList<any>(r, 'items', 'plans', 'rows').map(p => this.normalisePlan(p)); this.plansLoading = false; this.cdr.markForCheck(); },
+            error: e => { this.plansLoading = false; this.notification.error(this.errMsg(e, 'Could not load payment plans')); this.cdr.markForCheck(); },
+        });
+    }
+
+    /** Active plans indexed by invoice — feeds the badge in every invoice table and the Overview KPI. Silent on failure. */
+    private loadActivePlans() {
+        this.http.get<any>(`${API}/plans`, { params: this.chanParams({ status: 'active' }) }).subscribe({
+            next: r => {
+                const list = this.asList<any>(r, 'items', 'plans', 'rows').map(p => this.normalisePlan(p));
+                const map: Record<string, any> = {};
+                for (const p of list) if (p && p.invoiceId != null) map[String(p.invoiceId)] = p;
+                this.plansByInvoice = map;
+                this.activePlansCount = list.length;
+                this.cdr.markForCheck();
+            },
+            error: () => { this.activePlansCount = null; },
+        });
+    }
+
+    private normalisePlan(p: any): any {
+        if (!p || typeof p !== 'object') return null;
+        let inst: any = p.instalments;
+        if (typeof inst === 'string') { try { inst = JSON.parse(inst); } catch { inst = []; } }
+        if (!Array.isArray(inst)) inst = [];
+        return { ...p, instalments: inst.map((i: any, idx: number) => ({ ...i, n: i?.n ?? idx + 1, status: i?.status || 'due' })) };
+    }
+
+    /** The invoice's active plan: the row's own `plan` when active, else the map from `GET plans?status=active`. */
+    planOf(inv: any): any {
+        if (!inv) return null;
+        const own = inv.plan ? this.normalisePlan(inv.plan) : null;
+        if (own && own.status === 'active') return own;
+        return this.plansByInvoice[String(inv.id)] || null;
+    }
+
+    planPaidCount(p: any): number { return (p?.instalments || []).filter((i: any) => i.status === 'paid').length; }
+    planOverdueCount(p: any): number { return (p?.instalments || []).filter((i: any) => i.status === 'overdue').length; }
+    planLabel(p: any): string { return `Plan ${this.planPaidCount(p)}/${(p?.instalments || []).length}`; }
+    planClass(p: any): string { return this.planOverdueCount(p) > 0 ? 'lvl-bad' : 'lvl-info'; }
+
+    planNextDue(p: any): string | null {
+        const next = (p?.instalments || []).find((i: any) => i.status !== 'paid');
+        return next?.dueAt || null;
+    }
+
+    planRemainingMinor(p: any): number {
+        let total = 0;
+        for (const i of p?.instalments || []) total += Math.max(0, this.num(i.amountMinor) - this.num(i.paidMinor));
+        return total;
+    }
+
+    /** Client-side preview of the equal split the server will make (last instalment takes the rounding). */
+    planPreview(): Array<{ n: number; dueAt: string; amountMinor: number }> {
+        const act = this.invAction;
+        if (!act || act.kind !== 'plan') return [];
+        const count = Math.floor(this.num(act.instalments));
+        if (count < 1 || count > 60) return [];
+        const balance = this.balanceOf(act.inv);
+        const start = act.startAt ? new Date(act.startAt + 'T12:00:00') : new Date();
+        const interval = Math.max(1, this.num(act.intervalDays) || 30);
+        const each = Math.floor(balance / count);
+        const rows: Array<{ n: number; dueAt: string; amountMinor: number }> = [];
+        for (let i = 0; i < count; i++) {
+            rows.push({ n: i + 1, dueAt: new Date(start.getTime() + i * interval * 86_400_000).toISOString(), amountMinor: i === count - 1 ? balance - each * (count - 1) : each });
+        }
+        return rows;
+    }
+
+    submitPlan() {
+        const act = this.invAction;
+        if (!act || act.kind !== 'plan') return;
+        const inv = act.inv;
+        const count = Math.floor(this.num(act.instalments));
+        if (count < 1) return;
+        const body: any = { instalments: count, intervalDays: Math.max(1, this.num(act.intervalDays) || 30), note: act.note || null };
+        if (act.startAt) body.startAt = new Date(act.startAt + 'T12:00:00').toISOString();
+        this.confirm(`Create a ${count}-instalment plan for ${inv.invoiceNumber}?`, `${this.fmt(this.balanceOf(inv), inv.currencyCode)} is split across ${count} instalment${count === 1 ? '' : 's'} every ${body.intervalDays} days. The customer is emailed the schedule.`, 'Create plan', 'primary').then(ok => {
+            if (!ok) return;
+            this.post(`${API}/invoices/${inv.id}/plan`, body, 'invoice:' + inv.id, 'Payment plan created', r => {
+                this.invAction = null;
+                const plan = this.normalisePlan(r?.plan || r);
+                if (plan && plan.instalments.length) this.planView = { inv, plan };
+                this.afterInvoiceChange();
+            });
+        });
+    }
+
+    viewPlan(inv: any) {
+        if (!inv) return;
+        this.invAction = null;
+        this.planCancelNote = '';
+        this.planView = { inv, plan: this.planOf(inv) };
+        this.planViewLoading = true;
+        this.cdr.markForCheck();
+        this.http.get<any>(`${API}/invoices/${inv.id}/plan`).subscribe({
+            next: r => {
+                this.planViewLoading = false;
+                const plan = this.normalisePlan(r?.plan || (r && r.instalments ? r : null));
+                if (this.planView && this.planView.inv === inv) this.planView = { inv, plan: plan || this.planView.plan };
+                this.cdr.markForCheck();
+            },
+            error: e => { this.planViewLoading = false; if (e?.status !== 404) this.notification.error(this.errMsg(e, 'Could not load the plan')); this.cdr.markForCheck(); },
+        });
+    }
+
+    cancelPlan(plan: any, inv?: any) {
+        if (!plan || this.busyKey) return;
+        const invoiceId = inv?.id ?? plan.invoiceId;
+        const label = inv?.invoiceNumber || plan.invoiceNumber || ('invoice #' + invoiceId);
+        this.confirm('Cancel this payment plan?', `${label} returns to its original due date — if that has passed it becomes overdue again and late fees resume. The instalments already paid stay allocated.`, 'Cancel plan', 'danger').then(ok => {
+            if (!ok) return;
+            this.post(`${API}/invoices/${invoiceId}/plan/cancel`, { note: this.planCancelNote || null }, 'plan:' + plan.id, 'Payment plan cancelled', () => {
+                this.planCancelNote = '';
+                if (this.planView && String(this.planView.inv?.id) === String(invoiceId)) this.planView = null;
+                this.afterInvoiceChange();
+            });
+        });
+    }
+
+    // ── Invitations (0.3) ────────────────────────────────────────────
+
+    setInvitationStatus(s: string) { this.invitationStatus = s; this.loadInvitations(); }
+
+    loadInvitations() {
+        this.invitationsLoading = true;
+        this.http.get<any>(`${API}/invitations`, { params: this.chanParams({ status: this.invitationStatus }) }).subscribe({
+            next: r => {
+                this.invitations = this.asList<any>(r, 'items', 'invitations', 'rows');
+                if (this.invitationStatus === 'pending') this.pendingInvitationsCount = this.invitations.length;
+                this.invitationsLoading = false; this.cdr.markForCheck();
+            },
+            error: e => { this.invitationsLoading = false; this.notification.error(this.errMsg(e, 'Could not load invitations')); this.cdr.markForCheck(); },
+        });
+    }
+
+    submitInvite() {
+        const email = (this.inviteForm.email || '').trim();
+        if (!email || this.inviteForm.creditLimit === '') return;
+        const body: any = {
+            email, companyName: this.inviteForm.companyName || null, creditLimitMinor: this.toMinor(this.inviteForm.creditLimit),
+            termsDays: this.num(this.inviteForm.termsDays) || this.num(this.cfg?.defaultTermsDays) || 30, message: this.inviteForm.message || null,
+        };
+        const ch = this.channelId ?? this.settingsChannelId;
+        if (ch != null) body.channelId = ch;
+        this.post(`${API}/invitations`, body, 'invitation:create', `Invitation sent to ${email}`, r => {
+            const inv = r?.invitation || r || {};
+            this.lastInviteLink = { email, url: r?.acceptUrl || inv.acceptUrl || this.inviteLink(inv) };
+            this.inviteForm = this.blankInviteForm();
+            this.inviteOpen = false;
+            this.invitationStatus = 'pending';
+            this.loadInvitations();
+        });
+    }
+
+    resendInvitation(i: any) {
+        if (!i) return;
+        this.post(`${API}/invitations/${i.id}/resend`, {}, 'invitation:' + i.id, `Invitation re-sent to ${i.email}`, () => this.loadInvitations());
+    }
+
+    revokeInvitation(i: any) {
+        if (!i || this.busyKey) return;
+        this.confirm('Revoke this invitation?', `The link sent to ${i.email} stops working immediately. You can send a new invitation later.`, 'Revoke', 'danger').then(ok => {
+            if (!ok) return;
+            this.post(`${API}/invitations/${i.id}/revoke`, {}, 'invitation:' + i.id, 'Invitation revoked', () => this.loadInvitations());
+        });
+    }
+
+    /** The accept URL: as returned by the server, else rebuilt from the storefront URL and token when the list carries the token. */
+    inviteLink(i: any): string {
+        if (!i) return '';
+        if (i.acceptUrl) return i.acceptUrl;
+        const base = (this.cfg?.storefrontBaseUrl || this.serverSettings?.storefrontBaseUrl || '').replace(/\/+$/, '');
+        return base && i.token ? `${base}/account/credit/accept?token=${encodeURIComponent(i.token)}` : '';
+    }
+
+    invitationExpired(i: any): boolean {
+        if (!i) return false;
+        if (i.status === 'expired') return true;
+        return i.status === 'pending' && !!i.expiresAt && new Date(i.expiresAt).getTime() < Date.now();
+    }
+
+    invitationStatusLabel(i: any): string {
+        if (this.invitationExpired(i)) return 'expired';
+        return i?.status || '—';
+    }
+
+    invitationClass(i: any): string {
+        if (this.invitationExpired(i)) return 'lvl-warn';
+        return this.statusClass(i?.status);
+    }
+
+    // ── Loyalty (0.3) ────────────────────────────────────────────────
+
+    /** Loyalty is configured per channel: the settings picker's channel, else the list filter's. */
+    private loyaltyParams(extra: Record<string, any> = {}): Record<string, string> {
+        const p: Record<string, string> = {};
+        const ch = this.settingsChannelId ?? this.channelId;
+        if (ch != null) p.channelId = String(ch);
+        for (const k of Object.keys(extra)) {
+            const v = extra[k];
+            if (v !== undefined && v !== null && v !== '' && v !== false) p[k] = String(v);
+        }
+        return p;
+    }
+
+    loadLoyalty() {
+        this.loadLoyaltyConfig();
+        this.loadLoyaltyStats(false);
+        this.loadLoyaltyMembers(true);
+        if (this.loyaltyDetail) this.openLoyaltyAccount(this.loyaltyDetail);
+    }
+
+    loadLoyaltyConfig() {
+        this.loyaltyCfgLoading = true;
+        this.loyaltyCfgError = '';
+        this.http.get<any>(`${API}/loyalty/config`, { params: this.loyaltyParams() }).subscribe({
+            next: c => {
+                const cfg = c?.config || c || {};
+                let tiers: any = cfg.tiers;
+                if (typeof tiers === 'string') { try { tiers = JSON.parse(tiers); } catch { tiers = []; } }
+                if (!Array.isArray(tiers)) tiers = [];
+                this.loyaltyCfg = {
+                    ...cfg,
+                    enabled: !!this.num(cfg.enabled),
+                    earnOnAccountOrders: cfg.earnOnAccountOrders == null ? true : !!this.num(cfg.earnOnAccountOrders),
+                    programmeName: cfg.programmeName || 'Reward points',
+                    earnPointsPer100Minor: cfg.earnPointsPer100Minor == null ? 1 : Number(cfg.earnPointsPer100Minor),
+                    redeemValueMinorPerPoint: cfg.redeemValueMinorPerPoint == null ? 1 : Number(cfg.redeemValueMinorPerPoint),
+                    minRedeemPoints: cfg.minRedeemPoints == null ? 100 : this.num(cfg.minRedeemPoints),
+                    maxRedeemPercent: cfg.maxRedeemPercent == null ? 50 : this.num(cfg.maxRedeemPercent),
+                    expiryMonths: cfg.expiryMonths == null ? null : this.num(cfg.expiryMonths),
+                    signupBonusPoints: this.num(cfg.signupBonusPoints),
+                    tiers: tiers.map((t: any) => ({ name: t?.name || '', minLifetimePoints: this.num(t?.minLifetimePoints), multiplier: t?.multiplier == null ? 1 : Number(t.multiplier) })),
+                };
+                this.loyaltyCfgLoading = false;
+                this.cdr.markForCheck();
+            },
+            error: e => { this.loyaltyCfgLoading = false; this.loyaltyCfg = null; this.loyaltyCfgError = this.errMsg(e, 'Could not load the programme settings'); this.cdr.markForCheck(); },
+        });
+    }
+
+    addTier() {
+        if (!this.loyaltyCfg) return;
+        const last = this.loyaltyCfg.tiers[this.loyaltyCfg.tiers.length - 1];
+        this.loyaltyCfg.tiers.push({ name: '', minLifetimePoints: last ? this.num(last.minLifetimePoints) * 2 || 1000 : 0, multiplier: last ? Number(last.multiplier) + 0.25 : 1 });
+        this.cdr.markForCheck();
+    }
+
+    removeTier(i: number) {
+        if (!this.loyaltyCfg) return;
+        this.loyaltyCfg.tiers.splice(i, 1);
+        this.cdr.markForCheck();
+    }
+
+    saveLoyaltyConfig() {
+        const c = this.loyaltyCfg;
+        if (!c) return;
+        const tiers = (c.tiers || [])
+            .filter((t: any) => (t.name || '').trim())
+            .map((t: any) => ({ name: t.name.trim(), minLifetimePoints: Math.max(0, this.num(t.minLifetimePoints)), multiplier: Math.max(0, Number(t.multiplier) || 1) }))
+            .sort((a: any, b: any) => a.minLifetimePoints - b.minLifetimePoints);
+        const body: any = {
+            enabled: !!c.enabled, programmeName: (c.programmeName || 'Reward points').trim(),
+            earnPointsPer100Minor: Math.max(0, Number(c.earnPointsPer100Minor) || 0), redeemValueMinorPerPoint: Math.max(0, Number(c.redeemValueMinorPerPoint) || 0),
+            minRedeemPoints: Math.max(0, this.num(c.minRedeemPoints)), maxRedeemPercent: Math.min(100, Math.max(0, this.num(c.maxRedeemPercent))),
+            expiryMonths: c.expiryMonths === '' || c.expiryMonths == null ? null : Math.max(1, this.num(c.expiryMonths)),
+            signupBonusPoints: Math.max(0, this.num(c.signupBonusPoints)), earnOnAccountOrders: !!c.earnOnAccountOrders, tiers,
+        };
+        const ch = this.settingsChannelId ?? this.channelId;
+        if (ch != null) body.channelId = ch;
+        this.loyaltyCfgSaving = true;
+        this.cdr.markForCheck();
+        this.http.post<any>(`${API}/loyalty/config`, body, { params: this.loyaltyParams() }).subscribe({
+            next: () => { this.loyaltyCfgSaving = false; this.notification.success('Programme saved'); this.loadLoyaltyConfig(); this.loadLoyaltyStats(false); this.cdr.markForCheck(); },
+            error: e => { this.loyaltyCfgSaving = false; this.notification.error(this.errMsg(e, 'Could not save the programme')); this.cdr.markForCheck(); },
+        });
+    }
+
+    /** `quiet` = Overview use: no toast when the endpoint is missing or locked. */
+    loadLoyaltyStats(quiet: boolean) {
+        this.loyaltyStatsLoading = true;
+        this.http.get<any>(`${API}/loyalty/stats`, { params: this.loyaltyParams() }).subscribe({
+            next: s => { this.loyaltyStats = s?.stats || s || null; this.loyaltyStatsLoading = false; this.cdr.markForCheck(); },
+            error: e => { this.loyaltyStatsLoading = false; if (!quiet) this.notification.error(this.errMsg(e, 'Could not load loyalty statistics')); this.cdr.markForCheck(); },
+        });
+    }
+
+    statNum(key: string): number {
+        const s = this.loyaltyStats;
+        if (!s) return 0;
+        const aliases: Record<string, string[]> = {
+            members: ['members', 'memberCount', 'accounts', 'accountCount'],
+            pointsOutstanding: ['pointsOutstanding', 'outstandingPoints', 'balancePoints', 'totalBalancePoints'],
+            valueOutstandingMinor: ['valueOutstandingMinor', 'outstandingValueMinor', 'balanceValueMinor'],
+            earnedLast30: ['earnedLast30Days', 'earnedLast30', 'earned30d', 'pointsEarnedLast30Days', 'last30.earned', 'last30Days.earned'],
+            redeemedLast30: ['redeemedLast30Days', 'redeemedLast30', 'redeemed30d', 'pointsRedeemedLast30Days', 'last30.redeemed', 'last30Days.redeemed'],
+        };
+        for (const path of aliases[key] || [key]) {
+            const v = this.dig(s, path);
+            if (typeof v === 'number') return v;
+            if (typeof v === 'string' && v !== '' && !isNaN(Number(v))) return Number(v);
+        }
+        return 0;
+    }
+
+    pointsOutstanding(): number { return this.hasKpi('pointsOutstanding') ? this.kpiNum('pointsOutstanding') : this.statNum('pointsOutstanding'); }
+
+    /** Points → minor units at the configured redemption value (the summary's own figure wins when present). */
+    pointsValueMinor(points: any): number {
+        const rate = this.loyaltyCfg ? Number(this.loyaltyCfg.redeemValueMinorPerPoint) : (this.loyaltyDetail?.redeem?.valueMinorPerPoint ?? 1);
+        return Math.floor(this.num(points) * (isNaN(rate) ? 1 : rate));
+    }
+
+    examplePoints(): number { return Math.max(1, this.num(this.loyaltyCfg?.minRedeemPoints) || 100); }
+
+    loadLoyaltyMembers(resetPage: boolean) {
+        if (resetPage) this.loyaltyPage = 1;
+        this.loyaltyMembersLoading = true;
+        this.http.get<any>(`${API}/loyalty/accounts`, { params: this.loyaltyParams({ search: this.loyaltySearch.trim(), page: this.loyaltyPage, pageSize: 25 }) }).subscribe({
+            next: r => { this.loyaltyMembers = this.asList<any>(r, 'items', 'accounts', 'rows'); this.loyaltyTotal = this.num(r?.total ?? r?.totalItems); this.loyaltyMembersLoading = false; this.cdr.markForCheck(); },
+            error: e => { this.loyaltyMembersLoading = false; this.notification.error(this.errMsg(e, 'Could not load loyalty members')); this.cdr.markForCheck(); },
+        });
+    }
+
+    openLoyaltyAccount(row: any) {
+        if (!row || row.customerId == null) return;
+        const wasSame = this.loyaltyDetail && String(this.loyaltyDetail.customerId) === String(row.customerId);
+        this.loyaltyDetail = wasSame ? this.loyaltyDetail : { ...row };
+        if (!wasSame) { this.loyaltyTx = []; this.loyaltyTxPage = 1; this.loyaltyTxTotal = 0; this.adjustForm = { points: '', note: '' }; }
+        this.loyaltyDetailLoading = true;
+        this.cdr.markForCheck();
+        this.http.get<any>(`${API}/loyalty/accounts/${row.customerId}`, { params: this.loyaltyParams() }).subscribe({
+            next: r => {
+                const s = r?.summary || r?.account || r || {};
+                this.loyaltyDetail = { ...row, ...this.loyaltyDetail, ...s, customerId: row.customerId };
+                this.loyaltyDetailLoading = false;
+                this.cdr.markForCheck();
+            },
+            error: e => { this.loyaltyDetailLoading = false; this.notification.error(this.errMsg(e, 'Could not load the loyalty account')); this.cdr.markForCheck(); },
+        });
+        this.loadLoyaltyTx();
+    }
+
+    closeLoyaltyAccount() {
+        this.loyaltyDetail = null;
+        this.loyaltyTx = [];
+        this.loadLoyaltyMembers(false);
+        this.cdr.markForCheck();
+    }
+
+    loadLoyaltyTx() {
+        const d = this.loyaltyDetail;
+        if (!d || d.customerId == null) return;
+        this.loyaltyTxLoading = true;
+        this.http.get<any>(`${API}/loyalty/transactions`, { params: this.loyaltyParams({ customerId: d.customerId, page: this.loyaltyTxPage, pageSize: 25 }) }).subscribe({
+            next: r => { this.loyaltyTx = this.asList<any>(r, 'items', 'transactions', 'rows'); this.loyaltyTxTotal = this.num(r?.total ?? r?.totalItems); this.loyaltyTxLoading = false; this.cdr.markForCheck(); },
+            error: e => { this.loyaltyTxLoading = false; this.notification.error(this.errMsg(e, 'Could not load transactions')); this.cdr.markForCheck(); },
+        });
+    }
+
+    submitAdjust() {
+        const d = this.loyaltyDetail;
+        const points = Math.trunc(this.num(this.adjustForm.points));
+        if (!d || d.customerId == null || !points || !this.adjustForm.note) return;
+        const body: any = { points, note: this.adjustForm.note };
+        const ch = this.settingsChannelId ?? this.channelId;
+        if (ch != null) body.channelId = ch;
+        this.confirm(points > 0 ? `Add ${points} points?` : `Deduct ${Math.abs(points)} points?`, `${this.memberName(d) || this.memberEmail(d) || 'The customer'} will see “${this.adjustForm.note}” on their points history.`, 'Apply', points > 0 ? 'primary' : 'danger').then(ok => {
+            if (!ok) return;
+            this.post(`${API}/loyalty/accounts/${d.customerId}/adjust`, body, 'loyalty:adjust', 'Points adjusted', () => {
+                this.adjustForm = { points: '', note: '' };
+                this.loyaltyTxPage = 1;
+                this.openLoyaltyAccount(d);
+                this.loadLoyaltyStats(true);
+            });
+        });
+    }
+
+    exportLoyaltyCsv() {
+        this.downloadCsv(`${API}/loyalty/export.csv`, this.loyaltyParams(), 'business-credit-loyalty', 'export:loyalty');
+    }
+
+    txLabel(kind: string): string { return LOYALTY_TX_KINDS.find(k => k.key === kind)?.label || kind || '—'; }
+
+    txClass(kind: string): string {
+        switch (kind) {
+            case 'earn': case 'bonus': case 'release': return 'lvl-ok';
+            case 'redeem': return 'lvl-info';
+            case 'adjust': return 'lvl-warn';
+            case 'expire': case 'reversal': return 'lvl-bad';
+            default: return '';
+        }
     }
 
     // ── Settlements ──────────────────────────────────────────────────
@@ -2153,18 +3266,23 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
     // ── CSV export (premium) ─────────────────────────────────────────
 
     exportCsv(kind: 'invoices' | 'settlements' | 'ledger', extra: Record<string, any>) {
-        if (this.busyKey) return;
-        this.busyKey = 'export:' + kind;
-        this.cdr.markForCheck();
         const params = this.chanParams({ ...extra, status: kind === 'invoices' ? this.invStatus : '', method: kind === 'settlements' ? this.setMethod : '' });
-        this.http.get(`${API}/export/${kind}.csv`, { params, responseType: 'text' }).subscribe({
+        this.downloadCsv(`${API}/export/${kind}.csv`, params, `business-credit-${kind}`, 'export:' + kind);
+    }
+
+    /** Fetches a CSV through HttpClient (bearer sessions work) and triggers a browser download. 402 → licence toast. */
+    private downloadCsv(url: string, params: Record<string, string>, baseName: string, busyKey: string) {
+        if (this.busyKey) return;
+        this.busyKey = busyKey;
+        this.cdr.markForCheck();
+        this.http.get(url, { params, responseType: 'text' }).subscribe({
             next: csv => {
                 this.busyKey = '';
-                const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+                const objectUrl = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
                 const a = document.createElement('a');
-                a.href = url; a.download = `business-credit-${kind}-${this.isoDay(new Date())}.csv`;
+                a.href = objectUrl; a.download = `${baseName}-${this.isoDay(new Date())}.csv`;
                 document.body.appendChild(a); a.click(); a.remove();
-                setTimeout(() => URL.revokeObjectURL(url), 10_000);
+                setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000);
                 this.cdr.markForCheck();
             },
             error: e => { this.busyKey = ''; this.notification.error(this.errMsg(e, 'Export failed')); this.cdr.markForCheck(); },
@@ -2191,8 +3309,18 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
                     statementEmails: !!this.num(cfg.statementEmails),
                     autoSuspendAfterDays: cfg.autoSuspendAfterDays == null ? null : this.num(cfg.autoSuspendAfterDays),
                     lateFeePercentMonthly: cfg.lateFeePercentMonthly == null ? null : Number(cfg.lateFeePercentMonthly),
+                    // 0.3: auto-approval, reviews, invitations, self-service
+                    autoApproveEnabled: !!this.num(cfg.autoApproveEnabled),
+                    autoApproveMinOrders: cfg.autoApproveMinOrders == null ? 1 : this.num(cfg.autoApproveMinOrders),
+                    autoApproveRequireCompanyNumber: cfg.autoApproveRequireCompanyNumber == null ? true : !!this.num(cfg.autoApproveRequireCompanyNumber),
+                    reviewEveryMonths: cfg.reviewEveryMonths == null ? 12 : this.num(cfg.reviewEveryMonths),
+                    invitationDays: cfg.invitationDays == null ? 14 : this.num(cfg.invitationDays),
+                    allowCustomerPlanRequests: cfg.allowCustomerPlanRequests == null ? true : !!this.num(cfg.allowCustomerPlanRequests),
+                    allowMemberManagement: cfg.allowMemberManagement == null ? true : !!this.num(cfg.allowMemberManagement),
                 };
                 this.cfgDefaultLimit = this.major(cfg.defaultLimitMinor);
+                this.cfgAutoApproveMaxLimit = this.major(cfg.autoApproveMaxLimitMinor);
+                this.cfgAutoApproveMinSpend = this.major(cfg.autoApproveMinSpendMinor);
                 const sched = Array.isArray(cfg.reminderSchedule) ? cfg.reminderSchedule : this.parseSchedule(String(cfg.reminderSchedule || '')) || [];
                 this.reminderScheduleText = sched.join(', ');
                 this.cfgLoading = false;
@@ -2231,6 +3359,11 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
             allowStorefrontApplications: !!c.allowStorefrontApplications, cardSettlements: !!c.cardSettlements,
             remittanceText: c.remittanceText || null, businessName: c.businessName || null, notifyEmail: c.notifyEmail || null,
             replyTo: c.replyTo || null, storefrontBaseUrl: c.storefrontBaseUrl || null, emailFooter: c.emailFooter || null,
+            autoApproveEnabled: !!c.autoApproveEnabled, autoApproveMaxLimitMinor: this.toMinor(this.cfgAutoApproveMaxLimit),
+            autoApproveMinOrders: Math.max(0, this.num(c.autoApproveMinOrders)), autoApproveMinSpendMinor: this.toMinor(this.cfgAutoApproveMinSpend),
+            autoApproveRequireCompanyNumber: !!c.autoApproveRequireCompanyNumber,
+            reviewEveryMonths: Math.max(1, this.num(c.reviewEveryMonths) || 12), invitationDays: Math.max(1, this.num(c.invitationDays) || 14),
+            allowCustomerPlanRequests: !!c.allowCustomerPlanRequests, allowMemberManagement: !!c.allowMemberManagement,
         };
         if (this.settingsChannelId != null) body.channelId = this.settingsChannelId;
         this.cfgSaving = true;
@@ -2292,7 +3425,8 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
         if (!r || typeof r !== 'object') return [];
         const labels: Record<string, string> = {
             scanned: 'Invoices scanned', markedOverdue: 'Marked overdue', remindersSent: 'Reminders sent', feesApplied: 'Late fees applied',
-            suspended: 'Accounts suspended', tempLimitsExpired: 'Temporary limits expired', statementsSent: 'Statements sent', creditApplied: 'Held credit applied', errors: 'Errors',
+            suspended: 'Accounts suspended', tempLimitsExpired: 'Temporary limits expired', statementsSent: 'Statements sent', creditApplied: 'Held credit applied',
+            invitationsExpired: 'Invitations expired', reviewsDue: 'Review reminders sent', planInstalmentsOverdue: 'Plan instalments overdue', errors: 'Errors',
         };
         return Object.keys(r).map(k => {
             const v = r[k];
@@ -2469,6 +3603,10 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
             accountsActive: ['accountsByStatus.active', 'accounts.active', 'accountsActive'],
             invoicesOverdue: ['overdueInvoiceCount', 'invoicesOverdue', 'overdueInvoices', 'overdueCount', 'invoices.overdue'],
             applicationsPending: ['pendingApplications', 'applicationsPending', 'applications.pending'],
+            reviewsDue: ['reviewsDue', 'accountsReviewDue', 'reviewsDueCount', 'reviewDue'],
+            pendingInvitations: ['pendingInvitations', 'invitationsPending', 'invitations.pending'],
+            activePlans: ['activePlans', 'plansActive', 'plans.active', 'activePlanCount'],
+            pointsOutstanding: ['loyalty.pointsOutstanding', 'pointsOutstanding', 'loyaltyPointsOutstanding'],
         };
         const paths = aliases[key] || (key.startsWith('accounts.') ? ['accountsByStatus.' + key.slice(9), key] : [key]);
         for (const path of paths) {
@@ -2479,7 +3617,27 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
         return 0;
     }
 
+    /** Whether the dashboard carries a figure for the key at all (so optional 0.3 tiles can hide on an older server). */
+    hasKpi(key: string): boolean {
+        const d = this.dashboard;
+        if (!d) return false;
+        const probe: Record<string, string[]> = {
+            reviewsDue: ['reviewsDue', 'accountsReviewDue', 'reviewsDueCount', 'reviewDue'],
+            pendingInvitations: ['pendingInvitations', 'invitationsPending', 'invitations.pending'],
+            activePlans: ['activePlans', 'plansActive', 'plans.active', 'activePlanCount'],
+            pointsOutstanding: ['loyalty.pointsOutstanding', 'pointsOutstanding', 'loyaltyPointsOutstanding'],
+        };
+        for (const path of probe[key] || [key]) {
+            const v = this.dig(d, path);
+            if (typeof v === 'number' || (typeof v === 'string' && v !== '' && !isNaN(Number(v)))) return true;
+        }
+        return false;
+    }
+
     pendingApplications(): number { return this.kpiNum('applicationsPending') || this.pendingCount; }
+    reviewsDueCount(): number { return this.kpiNum('reviewsDue'); }
+    pendingInvitations(): number { return this.hasKpi('pendingInvitations') ? this.kpiNum('pendingInvitations') : (this.pendingInvitationsCount || 0); }
+    activePlans(): number { return this.hasKpi('activePlans') ? this.kpiNum('activePlans') : (this.activePlansCount || 0); }
 
     dashCurrency(): string { return this.dashboard?.currencyCode || this.cfg?.currencyCode || 'GBP'; }
     cfgCurrency(): string { return this.cfg?.currencyCode || this.dashboard?.currencyCode || 'GBP'; }
@@ -2543,10 +3701,10 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
 
     statusClass(s: string): string {
         switch (s) {
-            case 'active': case 'paid': case 'approved': case 'completed': return 'lvl-ok';
+            case 'active': case 'paid': case 'approved': case 'completed': case 'accepted': return 'lvl-ok';
             case 'pending': case 'open': case 'part_paid': return 'lvl-info';
-            case 'suspended': case 'overdue': case 'rejected': case 'failed': return 'lvl-bad';
-            case 'closed': case 'written_off': case 'void': case 'withdrawn': case 'refunded': return 'lvl-warn';
+            case 'suspended': case 'overdue': case 'rejected': case 'failed': case 'defaulted': return 'lvl-bad';
+            case 'closed': case 'written_off': case 'void': case 'withdrawn': case 'refunded': case 'expired': case 'revoked': case 'cancelled': return 'lvl-warn';
             default: return '';
         }
     }
@@ -2633,6 +3791,10 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
 
     private blankDepositForm(): any {
         return { method: 'bank_transfer', amount: '', reference: '', receivedAt: this.isoDay(new Date()), note: '' };
+    }
+
+    private blankInviteForm(): any {
+        return { email: '', companyName: '', creditLimit: '', termsDays: this.num(this.cfg?.defaultTermsDays) || 30, message: '' };
     }
 
     private currentMonth(): string {

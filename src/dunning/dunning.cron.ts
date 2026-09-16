@@ -102,7 +102,8 @@ export class DunningCron implements OnModuleInit, OnModuleDestroy {
             Logger.info(
                 `Dunning (${trigger}): ${r.scanned} unpaid invoice(s) scanned, ${r.markedOverdue} marked overdue, ${r.remindersSent} reminder(s), ` +
                 `${r.feesApplied} fee(s), ${r.suspended} suspended, ${r.tempLimitsExpired} temp limit(s) expired, ${r.statementsSent} statement(s), ` +
-                `${r.creditApplied} credit application(s), ${r.errors} error(s)` +
+                `${r.creditApplied} credit application(s), ${r.invitationsExpired} invitation(s) expired, ${r.reviewsDue} review(s) due, ` +
+                `${r.planInstalmentsOverdue} plan instalment(s) overdue, ${r.errors} error(s)` +
                 (r.premium ? '' : ` — free tier: ${r.skipped.reminders + r.skipped.fees + r.skipped.suspensions + r.skipped.statements} premium action(s) skipped`),
                 loggerCtx,
             );

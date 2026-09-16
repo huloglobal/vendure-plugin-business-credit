@@ -76,8 +76,10 @@ export function noteLocked(feature: string): void {
  *  eligibility, invoices, manual settlements + allocation, ledger, statements
  *  (view). Premium: card pay links (Stripe), reminders + dunning emails,
  *  late fees, auto-suspend, statement emails, CSV exports, credit applications
- *  from the storefront, ops alerts. */
+ *  from the storefront, invitations, auto-approval rules, multi-user accounts
+ *  (members), payment plans, the loyalty points programme. */
 export const PREMIUM_FEATURES = [
     'card_pay_links', 'dunning', 'late_fees', 'auto_suspend', 'statement_emails', 'exports', 'storefront_applications',
+    'invitations', 'auto_approval', 'members', 'payment_plans', 'loyalty',
 ] as const;
 export type PremiumFeature = (typeof PREMIUM_FEATURES)[number];

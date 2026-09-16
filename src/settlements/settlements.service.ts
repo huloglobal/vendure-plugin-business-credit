@@ -2,20 +2,24 @@ import { adapterFor } from '@huloglobal/vendure-licence-sdk';
 import { Injectable, OnModuleInit } from '@nestjs/common';
 import { EventBus, Logger, TransactionalConnection } from '@vendure/core';
 
-import { AccountsService, BusinessCreditEvent, ConfigService } from '../accounts';
-import { INVOICE_STATUSES, InvoiceStatus, LedgerKind, SETTLEMENT_METHODS, SETTLEMENT_STATUSES, SettlementMethod, T, ensureBusinessCreditSchema } from '../schema';
+import { AccountsService, BusinessCreditEvent, ConfigService, PUBLISHED_EVENT_TYPES } from '../accounts';
+import { INVOICE_STATUSES, InvoiceStatus, LedgerKind, PLAN_STATUSES, PlanStatus, SETTLEMENT_METHODS, SETTLEMENT_STATUSES, SettlementMethod, T, ensureBusinessCreditSchema } from '../schema';
 import { getPluginOptions, hasPremium, noteLocked } from '../runtime';
 import { getStripeKeyForChannelId } from '../stripe-key';
 import { StripeSignatureError, verifyStripeSignature } from '../stripe-signature';
 import { daysOverdue } from './aging';
 import { AllocationError, allocateExplicit, allocateOldestFirst, reverseProportionally } from './allocation';
 import {
+    PlanError, applyPaymentToInstalments, buildInstalments, markOverdueInstalments, parseInstalments, planProgress, reversePaymentFromInstalments,
+} from './plans';
+import {
     buildTopUpSessionParams,
     FetchLike, buildCheckoutSessionParams, createCheckoutSession, fromStripeAmount, parseBusinessCreditMetadata, resolveWebhookSecret,
 } from './stripe-checkout';
 import {
-    AllocationInput, ApplyCreditResult, ExportFilters, ExportKind, InvoiceFilters, InvoiceRow, LedgerRow, Paged, PayLinkResult,
-    RecordSettlementInput, RecordSettlementResult, SettlementAllocation, SettlementFilters, SettlementRow, SettlementsError, WebhookOutcome,
+    AllocationInput, ApplyCreditResult, CreatePlanInput, ExportFilters, ExportKind, Instalment, InvoiceFilters, InvoiceRow, LedgerRow, Paged,
+    PayLinkResult, PlanFilters, PlanRow, RecordSettlementInput, RecordSettlementResult, RequestPlanInput, SettlementAllocation, SettlementFilters,
+    SettlementRow, SettlementsError, WebhookOutcome,
 } from './types';
 
 const loggerCtx = 'BusinessCredit:Settlements';
@@ -116,6 +120,24 @@ export function mapLedgerRow(r: any): LedgerRow {
         orderId: r.orderId === null || r.orderId === undefined ? null : num(r.orderId),
         reference: r.reference ?? null, note: r.note ?? null, actorName: r.actorName ?? null,
         createdAt: toIso(r.createdAt) || '',
+    };
+}
+
+export function mapPlanRow(r: any): PlanRow {
+    const instalments = parseInstalments(r.instalments);
+    const progress = planProgress(instalments);
+    return {
+        id: num(r.id), invoiceId: num(r.invoiceId), accountId: num(r.accountId), channelId: num(r.channelId),
+        status: String(r.status) as PlanStatus, instalments,
+        note: r.note ?? null, createdBy: r.createdBy ?? null,
+        createdAt: toIso(r.createdAt) || '', updatedAt: toIso(r.updatedAt) || '',
+        totalMinor: progress.totalMinor, paidMinor: progress.paidMinor, remainingMinor: progress.remainingMinor,
+        nextDueAt: progress.nextDueAt, nextInstalment: progress.nextInstalment, paidCount: progress.paidCount, overdueCount: progress.overdueCount,
+        ...(r.invoiceNumber !== undefined ? { invoiceNumber: r.invoiceNumber ?? null } : {}),
+        ...(r.invoiceCurrency !== undefined ? { currencyCode: r.invoiceCurrency ?? null } : {}),
+        ...(r.invoiceStatus !== undefined ? { invoiceStatus: (r.invoiceStatus ?? null) as InvoiceStatus | null } : {}),
+        ...(r.companyName !== undefined ? { companyName: r.companyName ?? null } : {}),
+        ...(r.emailAddress !== undefined ? { customerEmail: r.emailAddress ?? null } : {}),
     };
 }
 
@@ -239,7 +261,7 @@ export class SettlementsService implements OnModuleInit {
         return { items: (rows || []).map(r => mapInvoiceRow(r, now)), total: num(cnt?.n), page, pageSize };
     }
 
-    async getInvoice(invoiceId: number): Promise<{ invoice: InvoiceRow; ledger: LedgerRow[]; settlements: SettlementRow[] }> {
+    async getInvoice(invoiceId: number): Promise<{ invoice: InvoiceRow; ledger: LedgerRow[]; settlements: SettlementRow[]; plan: PlanRow | null }> {
         const [r] = await this.db.query(
             `SELECT i.*, a.companyName AS companyName, c.firstName AS firstName, c.lastName AS lastName, c.emailAddress AS emailAddress
              FROM ${T.invoice} i LEFT JOIN ${T.account} a ON a.id = i.accountId LEFT JOIN customer c ON c.id = i.customerId WHERE i.id = ?`,
@@ -256,7 +278,8 @@ export class SettlementsService implements OnModuleInit {
             );
             settlements = (rows || []).map(mapSettlementRow);
         }
-        return { invoice, ledger, settlements };
+        const plan = await this.getPlanForInvoice(invoiceId);
+        return { invoice, ledger, settlements, plan };
     }
 
     private settlementSelect(): string {
@@ -350,6 +373,10 @@ export class SettlementsService implements OnModuleInit {
             `UPDATE ${T.invoice} SET paidMinor = ?, status = ?, paidAt = ${status === 'paid' ? 'NOW(3)' : 'NULL'}, updatedAt = NOW(3) WHERE id = ?`,
             [newPaid, status, inv.id],
         );
+        // A planned invoice: move the money through the instalments and let
+        // the plan decide whether the invoice is still overdue.
+        const planned = await this.syncPlanAfterPayment(inv.id, amountMinor, status);
+        if (planned && planned !== status) status = planned;
         return { paid: status === 'paid', status };
     }
 
@@ -359,6 +386,8 @@ export class SettlementsService implements OnModuleInit {
         } catch (e: any) {
             Logger.error(`logEvent(${type}) failed: ${e?.message || e}`, loggerCtx);
         }
+        // `logEvent` already publishes the types listed in PUBLISHED_EVENT_TYPES — do not send those twice.
+        if (PUBLISHED_EVENT_TYPES.has(type)) return;
         try {
             await this.eventBus.publish(new BusinessCreditEvent(type, channelId, accountId, payload, actor));
         } catch (e: any) {
@@ -518,6 +547,7 @@ export class SettlementsService implements OnModuleInit {
             `UPDATE ${T.invoice} SET status = 'written_off', notes = ?, updatedAt = NOW(3) WHERE id = ?`,
             [[inv.notes, note ? `Written off: ${note}` : 'Written off'].filter(Boolean).join('\n'), inv.id],
         );
+        await this.closeActivePlan(inv.id, 'cancelled', `Invoice ${inv.invoiceNumber} written off`, actor);
         await this.publish('invoice.written_off', account.channelId, inv.accountId, {
             invoiceId: inv.id, invoiceNumber: inv.invoiceNumber, amountMinor: balance, settlementId, note: note ?? null,
         }, actor);
@@ -540,6 +570,7 @@ export class SettlementsService implements OnModuleInit {
             `UPDATE ${T.invoice} SET status = 'void', payLinkRef = NULL, notes = ?, updatedAt = NOW(3) WHERE id = ?`,
             [[inv.notes, note ? `Voided: ${note}` : 'Voided'].filter(Boolean).join('\n'), inv.id],
         );
+        await this.closeActivePlan(inv.id, 'cancelled', `Invoice ${inv.invoiceNumber} voided`, actor);
         await this.publish('invoice.voided', inv.channelId, inv.accountId, { invoiceId: inv.id, invoiceNumber: inv.invoiceNumber, amountMinor: reverse, note: note ?? null }, actor);
         return this.loadInvoiceRaw(inv.id);
     }
@@ -604,6 +635,7 @@ export class SettlementsService implements OnModuleInit {
                 `UPDATE ${T.invoice} SET paidMinor = ?, status = ?, paidAt = ${status === 'paid' ? 'paidAt' : 'NULL'}, updatedAt = NOW(3) WHERE id = ?`,
                 [newPaid, status, inv.id],
             );
+            await this.syncPlanAfterPayment(inv.id, -r.amountMinor, status);
         }
         const allocations = s.allocations.map(a => ({ ...a, refundedMinor: (a.refundedMinor || 0) + (reversedByInvoice.get(a.invoiceId) || 0) }));
         const fullyRefunded = s.refundedMinor + amount >= s.amountMinor;
@@ -618,7 +650,7 @@ export class SettlementsService implements OnModuleInit {
     }
 
     // ── Card pay links (premium) ────────────────────────────────────
-    private premiumOr402(feature: 'card_pay_links' | 'exports'): void {
+    private premiumOr402(feature: 'card_pay_links' | 'exports' | 'payment_plans'): void {
         if (hasPremium()) return;
         noteLocked(feature);
         throw new SettlementsError('licence_required', `${feature} needs a licence`, 402, { feature });
@@ -838,6 +870,212 @@ export class SettlementsService implements OnModuleInit {
         await this.db.query(`UPDATE ${T.invoice} SET payLinkRef = NULL, updatedAt = NOW(3) WHERE id IN (${placeholders(meta.invoiceIds.length)}) AND payLinkRef = ?`,
             [...meta.invoiceIds, String(object.id || '')]).catch(() => undefined);
         return { handled: true, duplicate: result.duplicate, settlementId: result.settlement.id, eventType: type, invoiceIds: meta.invoiceIds };
+    }
+
+    // ── Payment plans (premium `payment_plans`) ─────────────────────
+    private planSelect(): string {
+        return `SELECT p.*, i.invoiceNumber AS invoiceNumber, i.currencyCode AS invoiceCurrency, i.status AS invoiceStatus,
+                       a.companyName AS companyName, c.emailAddress AS emailAddress
+                FROM ${T.plan} p
+                LEFT JOIN ${T.invoice} i ON i.id = p.invoiceId
+                LEFT JOIN ${T.account} a ON a.id = p.accountId
+                LEFT JOIN customer c ON c.id = a.customerId`;
+    }
+
+    async getPlan(planId: number): Promise<PlanRow> {
+        const [r] = await this.db.query(`${this.planSelect()} WHERE p.id = ?`, [planId]);
+        if (!r) throw new SettlementsError('plan_not_found', `Plan ${planId} not found`, 404);
+        return mapPlanRow(r);
+    }
+
+    /** The invoice's active plan, else its most recent one, else null. */
+    async getPlanForInvoice(invoiceId: number): Promise<PlanRow | null> {
+        const rows: any[] = await this.db.query(
+            `${this.planSelect()} WHERE p.invoiceId = ? ORDER BY (CASE WHEN p.status = 'active' THEN 0 ELSE 1 END), p.id DESC LIMIT 1`, [invoiceId],
+        );
+        return rows?.length ? mapPlanRow(rows[0]) : null;
+    }
+
+    /** Active plans for a whole channel (dunning), keyed by invoice id. */
+    async activePlansForChannel(channelId: number): Promise<Map<number, PlanRow>> {
+        const rows: any[] = await this.db.query(`${this.planSelect()} WHERE p.channelId = ? AND p.status = 'active' ORDER BY p.id ASC`, [channelId]);
+        const map = new Map<number, PlanRow>();
+        for (const r of rows || []) { const p = mapPlanRow(r); map.set(p.invoiceId, p); }
+        return map;
+    }
+
+    async listPlans(filters: PlanFilters = {}): Promise<Paged<PlanRow>> {
+        const { page, pageSize, offset } = clampPage(filters.page, filters.pageSize);
+        const where: string[] = [];
+        const params: any[] = [];
+        if (filters.channelId) { where.push('p.channelId = ?'); params.push(num(filters.channelId)); }
+        if (filters.accountId) { where.push('p.accountId = ?'); params.push(num(filters.accountId)); }
+        if (filters.invoiceId) { where.push('p.invoiceId = ?'); params.push(num(filters.invoiceId)); }
+        if (filters.status && filters.status !== 'all' && (PLAN_STATUSES as readonly string[]).includes(filters.status)) { where.push('p.status = ?'); params.push(filters.status); }
+        const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+        const [cnt] = await this.db.query(`SELECT COUNT(*) AS n FROM ${T.plan} p ${whereSql}`, params);
+        const rows: any[] = await this.db.query(
+            `${this.planSelect()} ${whereSql} ORDER BY (CASE WHEN p.status = 'active' THEN 0 ELSE 1 END), p.createdAt DESC, p.id DESC LIMIT ${pageSize} OFFSET ${offset}`, params,
+        );
+        return { items: (rows || []).map(mapPlanRow), total: num(cnt?.n), page, pageSize };
+    }
+
+    private async persistInstalments(planId: number, instalments: Instalment[], status?: PlanStatus): Promise<void> {
+        await this.db.query(
+            `UPDATE ${T.plan} SET instalments = ?${status ? ', status = ?' : ''}, updatedAt = NOW(3) WHERE id = ?`,
+            status ? [JSON.stringify(instalments), status, planId] : [JSON.stringify(instalments), planId],
+        );
+    }
+
+    /**
+     * Split the open balance of an invoice into instalments. The invoice
+     * stops being overdue (its next instalment is what falls due now) and
+     * accrues no further late fees while the plan is active.
+     */
+    async createPlan(invoiceId: number, input: CreatePlanInput, actor = 'admin'): Promise<PlanRow> {
+        this.premiumOr402('payment_plans');
+        const inv = await this.loadInvoiceRaw(invoiceId);
+        if (!OPEN_INVOICE_STATUSES.includes(inv.status) || inv.balanceMinor <= 0) {
+            throw new SettlementsError('invoice_not_open', `Invoice ${inv.invoiceNumber} has nothing left to plan`, 409, { invoiceId: inv.id, status: inv.status });
+        }
+        const existing = await this.getPlanForInvoice(inv.id);
+        if (existing && existing.status === 'active') throw new SettlementsError('plan_exists', `Invoice ${inv.invoiceNumber} already has an active plan`, 409, { planId: existing.id });
+        let instalments: Instalment[];
+        try {
+            instalments = buildInstalments(inv.balanceMinor, input?.instalments as any, { startAt: input?.startAt, intervalDays: input?.intervalDays });
+        } catch (e: any) {
+            if (e instanceof PlanError) throw new SettlementsError(e.code, e.message, 400);
+            throw e;
+        }
+        const account = await this.loadAccount(inv.accountId);
+        const note = input?.note ? String(input.note).slice(0, 500) : null;
+        const res = await this.db.query(
+            `INSERT INTO ${T.plan} (invoiceId, accountId, channelId, status, instalments, note, createdBy, createdAt, updatedAt)
+             VALUES (?, ?, ?, 'active', ?, ?, ?, NOW(3), NOW(3))`,
+            [inv.id, inv.accountId, inv.channelId, JSON.stringify(instalments), note, actor.slice(0, 190)],
+            { needInsertId: true },
+        );
+        const planId = num(res?.insertId);
+        if (inv.status === 'overdue') {
+            await this.db.query(`UPDATE ${T.invoice} SET status = ?, updatedAt = NOW(3) WHERE id = ? AND status = 'overdue'`, [inv.paidMinor > 0 ? 'part_paid' : 'open', inv.id]);
+        }
+        const plan = await this.getPlan(planId);
+        await this.publish('plan.created', inv.channelId, inv.accountId, {
+            planId, invoiceId: inv.id, invoiceNumber: inv.invoiceNumber, orderCode: inv.orderCode, currencyCode: inv.currencyCode,
+            balanceMinor: inv.balanceMinor, instalments, count: instalments.length, firstDueAt: instalments[0]?.dueAt ?? null,
+            lastDueAt: instalments[instalments.length - 1]?.dueAt ?? null, note,
+            customerEmail: account.billingEmail || account.customerEmail, companyName: account.companyName,
+        }, actor);
+        Logger.info(`Payment plan #${planId} (${instalments.length} instalments) created on ${inv.invoiceNumber} for ${inv.balanceMinor} ${inv.currencyCode}`, loggerCtx);
+        return plan;
+    }
+
+    /** Cancel an active plan; the invoice becomes overdue again when it is past its original due date. */
+    async cancelPlan(planId: number, note: string | null | undefined, actor = 'admin'): Promise<PlanRow> {
+        const plan = await this.getPlan(planId);
+        if (plan.status !== 'active') throw new SettlementsError('plan_not_active', `Plan ${plan.id} is ${plan.status}`, 409);
+        const why = note ? String(note).slice(0, 500) : null;
+        await this.db.query(
+            `UPDATE ${T.plan} SET status = 'cancelled', note = ?, updatedAt = NOW(3) WHERE id = ?`,
+            [[plan.note, why ? `Cancelled: ${why}` : 'Cancelled'].filter(Boolean).join('\n').slice(0, 500), plan.id],
+        );
+        const inv = await this.loadInvoiceRaw(plan.invoiceId);
+        if (OPEN_INVOICE_STATUSES.includes(inv.status) && inv.balanceMinor > 0 && new Date(inv.dueAt).getTime() < Date.now()) {
+            await this.db.query(`UPDATE ${T.invoice} SET status = 'overdue', updatedAt = NOW(3) WHERE id = ? AND status IN ('open','part_paid')`, [inv.id]);
+        }
+        await this.publish('plan.cancelled', plan.channelId, plan.accountId, {
+            planId: plan.id, invoiceId: inv.id, invoiceNumber: inv.invoiceNumber, remainingMinor: plan.remainingMinor, note: why,
+        }, actor);
+        return this.getPlan(plan.id);
+    }
+
+    /** Internal: cancel/default the active plan of an invoice (write-off, void). */
+    private async closeActivePlan(invoiceId: number, status: 'cancelled' | 'defaulted', note: string, actor: string): Promise<void> {
+        const plan = await this.getPlanForInvoice(invoiceId);
+        if (!plan || plan.status !== 'active') return;
+        await this.db.query(
+            `UPDATE ${T.plan} SET status = ?, note = ?, updatedAt = NOW(3) WHERE id = ? AND status = 'active'`,
+            [status, [plan.note, note].filter(Boolean).join('\n').slice(0, 500), plan.id],
+        );
+        await this.publish(`plan.${status}`, plan.channelId, plan.accountId, { planId: plan.id, invoiceId, note, remainingMinor: plan.remainingMinor }, actor);
+    }
+
+    /**
+     * Customer asks for a plan on one of their invoices (shop). Nothing is
+     * created — the merchant is notified (`plan.requested` → email to
+     * `notifyEmail`) and decides in the admin.
+     */
+    async requestPlan(invoiceId: number, input: RequestPlanInput, customerId: number, opts: { accountId?: number | null } = {}): Promise<{ ok: true; invoiceId: number; invoiceNumber: string; instalments: number; message: string | null; requestedAt: string }> {
+        this.premiumOr402('payment_plans');
+        const inv = await this.loadInvoiceRaw(invoiceId);
+        const owns = inv.customerId === Number(customerId) || (opts.accountId != null && inv.accountId === Number(opts.accountId));
+        if (!owns) throw new SettlementsError('invoice_not_found', `Invoice ${invoiceId} not found`, 404);
+        const cfg = await this.config.getConfig(inv.channelId);
+        if (!(await this.customerPlanRequestsAllowed(cfg, inv.channelId))) {
+            throw new SettlementsError('plan_requests_disabled', 'Payment plan requests are not open in this channel', 403);
+        }
+        if (!OPEN_INVOICE_STATUSES.includes(inv.status) || inv.balanceMinor <= 0) {
+            throw new SettlementsError('invoice_not_open', `Invoice ${inv.invoiceNumber} has nothing left to plan`, 409, { invoiceId: inv.id, status: inv.status });
+        }
+        const existing = await this.getPlanForInvoice(inv.id);
+        if (existing && existing.status === 'active') throw new SettlementsError('plan_exists', `Invoice ${inv.invoiceNumber} already has a payment plan`, 409, { planId: existing.id });
+        const count = Math.trunc(Number(input?.instalments));
+        if (!Number.isInteger(count) || count < 2 || count > 60) throw new SettlementsError('invalid_instalments', 'instalments must be between 2 and 60', 400);
+        const message = input?.message ? String(input.message).trim().slice(0, 2000) : null;
+        const account = await this.loadAccount(inv.accountId);
+        const requestedAt = new Date().toISOString();
+        await this.publish('plan.requested', inv.channelId, inv.accountId, {
+            invoiceId: inv.id, invoiceNumber: inv.invoiceNumber, orderCode: inv.orderCode, balanceMinor: inv.balanceMinor, currencyCode: inv.currencyCode,
+            dueAt: inv.dueAt, instalments: count, message, customerId: Number(customerId),
+            customerEmail: account.billingEmail || account.customerEmail, companyName: account.companyName, notifyEmail: cfg.notifyEmail ?? null, requestedAt,
+        }, 'customer');
+        Logger.info(`Payment plan requested by customer ${customerId} on ${inv.invoiceNumber} (${count} instalments)`, loggerCtx);
+        return { ok: true, invoiceId: inv.id, invoiceNumber: inv.invoiceNumber, instalments: count, message, requestedAt };
+    }
+
+    /** `config.allowCustomerPlanRequests` (mapped by Module A2; falls back to the raw column). */
+    private async customerPlanRequestsAllowed(cfg: any, channelId: number): Promise<boolean> {
+        if (cfg && cfg.allowCustomerPlanRequests !== undefined && cfg.allowCustomerPlanRequests !== null) return !!Number(cfg.allowCustomerPlanRequests) || cfg.allowCustomerPlanRequests === true;
+        const [r] = await this.db.query(`SELECT allowCustomerPlanRequests AS v FROM ${T.config} WHERE channelId = ?`, [channelId]).catch(() => [] as any[]);
+        return r?.v === undefined || r?.v === null ? true : !!Number(r.v);
+    }
+
+    /**
+     * Keep the active plan in step with the invoice after money moved:
+     * positive `deltaMinor` walks the instalments forward, negative winds
+     * them back (refunds). Completes the plan when the invoice is paid and
+     * clears an `overdue` invoice status once no instalment is late. Returns
+     * the invoice status it settled on (null when the invoice has no plan).
+     */
+    private async syncPlanAfterPayment(invoiceId: number, deltaMinor: number, invoiceStatus: InvoiceStatus): Promise<InvoiceStatus | null> {
+        const plan = await this.getPlanForInvoice(invoiceId);
+        if (!plan || (plan.status !== 'active' && !(plan.status === 'completed' && deltaMinor < 0))) return null;
+        let instalments = plan.instalments;
+        if (deltaMinor > 0) instalments = applyPaymentToInstalments(instalments, deltaMinor).instalments;
+        else if (deltaMinor < 0) instalments = reversePaymentFromInstalments(instalments, -deltaMinor).instalments;
+        let status: InvoiceStatus = invoiceStatus;
+        if (invoiceStatus === 'paid') {
+            await this.persistInstalments(plan.id, instalments, 'completed');
+            await this.publish('plan.completed', plan.channelId, plan.accountId, { planId: plan.id, invoiceId, totalMinor: plan.totalMinor }, 'system');
+            return status;
+        }
+        // Still open: lateness comes from the instalments, not the invoice's own
+        // due date (grace is the dunning run's business — here 0 only decides
+        // whether an `overdue` invoice can drop back to open/part_paid).
+        const marked = markOverdueInstalments(instalments, 0, new Date());
+        if (invoiceStatus === 'overdue' && !marked.overdue) {
+            const [row] = await this.db.query(`SELECT paidMinor FROM ${T.invoice} WHERE id = ?`, [invoiceId]);
+            status = num(row?.paidMinor) > 0 ? 'part_paid' : 'open';
+            await this.db.query(`UPDATE ${T.invoice} SET status = ?, updatedAt = NOW(3) WHERE id = ? AND status = 'overdue'`, [status, invoiceId]);
+        }
+        await this.persistInstalments(plan.id, instalments, plan.status === 'completed' ? 'active' : undefined);
+        if (plan.status === 'completed') await this.publish('plan.reopened', plan.channelId, plan.accountId, { planId: plan.id, invoiceId, reversedMinor: -deltaMinor }, 'system');
+        return status;
+    }
+
+    /** Dunning: persist instalment statuses / reminder bookkeeping computed by the daily run. */
+    async updatePlanInstalments(planId: number, instalments: Instalment[]): Promise<void> {
+        await this.persistInstalments(planId, instalments);
     }
 
     // ── CSV export (premium) ────────────────────────────────────────

@@ -80,6 +80,15 @@ export class ConfigService implements OnModuleInit {
             replyTo: row.replyTo ?? null,
             storefrontBaseUrl: row.storefrontBaseUrl ?? null,
             emailFooter: row.emailFooter ?? null,
+            autoApproveEnabled: !!Number(row.autoApproveEnabled || 0),
+            autoApproveMaxLimitMinor: Math.max(0, Number(row.autoApproveMaxLimitMinor || 0)),
+            autoApproveMinOrders: Number(row.autoApproveMinOrders ?? 1),
+            autoApproveMinSpendMinor: Math.max(0, Number(row.autoApproveMinSpendMinor || 0)),
+            autoApproveRequireCompanyNumber: row.autoApproveRequireCompanyNumber == null ? true : !!Number(row.autoApproveRequireCompanyNumber),
+            reviewEveryMonths: Number(row.reviewEveryMonths ?? 12),
+            invitationDays: Number(row.invitationDays ?? 14),
+            allowCustomerPlanRequests: row.allowCustomerPlanRequests == null ? true : !!Number(row.allowCustomerPlanRequests),
+            allowMemberManagement: row.allowMemberManagement == null ? true : !!Number(row.allowMemberManagement),
             createdAt: toIso(row.createdAt),
             updatedAt: toIso(row.updatedAt),
         };
@@ -167,6 +176,16 @@ export class ConfigService implements OnModuleInit {
         if (p.replyTo !== undefined) set('replyTo', strOrNull(p.replyTo, 191));
         if (p.storefrontBaseUrl !== undefined) set('storefrontBaseUrl', strOrNull(p.storefrontBaseUrl, 255)?.replace(/\/+$/, '') ?? null);
         if (p.emailFooter !== undefined) set('emailFooter', strOrNull(p.emailFooter, 4000));
+        // 0.3.0
+        if (p.autoApproveEnabled !== undefined) set('autoApproveEnabled', p.autoApproveEnabled ? 1 : 0);
+        if (p.autoApproveMaxLimitMinor !== undefined) set('autoApproveMaxLimitMinor', Math.max(0, Math.round(Number(p.autoApproveMaxLimitMinor) || 0)));
+        if (p.autoApproveMinOrders !== undefined) set('autoApproveMinOrders', intIn(p.autoApproveMinOrders, 0, 100000, before.autoApproveMinOrders));
+        if (p.autoApproveMinSpendMinor !== undefined) set('autoApproveMinSpendMinor', Math.max(0, Math.round(Number(p.autoApproveMinSpendMinor) || 0)));
+        if (p.autoApproveRequireCompanyNumber !== undefined) set('autoApproveRequireCompanyNumber', p.autoApproveRequireCompanyNumber ? 1 : 0);
+        if (p.reviewEveryMonths !== undefined) set('reviewEveryMonths', intIn(p.reviewEveryMonths, 0, 120, before.reviewEveryMonths));
+        if (p.invitationDays !== undefined) set('invitationDays', intIn(p.invitationDays, 1, 365, before.invitationDays));
+        if (p.allowCustomerPlanRequests !== undefined) set('allowCustomerPlanRequests', p.allowCustomerPlanRequests ? 1 : 0);
+        if (p.allowMemberManagement !== undefined) set('allowMemberManagement', p.allowMemberManagement ? 1 : 0);
 
         if (!sets.length) return before;
         sets.push('updatedAt = NOW(3)');

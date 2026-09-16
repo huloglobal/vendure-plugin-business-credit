@@ -9,5 +9,6 @@ export * from './money';
 export * from './accounts';
 export * from './settlements';
 export * from './dunning';
+export * from './loyalty';
 export { verifyStripeSignature, buildStripeSignatureHeader, StripeSignatureError } from './stripe-signature';
 export { businessCreditRawBodyMiddlewareRegistration, STRIPE_WEBHOOK_ROUTE } from './raw-body.middleware';

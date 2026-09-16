@@ -1,11 +1,12 @@
-import { Body, Controller, Get, Post, Req, Res } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Post, Req, Res } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { Ctx, Customer, CustomerService, RequestContext } from '@vendure/core';
 
-import { hasPremium } from '../runtime';
+import { MemberRole } from '../schema';
+import { hasPremium, noteLocked } from '../runtime';
 import { AccountsService } from './accounts.service';
 import { ConfigService } from './config.service';
-import { AccountRow, BusinessCreditError } from './types';
+import { AccountRow, BusinessCreditError, MemberRow, ResolvedAccount } from './types';
 
 /** The customer-visible slice of an account (no notes, no internal fields). */
 function publicAccount(a: AccountRow) {
@@ -16,6 +17,11 @@ function publicAccount(a: AccountRow) {
         companyName: a.companyName, companyNumber: a.companyNumber, vatNumber: a.vatNumber, billingEmail: a.billingEmail,
         holdReason: a.status === 'suspended' ? a.holdReason : null, approvedAt: a.approvedAt, suspendedAt: a.suspendedAt, createdAt: a.createdAt,
     };
+}
+
+/** Members as the account holder sees them (no `addedBy`). */
+function publicMember(m: MemberRow) {
+    return { id: m.id, customerId: m.customerId, role: m.role, name: m.customerName, email: m.customerEmail, createdAt: m.createdAt };
 }
 
 async function respond(res: Response, fn: () => Promise<unknown>, okStatus = 200): Promise<void> {
@@ -34,12 +40,18 @@ async function respond(res: Response, fn: () => Promise<unknown>, okStatus = 200
 /**
  * Storefront "my account" surface under `/business-credit/my`. Every route
  * needs a signed-in customer (401 otherwise) and is scoped to that
- * customer in the request's channel.
+ * customer in the request's channel. "My account" is the customer's own
+ * credit account or the one they are a member of
+ * (`AccountsService.resolveAccountForCustomer`).
  *
- *   GET  account              → { account, availability, canApply, pendingApplication }
- *   POST apply                → { application }   (402 without a licence, 409 if an account / pending application exists)
+ *   GET  account              → { account, availability, funds, role, isOwner, memberManagement, canApply, pendingApplication }
+ *   POST apply                → { application, account, autoApproved }   (402 without a licence, 409 if an account / pending application exists)
  *   GET  application          → { application }   (latest, or null)
  *   POST application/withdraw → { application }
+ *   GET  members              → { items, role, isOwner, canManage }      (owner or buyer; viewer → 403)
+ *   POST members { email, role }                 (owner only; premium `members`; config `allowMemberManagement`)
+ *   DELETE members/:memberId                     (owner only; same gates)
+ *   POST invitations/accept { token }            → { invitation, account }   (creates the account from a pending invitation)
  */
 @Controller('business-credit/my')
 export class ShopAccountsController {
@@ -62,24 +74,51 @@ export class ShopAccountsController {
         return customer;
     }
 
+    private async memberManagementOpen(channelId: number): Promise<boolean> {
+        try { return (await this.config.getConfig(channelId)).allowMemberManagement; } catch { return true; }
+    }
+
+    /** Owner-only member management: 404 without an account, 403 for members, 402 without a licence, 403 when switched off. */
+    private async requireOwnerManaging(ctx: RequestContext, customerId: number): Promise<ResolvedAccount> {
+        const resolved = await this.accounts.resolveAccountForCustomer(Number(ctx.channelId), customerId);
+        if (!resolved) throw new BusinessCreditError(404, 'no_account', 'You do not have a credit account');
+        if (!resolved.isOwner) throw new BusinessCreditError(403, 'forbidden', 'Only the account holder can manage members');
+        if (!hasPremium()) {
+            noteLocked('members');
+            throw new BusinessCreditError(402, 'licence_required', 'Multi-user accounts need a licence', { feature: 'members' });
+        }
+        if (!(await this.memberManagementOpen(Number(ctx.channelId)))) {
+            throw new BusinessCreditError(403, 'member_management_disabled', 'Member management is not enabled in this channel');
+        }
+        return resolved;
+    }
+
     @Get('account')
     async account(@Ctx() ctx: RequestContext, @Res() res: Response) {
         const customer = await this.customer(ctx, res);
         if (!customer) return;
         await respond(res, async () => {
             const channelId = Number(ctx.channelId);
-            const account = await this.accounts.getAccountForCustomer(channelId, Number(customer.id));
-            const latest = await this.accounts.latestApplicationForCustomer(channelId, Number(customer.id));
+            const customerId = Number(customer.id);
+            const own = await this.accounts.getAccountForCustomer(channelId, customerId);
+            const resolved = await this.accounts.resolveAccountForCustomer(channelId, customerId);
+            const latest = await this.accounts.latestApplicationForCustomer(channelId, customerId);
             const pending = latest && latest.status === 'pending' ? latest : null;
-            let applicationsOpen = false;
-            try { applicationsOpen = (await this.config.getConfig(channelId)).allowStorefrontApplications; } catch { /* default off */ }
-            const canApply = hasPremium() && applicationsOpen && !pending && (!account || account.status === 'closed');
-            if (!account) return { account: null, availability: null, canApply, pendingApplication: pending };
-            const availability = this.accounts.availabilityFor(account);
+            let cfg: { allowStorefrontApplications: boolean; allowMemberManagement: boolean } = { allowStorefrontApplications: false, allowMemberManagement: true };
+            try { cfg = await this.config.getConfig(channelId); } catch { /* defaults */ }
+            // A customer who already trades on an account — their own, or a company account
+            // they are a member of — is not offered a new application.
+            const canApply = hasPremium() && cfg.allowStorefrontApplications && !pending && (!own || own.status === 'closed') && (!resolved || resolved.account.status === 'closed');
+            const memberManagement = hasPremium() && cfg.allowMemberManagement;
+            if (!resolved) return { account: null, availability: null, role: null, isOwner: false, memberManagement, canApply, pendingApplication: pending };
+            const availability = this.accounts.availabilityFor(resolved.account);
             return {
-                account: publicAccount(account),
+                account: publicAccount(resolved.account),
                 availability,
                 funds: { heldMinor: availability.creditBalanceMinor, currencyCode: availability.currencyCode },
+                role: resolved.role,
+                isOwner: resolved.isOwner,
+                memberManagement,
                 canApply,
                 pendingApplication: pending,
             };
@@ -90,11 +129,20 @@ export class ShopAccountsController {
     async apply(@Ctx() ctx: RequestContext, @Res() res: Response, @Req() req: Request, @Body() body: any) {
         const customer = await this.customer(ctx, res);
         if (!customer) return;
-        await respond(res, async () => ({
-            application: await this.accounts.submitApplication(Number(ctx.channelId), { ...(body || {}), email: customer.emailAddress }, {
+        await respond(res, async () => {
+            const application = await this.accounts.submitApplication(Number(ctx.channelId), { ...(body || {}), email: customer.emailAddress }, {
                 customerId: Number(customer.id), ip: req?.ip ?? null,
-            }),
-        }), 201);
+            });
+            // The channel's auto-approval rule may have approved it on the spot.
+            const autoApproved = application.status === 'approved' && !!application.accountId;
+            const account = autoApproved ? await this.accounts.getAccount(application.accountId as number) : null;
+            return {
+                application,
+                account: account ? publicAccount(account) : null,
+                availability: account ? this.accounts.availabilityFor(account) : null,
+                autoApproved,
+            };
+        }, 201);
     }
 
     @Get('application')
@@ -114,5 +162,64 @@ export class ShopAccountsController {
             if (!id) throw new BusinessCreditError(404, 'application_not_found');
             return { application: await this.accounts.withdrawApplication(id, Number(customer.id)) };
         });
+    }
+
+    // ── Members ─────────────────────────────────────────────────────────
+    @Get('members')
+    async members(@Ctx() ctx: RequestContext, @Res() res: Response) {
+        const customer = await this.customer(ctx, res);
+        if (!customer) return;
+        await respond(res, async () => {
+            const resolved = await this.accounts.resolveAccountForCustomer(Number(ctx.channelId), Number(customer.id));
+            if (!resolved) throw new BusinessCreditError(404, 'no_account', 'You do not have a credit account');
+            if (resolved.role === 'viewer') throw new BusinessCreditError(403, 'forbidden', 'Viewers cannot see the member list');
+            const items = (await this.accounts.listMembers(resolved.account.id)).map(publicMember);
+            const canManage = resolved.isOwner && hasPremium() && (await this.memberManagementOpen(Number(ctx.channelId)));
+            return {
+                items, role: resolved.role, isOwner: resolved.isOwner, canManage,
+                owner: { customerId: resolved.account.customerId, name: resolved.account.customerName, email: resolved.account.customerEmail },
+            };
+        });
+    }
+
+    @Post('members')
+    async addMember(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
+        const customer = await this.customer(ctx, res);
+        if (!customer) return;
+        await respond(res, async () => {
+            const resolved = await this.requireOwnerManaging(ctx, Number(customer.id));
+            const member = await this.accounts.addMember(resolved.account.id, {
+                email: body?.email ? String(body.email) : null, role: (body?.role || 'buyer') as MemberRole,
+            }, `customer:${customer.emailAddress}`);
+            return { member: publicMember(member) };
+        }, 201);
+    }
+
+    @Delete('members/:memberId')
+    async removeMember(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('memberId') memberId: string) {
+        const customer = await this.customer(ctx, res);
+        if (!customer) return;
+        await respond(res, async () => {
+            const resolved = await this.requireOwnerManaging(ctx, Number(customer.id));
+            const member = await this.accounts.removeMember(resolved.account.id, Number(memberId), `customer:${customer.emailAddress}`);
+            return { ok: true, member: publicMember(member) };
+        });
+    }
+
+    // ── Invitations ─────────────────────────────────────────────────────
+    @Post('invitations/accept')
+    async acceptInvitation(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
+        const customer = await this.customer(ctx, res);
+        if (!customer) return;
+        await respond(res, async () => {
+            const token = String(body?.token || '').trim();
+            if (!token) throw new BusinessCreditError(400, 'token_required', 'token is required');
+            const { invitation, account } = await this.accounts.acceptInvitation(token, { customerId: Number(customer.id), email: customer.emailAddress });
+            return {
+                invitation: { id: invitation.id, status: invitation.status, companyName: invitation.companyName, acceptedAt: invitation.acceptedAt },
+                account: publicAccount(account),
+                availability: this.accounts.availabilityFor(account),
+            };
+        }, 201);
     }
 }

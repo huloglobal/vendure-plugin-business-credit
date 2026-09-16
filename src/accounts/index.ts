@@ -20,10 +20,18 @@ export {
     invoiceDueDate, formatInvoiceNumber, parseReminderSchedule,
 } from './credit-math';
 export type { InvoiceLike, InvoiceSummary, AvailabilityInput, DecideCreditOptions } from './credit-math';
+export {
+    evaluateAutoApproval, autoApprovalLimit, generateInvitationToken, isInvitationTokenShape, invitationExpiry, effectiveInvitationStatus,
+    canAcceptInvitation, emailsMatch, maskEmail, buildAcceptUrl, addMonths, initialReviewAt, nextReviewAt, isReviewDue,
+} from './rules';
+export type {
+    AutoApprovalRule, AutoApprovalFacts, AutoApprovalDecision, AutoApprovalReason, InvitationStateLike, InvitationAcceptCheck, InvitationAcceptReason,
+} from './rules';
 export { BusinessCreditError } from './types';
 export type {
     ChannelConfig, ChannelConfigPatch, AccountRow, Availability, CreditDecision, CreditDecisionReason, LimitChangeRow, ApplicationRow,
     EventRow, ListAccountsParams, CreateAccountInput, UpdateAccountPatch, AdjustLimitInput, SubmitApplicationInput, ApproveApplicationInput,
     Dashboard, CustomerSearchRow,
+    MemberRow, ResolvedAccount, AddMemberInput, InvitationRow, PublicInvitation, CreateInvitationInput, AcceptInvitationInput, ListInvitationsParams,
     InvoiceRow as AccountInvoiceRow, Paged as AccountsPaged, AgingBuckets as CreditAgingBuckets,
 } from './types';

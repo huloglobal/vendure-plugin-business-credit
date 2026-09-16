@@ -2,12 +2,20 @@ import { Body, Controller, Get, Param, Post, Query, Res } from '@nestjs/common';
 import { Ctx, CustomerService, RequestContext } from '@vendure/core';
 import type { Response } from 'express';
 
-import { ConfigService } from '../accounts';
+import { AccountsService, ConfigService } from '../accounts';
+import type { MemberRole } from '../schema';
 import { hasPremium, noteLocked } from '../runtime';
 import { sendError } from './settlements.controller';
 import { SettlementsService } from './settlements.service';
 import { StatementsService } from './statements.service';
 import { InvoiceStatus } from '../schema';
+import type { PlanRow } from './types';
+
+/** The customer-visible slice of a plan (no internal note / actor). */
+function publicPlan(p: PlanRow) {
+    const { note, createdBy, companyName, customerEmail, ...rest } = p;
+    return { ...rest, instalments: p.instalments.map(({ remindersSent, ...i }) => i) };
+}
 
 /**
  * Storefront "my invoices" under `/business-credit/my` (shared prefix with
@@ -15,7 +23,8 @@ import { InvoiceStatus } from '../schema';
  * customer's account in the request's channel.
  *
  *   GET  invoices?status=open|part_paid|paid|overdue|written_off|void|open_any&page&pageSize
- *   GET  invoices/:id
+ *   GET  invoices/:id        (+ `plan` when the invoice has a payment plan)
+ *   POST invoices/:id/plan/request { instalments, message? }   (premium `payment_plans`; config `allowCustomerPlanRequests`)
  *   POST invoices/pay-link   { invoiceIds, successUrl, cancelUrl }   (premium `card_pay_links`)
  *   GET  statement?from&to   (+ `format=html` for the rendered page)
  *   GET  ledger?page&pageSize
@@ -27,10 +36,15 @@ export class ShopSettlementsController {
         private statements: StatementsService,
         private config: ConfigService,
         private customerService: CustomerService,
+        private accounts: AccountsService,
     ) {}
 
-    /** 401 without a session, `{accountId:null}` when the customer has no account. */
-    private async resolveAccount(ctx: RequestContext, res: Response): Promise<{ accountId: number | null; customerId: number } | null> {
+    /**
+     * 401 without a session, `{accountId:null}` when the customer has no
+     * account. "Their account" is their own or the one they are a member
+     * of (`AccountsService.resolveAccountForCustomer`); `role` tells which.
+     */
+    private async resolveAccount(ctx: RequestContext, res: Response): Promise<{ accountId: number | null; customerId: number; role: MemberRole | null } | null> {
         if (!ctx.activeUserId) {
             res.status(401).json({ error: 'unauthenticated' });
             return null;
@@ -41,8 +55,8 @@ export class ShopSettlementsController {
             return null;
         }
         const customerId = Number(customer.id);
-        const accountId = await this.settlements.accountIdForCustomer(Number(ctx.channelId), customerId);
-        return { accountId, customerId };
+        const resolved = await this.accounts.resolveAccountForCustomer(Number(ctx.channelId), customerId);
+        return { accountId: resolved?.account.id ?? null, customerId, role: resolved?.role ?? null };
     }
 
     @Get('invoices')
@@ -122,7 +136,24 @@ export class ShopSettlementsController {
             const { notes, remindersSent, lastReminderAt, lastFeeAppliedAt, ...invoice } = detail.invoice;
             const settlements = detail.settlements.map(({ actorName, note, providerRef, ...s }) => s);
             const ledger = detail.ledger.map(({ actorName, ...l }) => l);
-            return res.json({ invoice, ledger, settlements, cardPayLinks: hasPremium() });
+            const plan = detail.plan && (detail.plan.status === 'active' || detail.plan.status === 'completed') ? publicPlan(detail.plan) : null;
+            return res.json({ invoice, ledger, settlements, plan, cardPayLinks: hasPremium(), planRequests: hasPremium() });
+        } catch (e) { sendError(res, e); }
+    }
+
+    /** Ask the merchant for a payment plan on one of my invoices (nothing is created until an admin agrees). */
+    @Post('invoices/:id/plan/request')
+    async requestPlan(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body?: { instalments?: number; message?: string }) {
+        const who = await this.resolveAccount(ctx, res);
+        if (!who) return;
+        if (!hasPremium()) {
+            noteLocked('payment_plans');
+            return res.status(402).json({ error: 'licence_required', feature: 'payment_plans' });
+        }
+        if (!who.accountId) return res.status(404).json({ error: 'no_account' });
+        try {
+            const requested = await this.settlements.requestPlan(Number(id), { instalments: Number(body?.instalments), message: body?.message ?? null }, who.customerId, { accountId: who.accountId });
+            return res.status(202).json(requested);
         } catch (e) { sendError(res, e); }
     }
 

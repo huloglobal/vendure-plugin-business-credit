@@ -14,6 +14,7 @@ import {
 } from './accounts';
 import { SettlementsService, StatementsService, SettlementsController, ShopSettlementsController } from './settlements';
 import { DunningService, DunningCron, MailerService, DunningController } from './dunning';
+import { LoyaltyService, LoyaltyController, ShopLoyaltyController, LoyaltyCron } from './loyalty';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const PKG_VERSION: string = require('../package.json').version;
@@ -48,6 +49,8 @@ export function getOptions(): BusinessCreditPluginOptions { return cachedOptions
  *   • settlements by bank transfer, card (Stripe pay links + webhook), direct
  *     debit, cheque, cash, credit note or write-off, allocated oldest-first
  *   • statements with aging, reminders and dunning, late fees, auto-suspend
+ *   • prepaid funds, multi-user company accounts, invitations, auto-approval,
+ *     review dates, payment plans and a reward-points programme
  *   • an admin dashboard and a storefront REST API for "my account"
  */
 @VendurePlugin({
@@ -57,12 +60,14 @@ export function getOptions(): BusinessCreditPluginOptions { return cachedOptions
         AccountsController, ShopAccountsController,
         SettlementsController, ShopSettlementsController,
         DunningController,
+        LoyaltyController, ShopLoyaltyController,
     ],
     providers: [
         BusinessCreditService,
         ConfigService, AccountsService,
         SettlementsService, StatementsService,
         MailerService, DunningService, DunningCron,
+        LoyaltyService, LoyaltyCron,
     ],
     compatibility: '^3.0.0',
     configuration: (config: RuntimeVendureConfig) => {

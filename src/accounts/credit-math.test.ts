@@ -123,6 +123,15 @@ describe('decideCredit', () => {
         expect(decideCredit(baseAvailability({ status: 'closed' }), 1, { requirePo: false, poProvided: false }))
             .toMatchObject({ ok: false, reason: 'not_active' });
     });
+    it('declines viewer members before anything else; owners and buyers pass through', () => {
+        expect(decideCredit(baseAvailability(), 100, { requirePo: false, poProvided: false, role: 'viewer' }))
+            .toMatchObject({ ok: false, reason: 'member_viewer', message: 'Your account role does not allow placing orders on account.' });
+        expect(decideCredit(baseAvailability(), 100, { requirePo: false, poProvided: false, role: 'buyer' })).toEqual({ ok: true });
+        expect(decideCredit(baseAvailability(), 100, { requirePo: false, poProvided: false, role: 'owner' })).toEqual({ ok: true });
+        expect(decideCredit(baseAvailability(), 100, { requirePo: false, poProvided: false, role: null })).toEqual({ ok: true });
+        // No account at all still wins over the role.
+        expect(decideCredit(null, 100, { requirePo: false, poProvided: false, role: 'viewer' })).toMatchObject({ ok: false, reason: 'no_account' });
+    });
     it('rejects currency mismatches and missing purchase orders', () => {
         expect(decideCredit(baseAvailability(), 100, { requirePo: false, poProvided: false, orderCurrencyCode: 'EUR' }))
             .toMatchObject({ ok: false, reason: 'currency_mismatch' });

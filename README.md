@@ -9,7 +9,10 @@ a due date is raised against their account, and the money arrives later by
 bank transfer, card (a Stripe pay link), direct debit or cheque. The plugin
 keeps the ledger, sends the reminders, charges the late fees, suspends
 accounts that stop paying, emails statements, and gives you one admin page
-to run all of it.
+to run all of it. Around the account it adds what a trade customer expects:
+colleagues on the same account, invitations instead of applications, rules
+that approve good customers on the spot, periodic reviews, instalment plans
+for a struggling invoice, prepaid funds, and reward points on every order.
 
 **Plugin page & pricing:** https://huloglobal.com/vendure-plugins/business-credit/
 
@@ -25,8 +28,14 @@ to run all of it.
 | **Prepaid funds** | Money held on the account *before* any invoice — an admin deposit (bank transfer, cheque, cash…) or a card top-up the customer pays from the storefront. Held funds raise `available` and settle every invoice automatically the moment it is issued, so an order placed on account against funds is paid at once. Withdraw funds back to the customer; an account with a zero limit can trade on funds alone. |
 | **Stripe pay links** | A signed Stripe Checkout Session per invoice set, from the admin or from the storefront ("pay now"), a top-up session for funds, and a webhook (`POST /business-credit/stripe-webhook`) that records the card settlement exactly once. |
 | **Statements & aging** | Opening balance, running lines, closing balance and a 1–30 / 31–60 / 61–90 / 90+ aging for any period; JSON and HTML for the admin and the customer; monthly statement emails. |
-| **Dunning** | A daily pass that marks invoices overdue, sends reminders on a schedule relative to the due date, charges a monthly late fee, auto-suspends accounts past a threshold, applies held credit and emails statements. |
-| **Admin dashboard** | *Sales → Business credit*: Overview (exposure, overdue, credit held, due in 7 days, aging, top exposures), Accounts (detail with invoices, ledger, record settlement, funds, statement, events), Applications, Invoices, Settlements, Settings, plus the Licence & billing card. |
+| **Dunning** | A daily pass that marks invoices overdue, sends reminders on a schedule relative to the due date, charges a monthly late fee, auto-suspends accounts past a threshold, applies held credit, expires invitations, flags reviews and emails statements. |
+| **Company accounts & members** | The account holder adds colleagues by email as **buyers** (order on account) or **viewers** (see invoices and statements). Members see the company account under `/business-credit/my`; a viewer at checkout is told their role does not allow it. |
+| **Invitations** | Offer a business an account on pre-agreed terms with one email: a signed link, a public accept page with a masked address, and an active account the moment the invitee signs in and accepts. |
+| **Auto-approval** | A per-channel rule approves storefront applications on the spot for customers with enough settled orders (and a company number, if you insist), capped at a limit you set. Everything else waits for a human. |
+| **Credit reviews** | Every account gets a review date (12 months by default). The daily pass flags what is due and emails you; *Mark reviewed* moves it on a cycle. |
+| **Payment plans** | Split an overdue invoice into instalments. Settlements pay them off in order, reminders follow the next instalment, no late fee accrues while the plan is kept, and the customer can ask for one from their invoice page. |
+| **Reward points** | A loyalty programme per channel: points on every settled order with tier multipliers, redeemed at checkout as a negative surcharge, with expiry, admin adjustments, stats and a product-page preview. |
+| **Admin dashboard** | *Sales → Business credit*: Overview (exposure, overdue, credit held, due in 7 days, reviews due, aging, top exposures), Accounts (detail with members, invoices, ledger, record settlement, funds, statement, review, events), Applications, Invitations, Invoices (with plans), Settlements, Loyalty, Settings, plus the Licence & billing card. |
 
 ## Install
 
@@ -111,13 +120,14 @@ When a customer tries to pay on account the plugin decides in this order and
 returns the first reason that applies (the storefront sees it as the
 eligibility message or the declined payment's `errorMessage`):
 
-1. `no_account` — no account in this channel.
-2. `suspended` — the account is on hold.
-3. `not_active` — pending or closed.
-4. `currency_mismatch` — the order is not in the account's currency.
-5. `po_required` — the account (or the channel) requires a purchase-order number and none was sent.
-6. `overdue_hold` — any invoice is past due + grace; nothing further can be placed on account until it is settled.
-7. `over_limit` — `order.totalWithTax` is more than `available`.
+1. `no_account` — no account in this channel (their own, or one they are a member of).
+2. `member_viewer` — they are a *viewer* on a company account; viewers cannot order on account.
+3. `suspended` — the account is on hold.
+4. `not_active` — pending or closed.
+5. `currency_mismatch` — the order is not in the account's currency.
+6. `po_required` — the account (or the channel) requires a purchase-order number and none was sent.
+7. `overdue_hold` — any invoice is past due + grace (or, under a payment plan, an instalment is); nothing further can be placed on account until it is settled.
+8. `over_limit` — `order.totalWithTax` is more than `available`.
 
 **Statuses.** `pending` (created but not yet approved), `active`,
 `suspended` (manual, or automatic when an invoice is `autoSuspendAfterDays`
@@ -232,6 +242,179 @@ The daily pass still applies held funds to anything open (a safety net if
 the event was missed), and `POST /business-credit/accounts/:id/apply-credit`
 does it on demand.
 
+## Company accounts and members
+
+An account belongs to one customer — the **owner** — but a business rarely
+has one person placing orders. The owner (or an admin) adds colleagues as
+**members** of the account:
+
+| Role | Can |
+|---|---|
+| `owner` | Everything: order on account, see invoices and statements, manage members. The account holder; not a member row. |
+| `buyer` | Order on account and see the invoices, statements, ledger and member list. |
+| `viewer` | See the invoices, statements and ledger. At checkout *Pay on account* is refused with `member_viewer`; the member list is hidden. |
+
+Every storefront route, the payment handler and the eligibility checker
+resolve "my account" the same way (`AccountsService.resolveAccountForCustomer`):
+the customer's own account if they have one that is not closed, otherwise
+the account they are a member of (the earliest membership, if several).
+`GET /business-credit/my/account` says which with `role` and `isOwner`; a
+member's invoices are the company's invoices, and an order they place on
+account raises the invoice on the company's account (the invoice's
+`customerId` is the holder; `orderId` points at the buyer's order).
+
+- **Owner, from the storefront:** `GET /business-credit/my/members`,
+  `POST /business-credit/my/members { email, role }`,
+  `DELETE /business-credit/my/members/:memberId`. The colleague must already
+  be a registered customer in the channel (404 `no_customer`); the owner
+  themselves (409 `is_owner`), an existing member (409 `already_member`)
+  and a customer who holds their own account in the channel (409
+  `owns_account`) are refused; `role` must be `buyer` or `viewer` (400
+  `bad_role`). Members get 403 on these routes; the per-channel switch
+  *Allow member management* (`allowMemberManagement`) turns them off with
+  403 `member_management_disabled`, and `GET my/account` reports it as
+  `memberManagement`. A new member is emailed `member_added`.
+- **Admin:** the *Members* card on the account page, or
+  `GET /business-credit/accounts/:id/members`, `POST accounts/:id/members
+  { email | customerId, role }`, `POST accounts/:id/members/:memberId
+  { role }` and `DELETE accounts/:id/members/:memberId`. Admins are not
+  bound by the channel switch.
+- Events `member.added`, `member.role_changed` and `member.removed` land in
+  the account's audit log. Premium feature `members` (the storefront
+  management routes answer 402 without a licence; admins can always manage).
+
+A customer who trades through a company account is not offered a new
+application (`canApply: false`); their own application would only make
+sense once they leave the company account.
+
+## Invitations
+
+Instead of waiting for an application you can **invite** a business onto
+an account on the terms you have already agreed with them:
+
+1. `POST /business-credit/invitations { email, creditLimitMinor, termsDays?,
+   companyName?, message? }` (or *Invitations → Invite*) creates a pending
+   invitation with a 64-character random token and emails the invitee
+   (`invitation`: your business name, the limit, the terms, your message and
+   the accept link `<storefront>/account/credit/accept?token=…`). It expires
+   after the channel's *Invitation validity* (`invitationDays`, default 14).
+   The email must not already hold an account in the channel (409
+   `account_exists`) or have an open invitation (409 `invitation_pending`).
+2. Your storefront's accept page calls the **public**
+   `GET /business-credit/invitations/:token` to show what is on offer:
+   `{ invitation: { status, email, companyName, creditLimitMinor, termsDays,
+   currencyCode, message, expiresAt, businessName, channelId } }`. The
+   address is **masked** (`in***@example.com`) and the token is never
+   echoed, so a forwarded link leaks nothing. Unknown or malformed tokens
+   are 404; a pending invitation past its expiry already reads `expired`.
+3. The invitee signs in (or registers) with the invited address and the
+   page calls `POST /business-credit/my/invitations/accept { token }` →
+   201 `{ invitation, account, availability }`: an active account on the
+   invited limit and terms, `approvedBy: 'invitation'`, billing email set
+   to the invited address, first review one cycle out. A closed account of
+   theirs is reopened on the new terms. Refusals: 403 `email_mismatch`
+   (signed in as someone else), 409 `invitation_expired`,
+   `invitation_not_pending` (accepted or revoked) or `account_exists`.
+   The channel's notify address gets `invitation_accepted`.
+
+`GET /business-credit/invitations?channelId&status&email` lists them
+(pending first), `POST invitations/:id/resend` sends the same link again
+(`sentCount`, `lastSentAt`), `POST invitations/:id/revoke` withdraws a
+pending one. The daily pass marks pending invitations past their expiry
+`expired` (`invitationsExpired` in the report). Premium feature
+`invitations`.
+
+## Auto-approval
+
+For customers who have already proved themselves you can let the channel
+approve storefront applications on the spot. In *Settings → Auto-approval*
+(or `POST /business-credit/config`):
+
+| Field | Meaning |
+|---|---|
+| `autoApproveEnabled` | Master switch (off by default). |
+| `autoApproveMinOrders` | Settled orders (PaymentSettled / Shipped / PartiallyShipped / Delivered) the customer must have in this channel. Default 1. |
+| `autoApproveMinSpendMinor` | Their total spend across those orders. |
+| `autoApproveRequireCompanyNumber` | The application must carry a company number. Default on. |
+| `autoApproveMaxLimitMinor` | Cap on the limit the rule may grant. `0` means the rule never approves. |
+
+When a storefront application passes every check it is approved at once
+by actor `auto` with the note *Auto-approved by rule*, on the channel's
+default terms and a limit of `min(requested || defaultLimitMinor,
+autoApproveMaxLimitMinor)`. `POST /business-credit/my/apply` then answers
+`{ application, account, availability, autoApproved: true }` and the
+approved email goes out; your storefront can send the customer straight
+to the checkout. Anything that fails a check (or an admin-created
+application) stays `pending` for a human, exactly as before. The rule is
+premium (`auto_approval`) and lives in `src/accounts/rules.ts` if you want
+to read it.
+
+## Credit reviews
+
+Trade credit should be looked at now and then. Every approval — manual,
+automatic or by invitation — sets `reviewAt = now + reviewEveryMonths`
+(channel setting *Review every*, default 12 months; `0` switches reviews
+off). Accounts carry `reviewAt`, `reviewNote` and a computed `reviewDue`;
+`GET /business-credit/accounts?reviewDueOnly=true` and the dashboard's
+`reviewsDue` show what is waiting. The daily pass publishes
+`account.review_due` for each due account and emails `review_due` to the
+channel's notify address (once, then again after 30 days if nobody acts).
+*Mark reviewed* on the account page — `POST /business-credit/accounts/:id/review
+{ note? }` — records the note, logs `account.reviewed` and moves `reviewAt`
+on one cycle (from today when the review was long overdue, so an account
+is never immediately due again).
+
+## Payment plans
+
+When a customer cannot clear an invoice in one go, split its open balance
+into dated instalments. `POST /business-credit/invoices/:id/plan` (or
+*Set up a plan* on the invoice) takes either a number of equal instalments
+— the last one takes the rounding — or an explicit schedule:
+
+```json
+{ "instalments": 3, "startAt": "2026-10-01", "intervalDays": 30, "note": "Agreed by phone" }
+{ "instalments": [{ "dueAt": "2026-10-01", "amountMinor": 20000 }, { "dueAt": "2026-11-01", "amountMinor": 20000 }] }
+```
+
+Two to sixty instalments; an explicit schedule must add up to the balance
+exactly (400 `instalments_mismatch`). The invoice must be open with a
+balance and no active plan (409 `invoice_not_open` / `plan_exists`). The
+customer is emailed the schedule (`plan_created`) and an overdue invoice
+goes back to `open` / `part_paid` — its next instalment is what is due now.
+
+While a plan is **active**:
+
+- Money allocated to the invoice pays the instalments **in order**
+  (`paidMinor`, `status: 'paid'`); a refund winds them back. The plan
+  `completed`s when the invoice is paid and reopens if a refund unpays it.
+- The daily pass judges lateness by the **next unpaid instalment**: it is
+  marked `overdue` once its due day + grace has passed, the invoice becomes
+  `overdue` (and the account gets its overdue hold) only then, and the
+  reminders run against the instalment's due date, with an *"instalment 2
+  of 3"* line and the instalment amount. Reminder bookkeeping lives on the
+  instalment (`remindersSent`), not the invoice.
+- **No late fee** accrues, and auto-suspend counts days from the overdue
+  instalment, not the invoice's original due date.
+
+`GET /business-credit/invoices/:id/plan` → `{ plan | null }` with the
+instalments and the derived `totalMinor`, `paidMinor`, `remainingMinor`,
+`nextDueAt`, `nextInstalment`, `paidCount`, `overdueCount`;
+`GET /business-credit/plans?channelId&accountId&invoiceId&status` lists
+them. `POST /business-credit/invoices/:id/plan/cancel { note? }` ends the
+plan: the invoice keeps its own due date, so it is overdue again if that
+has passed, and fees resume on the next pass. Voiding or writing off the
+invoice closes the plan too. Statuses: `active`, `completed`, `cancelled`,
+`defaulted`.
+
+Customers see an active (or completed) plan on
+`GET /business-credit/my/invoices/:id` as `plan`, and can **ask** for one:
+`POST /business-credit/my/invoices/:id/plan/request { instalments, message? }`
+→ 202. Nothing is created — the channel's notify address gets
+`plan_requested` with the invoice, the wish and the message, and you decide
+in the admin. Switch requests off per channel with *Allow plan requests*
+(`allowCustomerPlanRequests`, 403 `plan_requests_disabled`). Premium
+feature `payment_plans`.
+
 ## Stripe pay links + webhook
 
 Card settlements use Stripe Checkout with no Stripe SDK. The plugin reads
@@ -284,9 +467,12 @@ this route, so nothing else is needed in your config.
 The daily pass (`DunningCron`, 07:00 on the worker, or *Settings → Run
 dunning now*, or `POST /business-credit/dunning/run`) does, per channel:
 
-1. **Expire temporary limits** whose `expiresAt` has passed.
+1. **Expire temporary limits** whose `expiresAt` has passed, and **expire
+   invitations** past theirs.
 2. **Mark overdue** every `open` / `part_paid` invoice with
    `dueAt + graceDays < now` (account grace days override the channel's).
+   An invoice under a payment plan goes by its next unpaid instalment
+   instead (see [Payment plans](#payment-plans)).
 3. **Reminders** (premium) per the channel's *Reminder schedule* — days
    relative to the due date, negative before, `0` on the day, positive
    after; default `-3, 0, 7, 14, 30`. Each schedule day is sent once per
@@ -301,22 +487,29 @@ dunning now*, or `POST /business-credit/dunning/run`) does, per channel:
    `round(balance × pct / 100 × days / 30)` as a `fee` ledger row and to
    the invoice's `lateFeeMinor`, where `days` counts from the due date (or
    the last fee) to today. So at 2 % a 400.00 invoice 40 days overdue is
-   charged 10.67, and nothing more until 30 days later.
+   charged 10.67, and nothing more until 30 days later. Invoices under an
+   active payment plan are never charged.
 5. **Auto-suspend** (premium) when *Auto-suspend after days* is set: an
    active account with any invoice that many days past due is suspended
    with a hold reason naming the invoice, and the `suspended` email goes
    out. Reactivate from the account page once they have paid; the overdue
    hold still blocks new orders until the invoice is actually settled.
-6. **Apply held credit** on accounts with unallocated money and open
+   Under a plan the days count from the overdue instalment.
+6. **Review reminders** (premium email, free flag): accounts whose
+   `reviewAt` has passed get an `account.review_due` event and the
+   `review_due` email to the notify address — once, then again after 30
+   days.
+7. **Apply held credit** on accounts with unallocated money and open
    invoices.
-7. **Statement emails** (premium) on the channel's *Statement day* of the
+8. **Statement emails** (premium) on the channel's *Statement day* of the
    month, for the previous calendar month, to every active or suspended
    account with activity — once per account per month.
 
 The run returns a report (`scanned`, `markedOverdue`, `remindersSent`,
-`feesApplied`, `suspended`, `tempLimitsExpired`, `statementsSent`,
-`creditApplied`, `errors`, `errorDetails`, and `skipped` counts for premium
-steps on the free tier). `GET /business-credit/dunning/status` shows the
+`feesApplied`, `suspended`, `tempLimitsExpired`, `invitationsExpired`,
+`reviewsDue`, `planInstalmentsOverdue`, `statementsSent`, `creditApplied`,
+`errors`, `errorDetails`, and `skipped` counts for premium steps on the
+free tier). `GET /business-credit/dunning/status` shows the
 SMTP state, whether the cron runs on this process, when it next runs and
 the last report.
 
@@ -324,28 +517,94 @@ Statements (`GET /business-credit/accounts/:id/statement?from&to`, `.html`
 for the rendered page, and `GET /business-credit/my/statement` for the
 customer) cover any period; without one, the previous calendar month.
 
+## Reward points programme
+
+A loyalty scheme that lives next to the credit account — for every
+customer in the channel, not only account holders. Switch it on per channel
+under *Loyalty → Settings* (`POST /business-credit/loyalty/config`):
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | off | The programme is live for customers. |
+| `programmeName` | `Reward points` | Shown in the storefront, the surcharge line and the emails. |
+| `earnPointsPer100Minor` | 1 | Points per 1.00 of `order.totalWithTax` (1 point per £1). |
+| `redeemValueMinorPerPoint` | 1 | Minor units one point is worth when redeemed (1p per point). |
+| `minRedeemPoints` | 100 | Smallest redemption. |
+| `maxRedeemPercent` | 50 | Points may cover at most this share of `order.subTotalWithTax`. |
+| `expiryMonths` | 12 | Earned points expire after this; `null` = never. |
+| `signupBonusPoints` | 0 | Granted when a customer's loyalty account is first created. |
+| `earnOnAccountOrders` | on | Also earn on orders paid on account. |
+| `tiers` | Bronze 0 ×1 · Silver 2 000 ×1.25 · Gold 10 000 ×1.5 | `[{ name, minLifetimePoints, multiplier }]`, by lifetime points earned. |
+
+**Earning.** When an order reaches `PaymentSettled` (or is placed with a
+payment that settles at once, such as Pay on Account — the two events are
+de-duplicated per order) the customer earns
+`floor(totalWithTax / 100 × earnPointsPer100Minor × tierMultiplier)` as one
+`earn` row with an `expiresAt`. Balance and lifetime points go up, the
+tier is re-derived from lifetime points, and a change is emailed
+(`tier_changed`). Cancelling the order writes a `reversal` (clamped so the
+balance never goes below zero — the note records any shortfall) and
+releases any redemption on it.
+
+**Redeeming.** At checkout the customer spends points on the active order:
+`POST /business-credit/my/loyalty/redeem { points }` checks the minimum,
+the balance and the percentage cap, then adds a **negative surcharge**
+(`sku: 'LOYALTY-POINTS'`, description `<programme>: <n> points`, tax
+inclusive, no tax lines) so the order total drops by the points' value,
+and books a `pending` redeem row. `POST my/loyalty/unredeem` takes it
+off again (`release` row); redeeming a different amount replaces the
+first; placing the order makes the redeem `final`. A pending redemption
+whose order is never placed is given back by the daily sweep after seven
+days (the surcharge is removed if the order still exists).
+
+**Expiry.** On the 1st of each month (or `POST /business-credit/loyalty/run
+{ expire: true }`) each account expires what is left of the earnings whose
+`expiresAt` has passed, on the assumption that redemptions used the oldest
+points first: `expirable = max(0, min(balance, Σ expired credits − Σ every
+deduction))`, written as one `expire` row. Expiry never lowers lifetime
+points, so tiers are kept. `GET my/loyalty` shows the next batch due
+within 90 days as `expiringSoon`.
+
+Everything is premium (`loyalty`): without a licence, or with the channel
+switched off, nothing is earned, the storefront reads `{ enabled: false }`
+and writes answer 402 / 409 `loyalty_disabled`. Points, earning and
+redemption are in `business_credit_loyalty_account` /
+`business_credit_loyalty_tx` (signed `points`; the balance is the running
+sum), audited under `loyalty.*` in the event log. See
+[Storefront integration](#storefront-integration) for the points panel,
+the product-page preview and the checkout.
+
 ## Emails and SMTP
 
-Ten kinds, all plain text wrapped in a small branded HTML shell (business
-name header, call-to-action button, footer):
+Seventeen kinds, all plain text wrapped in a small branded HTML shell
+(business name header, call-to-action button, footer):
 
 | Kind | Sent when |
 |---|---|
 | `application_received` | An application is submitted (plus a summary to the channel's *Notify email*). |
-| `application_approved` / `application_rejected` | An admin decides. |
+| `application_approved` / `application_rejected` | An admin (or the auto-approval rule) decides. |
 | `invoice_issued` | An order is paid on account. |
 | `settlement_received` | A bank transfer, card, direct debit, cheque or cash settlement is recorded (not credit notes or write-offs). |
-| `reminder_before` / `reminder_due` / `reminder_overdue` | The dunning schedule. |
+| `reminder_before` / `reminder_due` / `reminder_overdue` | The dunning schedule (against the next instalment when a plan is active). |
 | `suspended` | Auto-suspend, or a manual suspension from the admin. |
 | `statement` | The monthly statement. |
+| `invitation` | To the invitee: business name, limit, terms, your message, the accept link and the expiry. Sent again on *Resend*. |
+| `invitation_accepted` | To the notify address: who accepted, on what terms. |
+| `member_added` | To the colleague added to a company account: which account, their role, a link to the account area. |
+| `plan_created` | To the customer: the instalment schedule, your note, the invoice link. |
+| `plan_requested` | To the notify address: which invoice, how many instalments, the customer's message. |
+| `review_due` | To the notify address: the account whose review date has passed, its limit and availability. |
+| `tier_changed` | To the customer: the tier they reached, their balance, a link to `<storefront>/account/rewards`. |
 
 Recipient: the account's *Billing email*, else the customer's email. Sender
 name: the channel's *Business name*; reply-to: the channel's *Reply-to*.
-Every email links to the storefront (`<storefront>/account/credit` and
-`<storefront>/account/credit/invoices/:id`) — make sure your storefront
-serves those routes, or set *Storefront URL* per channel to wherever your
-account area lives. *Settings → Preview* renders any kind with sample data;
-*Send test* delivers it to an address of your choice.
+Every email links to the storefront (`<storefront>/account/credit`,
+`<storefront>/account/credit/invoices/:id`,
+`<storefront>/account/credit/accept?token=…` and
+`<storefront>/account/rewards`) — make sure your storefront serves those
+routes, or set *Storefront URL* per channel to wherever your account area
+lives. *Settings → Preview* renders any kind with sample data; *Send test*
+delivers it to an address of your choice.
 
 SMTP comes from the `smtp` option, else `SMTP_SERVER`, `SMTP_PORT`
 (default 587; 465 = implicit TLS), `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM`.
@@ -355,19 +614,26 @@ never blocks a settlement or an order.
 Hosts that want their own templates can subscribe to `BusinessCreditEvent`
 on Vendure's `EventBus` (`type` is `application.received`,
 `application.approved`, `application.rejected`, `invoice.issued`,
-`account.suspended`, `account.reactivated`, `account.limit_changed`,
-`settlement.recorded`, …; `payload` carries the customer email, name,
+`account.created`, `account.suspended`, `account.reactivated`,
+`account.limit_changed`, `account.reviewed`, `account.review_due`,
+`settlement.recorded`, `invitation.created` (with `token` and `acceptUrl`),
+`invitation.accepted`, `member.added`, `member.removed`, `plan.created`,
+`plan.requested`, `plan.completed`, `plan.cancelled`,
+`loyalty.tier_changed`, …; `payload` carries the customer email, name,
 invoice number, amounts and due date).
 
 ## Tiers
 
 **Free:** accounts, credit limits with the audit trail, the Pay-on-Account
 handler and eligibility checker, invoices, manual settlements with
-allocation, the ledger, statements (view), the admin dashboard.
+allocation, the ledger, statements (view), review dates, the admin
+dashboard.
 
 **Licensed (or the 14-day evaluation):** card pay links (Stripe), reminders
 and dunning emails, late fees, auto-suspend, statement emails, CSV exports,
-credit applications from the storefront.
+credit applications from the storefront, and the 0.3.0 platform features —
+`invitations`, `auto_approval`, `members` (storefront member management),
+`payment_plans` and `loyalty` (the reward points programme).
 
 On the free tier a locked action answers HTTP 402
 `{ error: 'licence_required', feature }` (the admin UI shows a lock hint),
@@ -392,12 +658,21 @@ accepts `all` on listings.
 
 | Method | Path | Body / query → response |
 |---|---|---|
-| GET | `dashboard?channelId=` | `{ accountsByStatus, totalAccounts, totalExposureMinor, totalOverdueMinor, creditBalanceHeldMinor, dueIn7Days: { count, amountMinor }, openInvoiceCount, overdueInvoiceCount, pendingApplications, aging: { current, d1_30, d31_60, d61_90, d90plus }, topExposures: [...], currencyCode }` |
+| GET | `dashboard?channelId=` | `{ accountsByStatus, totalAccounts, totalExposureMinor, totalOverdueMinor, creditBalanceHeldMinor, dueIn7Days: { count, amountMinor }, openInvoiceCount, overdueInvoiceCount, pendingApplications, reviewsDue, aging: { current, d1_30, d31_60, d61_90, d90plus }, topExposures: [...], currencyCode }` |
 | GET | `config?channelId=` | `{ premium, config }` — see the config fields below; `channelId=all` → `{ premium, configs: [...] }` |
 | POST | `config` | `{ channelId?, ...patch }` → `{ config }` |
-| GET | `accounts?channelId&status&search&overdueOnly&page&pageSize` | `{ items: AccountRow[], total, page, pageSize }` — each row carries `exposureMinor, creditBalanceMinor, effectiveLimitMinor, availableMinor, overdueMinor, oldestOverdueDays, openInvoiceCount, customerName, customerEmail` |
+| GET | `accounts?channelId&status&search&overdueOnly&reviewDueOnly&page&pageSize` | `{ items: AccountRow[], total, page, pageSize }` — each row carries `exposureMinor, creditBalanceMinor, effectiveLimitMinor, availableMinor, overdueMinor, oldestOverdueDays, openInvoiceCount, reviewAt, reviewNote, reviewDue, customerName, customerEmail` |
 | POST | `accounts` | `{ customerId, channelId?, creditLimitMinor?, termsDays?, graceDays?, requirePurchaseOrder?, currencyCode?, companyName?, companyNumber?, vatNumber?, billingEmail?, notes?, status? }` → 201 `{ account }` (409 `no_customer` / `account_exists`) |
-| GET | `accounts/:id` | `{ account, availability, events, limitHistory, premium }` |
+| GET | `accounts/:id` | `{ account, availability, events, limitHistory, members, premium }` |
+| POST | `accounts/:id/review` | `{ note? }` → `{ account }` — review done, `reviewAt` moves on one cycle (409 `account_closed`) |
+| GET | `accounts/:id/members` | `{ items: [{ id, customerId, role, addedBy, createdAt, customerName, customerEmail }], owner: { customerId, name, email }, premium }` |
+| POST | `accounts/:id/members` | `{ email \| customerId, role: 'buyer' \| 'viewer' }` → 201 `{ member }` (404 `no_customer`, 409 `is_owner` / `already_member` / `owns_account`, 400 `bad_role`) |
+| POST | `accounts/:id/members/:memberId` | `{ role }` → `{ member }` |
+| DELETE | `accounts/:id/members/:memberId` | → `{ ok, member }` (404 `member_not_found`) |
+| GET | `invitations?channelId&status&email&page&pageSize` | `{ items: InvitationRow[], total, page, pageSize, premium }` — pending first; `status` is `pending` / `accepted` / `expired` / `revoked` / `all` |
+| POST | `invitations` | `{ channelId?, email, creditLimitMinor, termsDays?, companyName?, message?, currencyCode? }` → 201 `{ invitation }` incl. `token`, `acceptUrl`, `expiresAt`, `sentCount` (400 `email_required` / `bad_limit`, 409 `account_exists` / `invitation_pending`; premium) |
+| POST | `invitations/:id/revoke` · `invitations/:id/resend` | → `{ invitation }` (409 `invitation_accepted` / `not_pending`) |
+| GET | `invitations/:token` | **public** → `{ invitation: { status, email (masked), companyName, creditLimitMinor, termsDays, currencyCode, message, expiresAt, businessName, channelId } }` (404 `invitation_not_found`) |
 | POST | `accounts/:id` | `{ termsDays?, graceDays?, requirePurchaseOrder?, currencyCode?, companyName?, companyNumber?, vatNumber?, billingEmail?, notes? }` → `{ account }` |
 | POST | `accounts/:id/status` | `{ status: 'active' \| 'suspended' \| 'closed', reason? }` → `{ account }` (409 `exposure_outstanding` when closing with open invoices) |
 | POST | `accounts/:id/limit` | `{ newLimitMinor, kind: 'permanent' \| 'temporary', expiresAt?, reason? }` → `{ account }` (400 `bad_expiry`) |
@@ -410,17 +685,22 @@ accepts `all` on listings.
 | GET | `customers/search?q=&channelId=` | `{ items: [{ id, name, emailAddress, hasAccount, accountId, accountStatus }] }` |
 
 `availability` is `{ accountId, status, currencyCode, creditLimitMinor, effectiveLimitMinor, tempLimitMinor, tempLimitExpiresAt, exposureMinor, creditBalanceMinor, availableMinor, overdueMinor, oldestOverdueDays, overdueHold, termsDays, graceDays, requirePurchaseOrder }`.
+`InvitationRow` is `{ id, channelId, email, customerId, token, creditLimitMinor, termsDays, currencyCode, companyName, message, status, expiresAt, acceptedAt, accountId, sentCount, lastSentAt, createdBy, createdAt, updatedAt, acceptUrl }`.
 
-### Admin — invoices, settlements, statements
+### Admin — invoices, plans, settlements, statements
 
 | Method | Path | Body / query → response |
 |---|---|---|
 | GET | `invoices?accountId&channelId&customerId&status&overdueOnly&search&page&pageSize` | `{ items: InvoiceRow[], total, page, pageSize, premium }` — `status` is one of the six statuses or `open_any` |
-| GET | `invoices/:id` | `{ invoice, ledger, settlements }` |
+| GET | `invoices/:id` | `{ invoice, ledger, settlements, plan }` |
 | POST | `invoices/:id/write-off` | `{ note? }` → `{ ok, invoice }` |
 | POST | `invoices/:id/void` | `{ note? }` → `{ ok, invoice }` (409 `invoice_has_payments`) |
 | POST | `invoices/:id/fee` | `{ amountMinor, note? }` → `{ ok, invoice }` |
 | POST | `invoices/:id/pay-link` | `{ successUrl?, cancelUrl?, invoiceIds? }` → `{ ok, url, sessionId, amountMinor, currencyCode, invoiceIds }` (premium) |
+| GET | `invoices/:id/plan` | `{ plan: PlanRow \| null, premium }` — the active plan, else the latest |
+| POST | `invoices/:id/plan` | `{ instalments: n \| [{ dueAt, amountMinor }], startAt?, intervalDays?, note? }` → 201 `{ ok, plan, invoice }` (400 `invalid_instalments` / `instalments_mismatch` / …, 409 `invoice_not_open` / `plan_exists`; premium `payment_plans`) |
+| POST | `invoices/:id/plan/cancel` | `{ note? }` → `{ ok, plan, invoice }` (404 `plan_not_found`) |
+| GET | `plans?channelId&accountId&invoiceId&status&page&pageSize` | `{ items: PlanRow[], total, page, pageSize, premium }` — active first |
 | GET | `settlements?accountId&channelId&method&status&page&pageSize` | `{ items: SettlementRow[], total, page, pageSize }` |
 | POST | `settlements` | `{ accountId, method, amountMinor, reference?, providerRef?, receivedAt?, allocations?: [{ invoiceId, amountMinor }] \| 'auto', note? }` → 201 `{ ok, settlement, duplicate, paidInvoiceIds }` (200 when `duplicate`) |
 | POST | `settlements/:id/refund` | `{ amountMinor, note? }` → `{ ok, settlement }` |
@@ -438,6 +718,25 @@ accepts `all` on listings.
 `InvoiceRow` is `{ id, accountId, channelId, customerId, orderId, orderCode, invoiceNumber, currencyCode, amountMinor, paidMinor, lateFeeMinor, balanceMinor, status, issuedAt, dueAt, paidAt, daysOverdue, purchaseOrder, remindersSent, lastReminderAt, lastFeeAppliedAt, payLinkRef, notes, createdAt, updatedAt, companyName?, customerName?, customerEmail? }`.
 `SettlementRow` is `{ id, accountId, channelId, method, status, amountMinor, currencyCode, reference, providerRef, receivedAt, allocations: [{ invoiceId, amountMinor, refundedMinor? }], unallocatedMinor, refundedMinor, note, actorName, createdAt, updatedAt }`.
 `LedgerRow` is `{ id, kind, amountMinor, currencyCode, invoiceId, invoiceNumber, orderCode, settlementId, settlementMethod, orderId, reference, note, actorName, createdAt }`.
+`PlanRow` is `{ id, invoiceId, accountId, channelId, status, instalments: [{ n, dueAt, amountMinor, paidMinor, status: 'due' \| 'paid' \| 'overdue', remindersSent? }], note, createdBy, createdAt, updatedAt, totalMinor, paidMinor, remainingMinor, nextDueAt, nextInstalment, paidCount, overdueCount, invoiceNumber?, currencyCode?, invoiceStatus?, companyName?, customerEmail? }`.
+
+### Admin — loyalty (`/business-credit/loyalty`)
+
+| Method | Path | Body / query → response |
+|---|---|---|
+| GET | `config?channelId` | `{ config, premium, defaults: { tiers } }` |
+| POST | `config` | `{ channelId?, ...patch }` → `{ ok, config }` (premium) |
+| GET | `accounts?channelId&search&tier&page&pageSize` | `{ items: [{ id, channelId, customerId, balancePoints, lifetimePoints, tier, customerName, customerEmail, balanceValueMinor, createdAt, updatedAt }], total, page, pageSize, premium }` — by lifetime points |
+| GET | `accounts/:customerId?channelId` | `{ account, summary, transactions, premium }` (404 `no_loyalty_account`) |
+| POST | `accounts/:customerId/adjust` | `{ points, note?, channelId? }` → `{ ok, account, tx }` — positive counts towards tiers (400 `invalid_points` / `insufficient_points`; premium) |
+| GET | `transactions?channelId&customerId&orderId&kind&status&page&pageSize` | `{ items: LoyaltyTxRow[], total, page, pageSize, premium }` |
+| GET | `stats?channelId` | `{ channelId, currencyCode, premium, enabled, members, pointsOutstanding, valueOutstandingMinor, pendingRedeemPoints, earnedLast30d, redeemedLast30d, redeemedValueLast30dMinor, expiredLast30d, tiers: [{ name, members }], cron: { nextRunAt, running } }` |
+| GET | `top-customers?channelId&limit` | `{ items, premium }` |
+| GET | `export.csv?kind=accounts\|transactions&channelId&customerId` | CSV download (premium `exports`) |
+| POST | `run` | `{ expire? }` → `{ ok, trigger, ranAt, sweep: { scanned, released, surchargesRemoved, finalised, errors }, expiry: { premium, accounts, expired, pointsExpired, errors } \| null }` (409 `already_running`) |
+| GET | `preview?amountMinor=` | **public** → `{ enabled, points, programmeName, multiplier, tier }` — the shopper's tier when signed in |
+
+`LoyaltyTxRow` is `{ id, loyaltyAccountId, channelId, customerId, kind: 'earn' \| 'bonus' \| 'redeem' \| 'release' \| 'reversal' \| 'expire' \| 'adjust', points (signed), orderId, orderCode, surchargeId, valueMinor, status: 'final' \| 'pending' \| 'released', note, expiresAt, actorName, createdAt }`.
 
 ### Admin — dunning, plugin, licence
 
@@ -455,17 +754,31 @@ accepts `all` on listings.
 
 | Method | Path | Body / query → response |
 |---|---|---|
-| GET | `account` | `{ account, availability, funds: { heldMinor, currencyCode }, canApply, pendingApplication }` — `account` is `null` without one; otherwise `{ id, accountRef, status, currencyCode, creditLimitMinor, effectiveLimitMinor, tempLimitExpiresAt, termsDays, requirePurchaseOrder, companyName, companyNumber, vatNumber, billingEmail, holdReason, approvedAt, suspendedAt, createdAt }` |
-| POST | `apply` | `{ companyName, companyNumber?, vatNumber?, contactName?, phone?, website?, requestedLimitMinor?, requestedTermsDays?, tradingSince?, tradeReferences?, message? }` → 201 `{ application }` (402 without a licence, 403 `applications_disabled`, 409 `account_exists` / `application_pending`) |
+| GET | `account` | `{ account, availability, funds: { heldMinor, currencyCode }, role, isOwner, memberManagement, canApply, pendingApplication }` — `account` is `null` without one (own or via membership); otherwise `{ id, accountRef, status, currencyCode, creditLimitMinor, effectiveLimitMinor, tempLimitExpiresAt, termsDays, requirePurchaseOrder, companyName, companyNumber, vatNumber, billingEmail, holdReason, approvedAt, suspendedAt, createdAt }`; `role` is `owner` / `buyer` / `viewer` |
+| POST | `apply` | `{ companyName, companyNumber?, vatNumber?, contactName?, phone?, website?, requestedLimitMinor?, requestedTermsDays?, tradingSince?, tradeReferences?, message? }` → 201 `{ application, account, availability, autoApproved }` — `account` is set when the channel's rule approved it on the spot (402 without a licence, 403 `applications_disabled`, 409 `account_exists` / `application_pending`) |
 | GET | `application` | `{ application }` — the latest, or `null` |
 | POST | `application/withdraw` | `{ id? }` → `{ application }` |
+| GET | `members` | `{ items: [{ id, customerId, role, name, email, createdAt }], role, isOwner, canManage, owner: { customerId, name, email } }` (owner or buyer; 403 for a viewer, 404 `no_account`) |
+| POST | `members` | `{ email, role: 'buyer' \| 'viewer' }` → 201 `{ member }` (owner only: 403 `forbidden`; 402 `licence_required`; 403 `member_management_disabled`; 404 `no_customer`; 409 `is_owner` / `already_member` / `owns_account`) |
+| DELETE | `members/:memberId` | → `{ ok, member }` (same gates) |
+| POST | `invitations/accept` | `{ token }` → 201 `{ invitation: { id, status, companyName, acceptedAt }, account, availability }` (400 `token_required`, 403 `email_mismatch`, 404 `invitation_not_found`, 409 `invitation_expired` / `invitation_not_pending` / `account_exists`) |
 | GET | `invoices?status&page&pageSize` | `{ items, total, page, pageSize, cardPayLinks }` (`{ account: null, items: [] }` without an account) |
-| GET | `invoices/:id` | `{ invoice, ledger, settlements, cardPayLinks }` — admin-only fields stripped; 404 for another customer's invoice |
+| GET | `invoices/:id` | `{ invoice, ledger, settlements, plan, cardPayLinks, planRequests }` — admin-only fields stripped; `plan` is the active or completed plan without its internal note; 404 for another customer's invoice |
+| POST | `invoices/:id/plan/request` | `{ instalments (2–60), message? }` → 202 `{ ok, invoiceId, invoiceNumber, instalments, message, requestedAt }` — emails the merchant, creates nothing (402 without a licence, 403 `plan_requests_disabled`, 404 `invoice_not_found`, 409 `invoice_not_open` / `plan_exists`, 400 `invalid_instalments`) |
 | POST | `invoices/pay-link` | `{ invoiceIds, successUrl, cancelUrl }` → `{ ok, url, sessionId, amountMinor, currencyCode, invoiceIds }` (premium) |
 | POST | `top-up` | `{ amountMinor, successUrl?, cancelUrl? }` → `{ ok, url, sessionId, amountMinor, currencyCode }` — Stripe Checkout that adds prepaid funds (premium; 404 `no_account`, 409 `stripe_not_configured`) |
 | GET | `settlements?page&pageSize` | `{ items, total, page, pageSize, fundsHeldMinor }` — the customer's payments, deposits and top-ups (admin-only fields stripped) |
 | GET | `statement?from&to&format=html` | the statement (JSON, or the rendered page) |
 | GET | `ledger?page&pageSize` | `{ items, total, page, pageSize, balanceMinor }` |
+
+### Storefront — `/business-credit/my/loyalty`
+
+| Method | Path | Body / query → response |
+|---|---|---|
+| GET | `/` | `{ enabled, programmeName, balancePoints, balanceValueMinor, currencyCode, lifetimePoints, tier, nextTier: { name, pointsToGo } \| null, expiringSoon: { points, at } \| null, earnRate: { pointsPer100Minor, multiplier }, redeem: { minPoints, maxPercent, valueMinorPerPoint }, pendingRedemption: { points, valueMinor, orderCode } \| null }` — or `{ enabled: false, programmeName }` |
+| GET | `transactions?page&pageSize` | `{ enabled, items, total, page, pageSize }` (admin-only fields stripped) |
+| POST | `redeem` | `{ points }` → `{ ok, pointsRedeemed, valueMinor, order: { code, totalWithTax } }` — adds the `LOYALTY-POINTS` surcharge to the active order (400 `invalid_points` / `below_minimum` / `insufficient_points` / `over_max_percent` with `maxPoints`, 402 without a licence, 404 `no_active_order`, 409 `loyalty_disabled` / `order_not_editable`) |
+| POST | `unredeem` | → `{ ok, pointsReleased, order: { code, totalWithTax } }` |
 
 ### Channel config fields
 
@@ -476,7 +789,11 @@ comma list), `autoSuspendAfterDays` (null = never), `lateFeePercentMonthly`
 (null = none), `lateFeeGraceDays` (0), `requirePurchaseOrder` (off),
 `allowStorefrontApplications` (on), `cardSettlements` (on),
 `remittanceText`, `businessName`, `notifyEmail`, `replyTo`,
-`storefrontBaseUrl`, `emailFooter`.
+`storefrontBaseUrl`, `emailFooter`; 0.3.0: `autoApproveEnabled` (off),
+`autoApproveMaxLimitMinor` (0), `autoApproveMinOrders` (1),
+`autoApproveMinSpendMinor` (0), `autoApproveRequireCompanyNumber` (on),
+`reviewEveryMonths` (12; 0 = off), `invitationDays` (14),
+`allowCustomerPlanRequests` (on), `allowMemberManagement` (on).
 
 ## Storefront integration
 
@@ -570,10 +887,99 @@ window.location.href = topUp.url;
 // GET /business-credit/my/settlements lists the top-up (method 'card') with fundsHeldMinor.
 ```
 
-Serve `/account/credit` and `/account/credit/invoices/:id` (or point
-*Storefront URL* at your equivalents) — the reminder and statement emails
-link there. `GET /business-credit/my/statement?format=html` gives you a
-ready-made statement page if you would rather embed it than build one.
+**Members** — on the account page, show who else uses the account and let
+the holder manage them:
+
+```ts
+const { account, role, isOwner, memberManagement } = await (await fetch(`${API}/business-credit/my/account`, { headers })).json();
+// role: 'owner' | 'buyer' | 'viewer' — a buyer/viewer sees the company's account, invoices and statements
+if (role !== 'viewer') {
+    const { items, canManage, owner } = await (await fetch(`${API}/business-credit/my/members`, { headers })).json();
+    // list owner + items; when canManage (owner, licensed, channel switch on) offer:
+    await fetch(`${API}/business-credit/my/members`, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ email, role: 'buyer' }) });
+    await fetch(`${API}/business-credit/my/members/${memberId}`, { method: 'DELETE', headers });
+}
+// At checkout a viewer sees business-credit with isEligible:false and the "role does not allow" message.
+```
+
+**Accept an invitation** at `/account/credit/accept?token=…` (the route the
+invitation email links to):
+
+```ts
+const token = new URLSearchParams(location.search).get('token');
+const { invitation } = await (await fetch(`${API}/business-credit/invitations/${token}`)).json(); // public
+// invitation.status 'pending' → show businessName, companyName, creditLimitMinor, termsDays, message, expiresAt
+// invitation.email is masked ("in***@example.com") — ask the visitor to sign in / register with that address
+const res = await fetch(`${API}/business-credit/my/invitations/accept`, {
+    method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ token }),
+});
+// 201 → { account, availability }: they can pay on account right away
+// 403 email_mismatch → signed in as someone else; 409 invitation_expired / invitation_not_pending / account_exists
+```
+
+**Ask for a payment plan** from the invoice page (`plan` is present when
+one exists):
+
+```ts
+const { invoice, plan, planRequests } = await (await fetch(`${API}/business-credit/my/invoices/${id}`, { headers })).json();
+// plan?.instalments → [{ n, dueAt, amountMinor, paidMinor, status }], plan.nextDueAt, plan.remainingMinor
+if (!plan && planRequests && invoice.balanceMinor > 0) {
+    await fetch(`${API}/business-credit/my/invoices/${id}/plan/request`, {
+        method: 'POST', headers: { ...headers, 'content-type': 'application/json' },
+        body: JSON.stringify({ instalments: 3, message: 'Could we spread this over three months?' }),
+    }); // 202 — the merchant is emailed and sets the plan up in the admin
+}
+```
+
+**Reward points panel** (`/account/rewards`, where the tier email links):
+
+```ts
+const p = await (await fetch(`${API}/business-credit/my/loyalty`, { headers })).json();
+if (p.enabled) {
+    // "You have 1,250 HULO Rewards points (worth £12.50) · Silver · 750 points to Gold"
+    // p.balancePoints, p.balanceValueMinor, p.currencyCode, p.tier, p.nextTier?.pointsToGo
+    // "Earn 1.5 points per £1 at your tier": p.earnRate.pointsPer100Minor × p.earnRate.multiplier
+    // p.expiringSoon → "300 points expire on 1 March"
+    // p.redeem → the rules for the slider at checkout (minPoints, maxPercent, valueMinorPerPoint)
+    const { items } = await (await fetch(`${API}/business-credit/my/loyalty/transactions`, { headers })).json();
+    // history: kind earn/redeem/release/reversal/expire/adjust/bonus, points (signed), orderCode, createdAt
+}
+```
+
+**Product page preview** — "earn N points with this purchase" (public;
+send the session token to use the shopper's tier):
+
+```ts
+const { enabled, points, programmeName } = await (await fetch(`${API}/business-credit/loyalty/preview?amountMinor=${variant.priceWithTax}`, { headers })).json();
+if (enabled && points > 0) badge(`Earn ${points} ${programmeName} points`);
+```
+
+**Redeem at checkout** — before `addPaymentToOrder`, while the order is
+still editable:
+
+```ts
+const redeem = await fetch(`${API}/business-credit/my/loyalty/redeem`, {
+    method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ points: 500 }),
+});
+if (redeem.ok) {
+    const { valueMinor, order } = await redeem.json(); // order.totalWithTax already reflects the discount
+    // Re-query activeOrder: it carries a surcharge { sku: 'LOYALTY-POINTS', description: 'HULO Rewards: 500 points', priceWithTax: -500 }
+} else {
+    const { error, message, maxPoints } = await redeem.json(); // below_minimum / insufficient_points / over_max_percent (+ maxPoints you may offer instead)
+}
+// Changed their mind: POST /business-credit/my/loyalty/unredeem → the surcharge goes and the points come back.
+// Placing the order makes the redemption final; cancelling the order later returns the points.
+```
+
+**Confirmation page** — the points earned arrive a moment after
+`PaymentSettled` (event-driven); read `GET /business-credit/my/loyalty` or
+show the preview figure. A tier change is emailed to the customer.
+
+Serve `/account/credit`, `/account/credit/invoices/:id`,
+`/account/credit/accept` and `/account/rewards` (or point *Storefront URL*
+at your equivalents) — the emails link there.
+`GET /business-credit/my/statement?format=html` gives you a ready-made
+statement page if you would rather embed it than build one.
 
 ## Database tables
 
@@ -586,10 +992,20 @@ ready-made statement page if you would rather embed it than build one.
 | `business_credit_invoice` | Invoices with amounts, fees, payments, status, PO, reminders sent, pay-link reference. |
 | `business_credit_ledger` | The signed money movements (`charge`, `payment`, `credit_note`, `write_off`, `fee`, `adjustment`, `refund`). |
 | `business_credit_settlement` | Money in, its allocations and unallocated remainder, provider reference. |
-| `business_credit_event` | The audit log (`account.created`, `account.limit_changed`, `application.approved`, `invoice.issued`, `settlement.recorded`, `invoice.overdue`, `reminder.sent`, `fee.applied`, `account.suspended`, …). |
+| `business_credit_event` | The audit log (`account.created`, `account.limit_changed`, `application.approved`, `invoice.issued`, `settlement.recorded`, `invoice.overdue`, `reminder.sent`, `fee.applied`, `account.suspended`, `member.added`, `invitation.created`, `account.reviewed`, `plan.created`, `loyalty.tier_changed`, …). |
+| `business_credit_invitation` | Invitations: email, token, limit, terms, company, message, status, expiry, who accepted into which account, send count. |
+| `business_credit_member` | Members of an account (`accountId`, `customerId`, `role`, `addedBy`). |
+| `business_credit_plan` | Payment plans: invoice, status and the `instalments` JSON (`n`, `dueAt`, `amountMinor`, `paidMinor`, `status`, `remindersSent`). |
+| `business_credit_loyalty_config` | One row per channel: programme name, earn and redeem rates, minimum, cap, expiry, signup bonus, tiers. |
+| `business_credit_loyalty_account` | One per customer per channel: `balancePoints`, `lifetimePoints`, `tier`. |
+| `business_credit_loyalty_tx` | The points ledger (`earn`, `bonus`, `redeem`, `release`, `reversal`, `expire`, `adjust`; signed `points`, order and surcharge references, `status`, `expiresAt`). |
 
-Vendure's own tables are only read (`customer`, `channel`, `payment_method`).
-Dates are `DATETIME(3)` in UTC; money is `BIGINT` minor units.
+Vendure's own tables are only read (`customer`, `channel`, `payment_method`,
+`order` for the auto-approval facts). Dates are `DATETIME(3)` in UTC; money
+is `BIGINT` minor units. New columns on existing tables (`reviewAt`,
+`reviewNote` on the account; the auto-approval, review, invitation and
+switch fields on the config) are added on boot with `ALTER TABLE … ADD
+COLUMN` when missing.
 
 ## Licence & billing
 
@@ -628,8 +1044,22 @@ is paid. Record the settlement (or the webhook does) and the next order goes
 through.
 
 **Multiple channels?** Everything is per channel: config, accounts,
-invoice numbering, the payment method, the Stripe key and webhook secret.
-A customer can have one account per channel.
+invoice numbering, the payment method, the Stripe key and webhook secret,
+the loyalty programme. A customer can have one account per channel (and be
+a member of one).
+
+**Can one company have several people ordering?** Yes — the account holder
+adds them as members (`buyer` to order, `viewer` to look). Their orders
+raise invoices on the company account; the holder's billing email gets the
+invoice and reminder emails.
+
+**Does an instalment plan stop the late fee?** While the plan is active,
+yes. Miss an instalment and the invoice is overdue again (reminders, hold);
+cancel the plan and fees pick up where they left off.
+
+**Do points expire?** After `expiryMonths` (12 by default), oldest first,
+on the 1st of the month. Set it to `null` for points that never expire.
+Expiry never changes a customer's tier.
 
 **Postgres?** Yes — the SQL is written once and translated by the licence
 SDK's dialect adapter, the same way the other HULO plugins work.

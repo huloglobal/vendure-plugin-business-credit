@@ -1,4 +1,4 @@
-import type { InvoiceStatus, LedgerKind, SettlementMethod, SettlementStatus } from '../schema';
+import type { InvoiceStatus, LedgerKind, PlanStatus, SettlementMethod, SettlementStatus } from '../schema';
 
 /** Row of `business_credit_invoice` with the derived `balanceMinor` / `daysOverdue`. */
 export interface InvoiceRow {
@@ -219,6 +219,77 @@ export interface StatementBranding {
     remittanceText?: string | null;
     emailFooter?: string | null;
     currencyCode?: string | null;
+}
+
+// ── Payment plans ───────────────────────────────────────────────────
+export type InstalmentStatus = 'due' | 'paid' | 'overdue';
+
+/** One entry of `business_credit_plan.instalments` (JSON). */
+export interface Instalment {
+    n: number;
+    /** ISO date-time. */
+    dueAt: string;
+    amountMinor: number;
+    paidMinor: number;
+    status: InstalmentStatus;
+    /** Reminder schedule days already sent for this instalment (dunning). */
+    remindersSent?: number[];
+}
+
+export interface InstalmentSpec {
+    dueAt: string | Date;
+    amountMinor: number;
+}
+
+export interface CreatePlanInput {
+    /** Number of equal instalments, or an explicit schedule adding up to the balance. */
+    instalments: number | InstalmentSpec[];
+    /** First due date for an equal split (default `now + intervalDays`). */
+    startAt?: string | Date | null;
+    /** Days between equal instalments (default 30). */
+    intervalDays?: number | null;
+    note?: string | null;
+}
+
+export interface RequestPlanInput {
+    instalments: number;
+    message?: string | null;
+}
+
+export interface PlanRow {
+    id: number;
+    invoiceId: number;
+    accountId: number;
+    channelId: number;
+    status: PlanStatus;
+    instalments: Instalment[];
+    note: string | null;
+    createdBy: string | null;
+    createdAt: string;
+    updatedAt: string;
+    // ── derived ──
+    totalMinor: number;
+    paidMinor: number;
+    remainingMinor: number;
+    nextDueAt: string | null;
+    nextInstalment: number | null;
+    paidCount: number;
+    overdueCount: number;
+    // ── joined from the invoice / account for listings ──
+    invoiceNumber?: string | null;
+    currencyCode?: string | null;
+    invoiceStatus?: InvoiceStatus | null;
+    companyName?: string | null;
+    customerEmail?: string | null;
+}
+
+export interface PlanFilters {
+    channelId?: number;
+    accountId?: number;
+    invoiceId?: number;
+    status?: PlanStatus | 'all';
+    page?: number;
+    pageSize?: number;
 }
 
 /** Thrown by the services; controllers map `status` straight to HTTP. */

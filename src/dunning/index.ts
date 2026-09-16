@@ -1,8 +1,9 @@
 /**
- * Module C — reminders, late fees, auto-suspend, statement emails and the
- * transactional customer emails. Registered by `src/plugin.ts`.
+ * Module C — reminders (instalment-aware for payment plans), late fees,
+ * auto-suspend, statement emails, invitation expiry, review reminders and
+ * the transactional customer emails. Registered by `src/plugin.ts`.
  */
-export { DunningService, STOREFRONT_PATHS, toDunningConfig } from './dunning.service';
+export { DunningService, STOREFRONT_PATHS, REVIEW_DUE_REPEAT_DAYS, toDunningConfig } from './dunning.service';
 export { DunningCron, DUNNING_DEFAULT_CRON } from './dunning.cron';
 export { MailerService } from './mailer.service';
 export type { MailSender } from './mailer.service';
