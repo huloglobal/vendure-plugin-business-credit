@@ -30,6 +30,9 @@ import { T } from '../schema';
  *   member.added / member.removed — multi-user account membership (e-mail the member)
  *   account.reviewed     — an admin completed a credit review
  *   account.review_due   — published by the dunning cron (module P) when `reviewAt` has passed
+ *
+ * @docsCategory Events
+ * @category Events
  */
 export class BusinessCreditEvent extends VendureEvent {
     constructor(

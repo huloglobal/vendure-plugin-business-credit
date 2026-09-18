@@ -159,6 +159,9 @@ interface AccountLite {
  * applied to an invoice the service writes a net-zero pair (`adjustment`
  * +X without invoice, `payment` −X against the invoice) so the invoice
  * history is complete and the account balance is unchanged.
+ *
+ * @docsCategory Services
+ * @category Services
  */
 @Injectable()
 export class SettlementsService implements OnModuleInit {

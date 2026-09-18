@@ -97,6 +97,9 @@ interface OpenInvoiceLite extends InvoiceLike {
  * Accounts, limits, applications, invoice issue side and the audit log.
  * Raw SQL via the licence-SDK dialect adapter; no TypeORM entities (the
  * hosts run with plugin migrations off).
+ *
+ * @docsCategory Services
+ * @category Services
  */
 @Injectable()
 export class AccountsService implements OnModuleInit {

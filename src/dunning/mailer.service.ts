@@ -25,6 +25,9 @@ export type MailSender = (message: {
  * a missing configuration or a transport error comes back as `{ok:false,
  * reason}` so a failed email can never break a settlement or a cron run.
  * Passwords are never returned or logged.
+ *
+ * @docsCategory Services
+ * @category Services
  */
 @Injectable()
 export class MailerService {

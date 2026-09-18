@@ -52,6 +52,9 @@ function dateOnly(iso: string): string {
  * running balance, closing balance, aging of what is still open. Rendered
  * to HTML for the admin preview / customer page and to text for emails
  * (Module C sends them).
+ *
+ * @docsCategory Services
+ * @category Services
  */
 @Injectable()
 export class StatementsService implements OnModuleInit {

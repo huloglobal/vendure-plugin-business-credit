@@ -122,6 +122,9 @@ interface TxInsert {
  * credits (earn, bonus, positive adjust) minus reversals and drives tiers.
  * A tier change publishes `BusinessCreditEvent('loyalty.tier_changed', …)`
  * which the dunning module emails.
+ *
+ * @docsCategory Services
+ * @category Services
  */
 @Injectable()
 export class LoyaltyService implements OnModuleInit {

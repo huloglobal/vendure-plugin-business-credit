@@ -112,6 +112,9 @@ interface InvoiceRow {
  * The `notify*` methods are public so a host (or a test) can call them
  * directly with an id. Every email path returns `{ok, reason}` and never
  * throws.
+ *
+ * @docsCategory Services
+ * @category Services
  */
 @Injectable()
 export class DunningService implements OnModuleInit {

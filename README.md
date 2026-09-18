@@ -2,6 +2,8 @@
 
 <p><img src="./logo.svg" width="56" height="56" alt=""></p>
 
+[![npm](https://img.shields.io/npm/v/@huloglobal/vendure-plugin-business-credit?label=npm)](https://www.npmjs.com/package/@huloglobal/vendure-plugin-business-credit) [![downloads](https://img.shields.io/npm/dm/@huloglobal/vendure-plugin-business-credit)](https://www.npmjs.com/package/@huloglobal/vendure-plugin-business-credit) ![Vendure](https://img.shields.io/badge/Vendure-3.5%20%E2%80%93%203.7-17b) ![databases](https://img.shields.io/badge/MySQL%20%7C%20MariaDB%20%7C%20PostgreSQL-ok-green) [![licence](https://img.shields.io/badge/licence-AGPL--3.0%20%2B%20commercial-blue)](https://huloglobal.com/vendure-plugins/business-credit/)
+
 Trade credit for Vendure B2B. A business customer applies for an account,
 you approve a limit and payment terms, and from then on they choose **Pay on
 account** at checkout: the order is placed and paid at once, an invoice with
@@ -15,6 +17,19 @@ that approve good customers on the spot, periodic reviews, instalment plans
 for a struggling invoice, prepaid funds, and reward points on every order.
 
 **Plugin page & pricing:** https://huloglobal.com/vendure-plugins/business-credit/
+
+## Quick start
+
+```bash
+yarn add @huloglobal/vendure-plugin-business-credit   # or npm install / pnpm add
+```
+
+1. Register `BusinessCreditPlugin.init({ publicBaseUrl, storefrontBaseUrl })` in `vendure-config.ts` (full options under [Install](#install)).
+2. Add `BusinessCreditPlugin.uiExtensions` to your `compileUiExtensions` call and rebuild the admin UI.
+3. Restart Vendure. The tables are created on first boot; there is no migration to run.
+4. In the admin, *Settings → Payment methods*, add **Pay on Account (business credit)** with the **Business credit account eligibility** checker.
+5. Open *Sales → Business credit* and click **Start 14-day free trial** to switch every premium feature on, or leave it on the free tier (see [Tiers](#tiers)).
+
 
 ## What it does
 
@@ -621,6 +636,15 @@ on Vendure's `EventBus` (`type` is `application.received`,
 `plan.requested`, `plan.completed`, `plan.cancelled`,
 `loyalty.tier_changed`, …; `payload` carries the customer email, name,
 invoice number, amounts and due date).
+
+## Compatibility
+
+Vendure `>=3.5.0 <4.0.0` (tested on 3.5, 3.6 and 3.7). MySQL, MariaDB and
+PostgreSQL through the licence SDK's dialect adapter. Node 20 LTS or newer.
+A boot-time check logs a non-fatal warning if `@vendure/core` is outside the
+declared range. The plugin exposes REST routes under `/business-credit`
+rather than GraphQL extensions; see [REST reference](#rest-reference).
+
 
 ## Tiers
 

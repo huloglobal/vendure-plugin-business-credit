@@ -52,6 +52,9 @@ export function getOptions(): BusinessCreditPluginOptions { return cachedOptions
  *   • prepaid funds, multi-user company accounts, invitations, auto-approval,
  *     review dates, payment plans and a reward-points programme
  *   • an admin dashboard and a storefront REST API for "my account"
+ *
+ * @docsCategory Plugin
+ * @category Plugin
  */
 @VendurePlugin({
     imports: [PluginCommonModule],
@@ -69,7 +72,7 @@ export function getOptions(): BusinessCreditPluginOptions { return cachedOptions
         MailerService, DunningService, DunningCron,
         LoyaltyService, LoyaltyCron,
     ],
-    compatibility: '^3.0.0',
+    compatibility: '>=3.5.0 <4.0.0',
     configuration: (config: RuntimeVendureConfig) => {
         const handlers = config.paymentOptions.paymentMethodHandlers;
         if (!handlers.some(h => h.code === businessCreditPaymentHandler.code)) handlers.push(businessCreditPaymentHandler);

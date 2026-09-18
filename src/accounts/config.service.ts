@@ -37,6 +37,9 @@ function intIn(v: unknown, min: number, max: number, fallback: number): number {
 /**
  * Per-channel settings (one `business_credit_config` row per channel,
  * created with defaults on first read) and the invoice-number sequence.
+ *
+ * @docsCategory Services
+ * @category Services
  */
 @Injectable()
 export class ConfigService implements OnModuleInit {
