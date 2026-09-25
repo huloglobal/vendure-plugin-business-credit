@@ -5,6 +5,31 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and this project
 adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-09-25
+
+Reliability and performance pass — no new features, no schema migration (two
+indexes, one unique index and one column are added on boot).
+
+### Fixed
+- **Credit limit race.** The limit check and the invoice insert for an order paid on account now run under a per-account database lock with availability re-read inside it, so two orders placed at the same moment can no longer both squeeze through the last of a limit. A lock held for more than 10 s declines with `account_busy`.
+- **Settlements on the same invoice.** `paidMinor` is now incremented in the database (`paidMinor = paidMinor + ?`) with the paid/part-paid status decided from the live row, instead of written back from a copy loaded earlier; two payments landing together can no longer overwrite each other.
+- **Duplicate Stripe settlements.** `providerRef` has a unique index; a webhook delivered twice concurrently inserts once and returns the existing settlement as `duplicate`.
+- **Crons across processes.** The daily dunning pass and the loyalty sweep take a cross-process lock (`GET_LOCK` on MariaDB/MySQL, `pg_try_advisory_lock` on Postgres). Late fees are additionally claimed with a conditional `UPDATE` on `lastFeeAppliedAt`, and monthly statements are claimed on a new `lastStatementPeriod` column before the email goes out — so an overlapping *Run now* or a second worker never charges or sends twice.
+- **Loyalty double-spend.** Redemptions and negative adjustments debit with a compare-and-set (`balancePoints >= ?`); two simultaneous redemptions can no longer take a balance negative. Points are held before the surcharge is added and given back if the order update fails.
+- **Tier downgrade email.** A downgrade after a cancellation is audited but no longer emails the customer "you have reached the … tier".
+- **Viewers** can no longer create pay links, top-ups or plan requests from the storefront (`403`).
+- **Closing an account** that still holds unallocated credit is refused (`credit_held`) until it is refunded.
+- **Due dates** cover the whole due day (23:59:59 UTC), so an invoice issued at 09:00 is not one second from overdue on its due date.
+- Licence settings report `crons.enabled` as it is resolved (`true` only when forced on this process); the evaluation lead request has a 10 s timeout.
+
+### Changed
+- **SMTP** uses one pooled transport (3 connections, 10 s connect/greeting and 30 s socket timeouts) instead of a fresh TLS+AUTH session per email; a failed send drops the pool so the next email reconnects.
+- **Channel config** is cached for 15 s per channel (every order, reminder and storefront page reads it); writes invalidate the cache.
+- `formatMinor` caches its `Intl.NumberFormat` and honours zero- and three-decimal currencies.
+- Plugin email columns are compared without `LOWER()` (they are stored lower-case), so the indexes are used.
+- New indexes: `idx_bci_channel_issued`, `idx_bce_channel_created`, `idx_bclt_channel_created` (the admin overview's loyalty stats no longer scan the whole transaction table).
+- The loyalty sweep loads only an order's surcharges instead of every relation.
+
 ## [0.3.1] - 2026-09-18
 
 ### Changed

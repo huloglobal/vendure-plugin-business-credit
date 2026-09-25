@@ -54,7 +54,7 @@ export class BusinessCreditLicenceController {
             smtpConfigured: !!(o.smtp?.host || process.env.SMTP_SERVER),
             stripeWebhookSecretConfigured: !!(o.stripeWebhookSecret || '').trim(),
             stripeWebhookRoute: '/business-credit/stripe-webhook',
-            crons: { enabled: o.crons?.enabled !== false, dailyAt: o.crons?.dailyAt || '07:00' },
+            crons: { enabled: o.crons?.enabled === true, dailyAt: o.crons?.dailyAt || '07:00' },
         });
     }
 
@@ -131,6 +131,7 @@ export class BusinessCreditLicenceController {
                 method: 'POST',
                 headers: { 'content-type': 'application/json' },
                 body: JSON.stringify({ plugin: BusinessCreditPlugin.getPackageName(), instanceId, email }),
+                signal: AbortSignal.timeout(10_000),
             });
             if (!resp.ok) return res.status(502).json({ error: 'upstream', status: resp.status });
             return res.json({ ok: true });

@@ -366,16 +366,22 @@ export class SettlementsService implements OnModuleInit {
 
     /** Apply `amountMinor` to an invoice's `paidMinor` and recompute its status. Returns true when it became paid. */
     private async creditInvoice(inv: InvoiceRow, amountMinor: number): Promise<{ paid: boolean; status: InvoiceStatus }> {
-        const newPaid = inv.paidMinor + amountMinor;
-        const total = inv.amountMinor + inv.lateFeeMinor;
-        let status: InvoiceStatus;
-        if (newPaid >= total) status = 'paid';
-        else if (inv.status === 'overdue') status = 'overdue';
-        else status = 'part_paid';
+        // Incremental, decided by the database from the row's current values
+        // (not the copy we loaded earlier), so two settlements landing on the
+        // same invoice at once cannot overwrite each other's `paidMinor`.
+        const openStatus: InvoiceStatus = inv.status === 'overdue' ? 'overdue' : 'part_paid';
         await this.db.query(
-            `UPDATE ${T.invoice} SET paidMinor = ?, status = ?, paidAt = ${status === 'paid' ? 'NOW(3)' : 'NULL'}, updatedAt = NOW(3) WHERE id = ?`,
-            [newPaid, status, inv.id],
+            `UPDATE ${T.invoice}
+                SET paidMinor = paidMinor + ?,
+                    status = CASE WHEN paidMinor + ? >= amountMinor + lateFeeMinor THEN 'paid' ELSE ? END,
+                    paidAt = CASE WHEN paidMinor + ? >= amountMinor + lateFeeMinor THEN NOW(3) ELSE NULL END,
+                    updatedAt = NOW(3)
+              WHERE id = ?`,
+            [amountMinor, amountMinor, openStatus, amountMinor, inv.id],
         );
+        const [after] = await this.db.query(`SELECT status, paidMinor FROM ${T.invoice} WHERE id = ?`, [inv.id]);
+        let status: InvoiceStatus = (after?.status as InvoiceStatus) || openStatus;
+        inv.paidMinor = num(after?.paidMinor, inv.paidMinor + amountMinor);
         // A planned invoice: move the money through the instalments and let
         // the plan decide whether the invoice is still overdue.
         const planned = await this.syncPlanAfterPayment(inv.id, amountMinor, status);
@@ -433,14 +439,24 @@ export class SettlementsService implements OnModuleInit {
             throw new SettlementsError('write_off_requires_allocation', 'A write-off must be allocated in full to invoices', 400);
         }
 
-        const res = await this.db.query(
+        let res: any;
+        try {
+            res = await this.db.query(
             `INSERT INTO ${T.settlement} (accountId, channelId, method, status, amountMinor, currencyCode, reference, providerRef, receivedAt, allocations, unallocatedMinor, note, actorName, createdAt, updatedAt)
              VALUES (?, ?, ?, 'completed', ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(3), NOW(3))`,
             [accountId, account.channelId, method, amountMinor, account.currencyCode,
              input.reference ? String(input.reference).slice(0, 190) : null, providerRef, toSqlDateTime(receivedAt),
              JSON.stringify(allocation.allocations), allocation.unallocatedMinor, input.note ? String(input.note).slice(0, 500) : null, actor.slice(0, 190)],
             { needInsertId: true },
-        );
+            );
+        } catch (e: any) {
+            // Same provider reference inserted by a concurrent webhook delivery: the unique index wins.
+            if (providerRef && /duplicate|unique/i.test(String(e?.message || ''))) {
+                const existing = await this.findSettlementByProviderRef(providerRef);
+                if (existing) return { settlement: existing, duplicate: true, paidInvoiceIds: [] };
+            }
+            throw e;
+        }
         const settlementId = num(res?.insertId);
         const ledgerKind: LedgerKind = method === 'credit_note' ? 'credit_note' : method === 'write_off' ? 'write_off' : 'payment';
         const byId = new Map(open.map(i => [i.id, i]));
@@ -579,14 +595,27 @@ export class SettlementsService implements OnModuleInit {
     }
 
     /** Add a fee (late fee or other charge) to an open invoice. */
-    async addFee(invoiceId: number, amountMinor: number, note: string | null | undefined, actor = 'admin'): Promise<InvoiceRow> {
+    async addFee(
+        invoiceId: number, amountMinor: number, note: string | null | undefined, actor = 'admin',
+        opts: { notAppliedSince?: Date; appliedAt?: Date } = {},
+    ): Promise<InvoiceRow> {
         const fee = Math.floor(num(amountMinor, NaN));
         if (!Number.isFinite(fee) || fee <= 0) throw new SettlementsError('invalid_amount', 'Fee must be a positive integer in minor units', 400);
         const inv = await this.loadInvoiceRaw(invoiceId);
         if (!OPEN_INVOICE_STATUSES.includes(inv.status)) throw new SettlementsError('invoice_not_open', `Invoice ${inv.invoiceNumber} is ${inv.status}`, 409);
-        await this.db.query(
-            `UPDATE ${T.invoice} SET lateFeeMinor = lateFeeMinor + ?, lastFeeAppliedAt = NOW(3), updatedAt = NOW(3) WHERE id = ?`, [fee, inv.id],
+        // The periodic (dunning) fee is claimed conditionally: whoever moves
+        // `lastFeeAppliedAt` past the guard wins, so a second process running
+        // the same day cannot charge the period twice.
+        const guard = opts.notAppliedSince ? ' AND (lastFeeAppliedAt IS NULL OR lastFeeAppliedAt < ?)' : '';
+        const appliedAt = opts.appliedAt ? toSqlDateTime(opts.appliedAt) : null;
+        const res = await this.db.query(
+            `UPDATE ${T.invoice} SET lateFeeMinor = lateFeeMinor + ?, lastFeeAppliedAt = ${appliedAt ? '?' : 'NOW(3)'}, updatedAt = NOW(3) WHERE id = ?${guard}`,
+            [fee, ...(appliedAt ? [appliedAt] : []), inv.id, ...(opts.notAppliedSince ? [toSqlDateTime(opts.notAppliedSince)] : [])],
+            { needAffected: true },
         );
+        if (opts.notAppliedSince && Number(res?.affectedRows ?? res?.rowCount ?? 1) === 0) {
+            throw new SettlementsError('fee_already_applied', `Invoice ${inv.invoiceNumber} already has a fee for this period`, 409);
+        }
         await this.insertLedger({
             accountId: inv.accountId, channelId: inv.channelId, kind: 'fee', amountMinor: fee, currencyCode: inv.currencyCode,
             invoiceId: inv.id, orderId: inv.orderId, reference: inv.invoiceNumber, note: note ?? 'Late fee', actorName: actor,
@@ -688,7 +717,9 @@ export class SettlementsService implements OnModuleInit {
         });
         let session;
         try {
-            session = await createCheckoutSession(apiKey, params, { fetchImpl: this.fetchImpl });
+            // A double-click within the same minute returns the same session instead of a second one.
+            const idempotencyKey = `bc-pay-${accountId}-${[...ids].sort((a, b) => a - b).join('_')}-${Math.floor(Date.now() / 60_000)}`;
+            session = await createCheckoutSession(apiKey, params, { fetchImpl: this.fetchImpl, idempotencyKey });
         } catch (e: any) {
             Logger.error(`Stripe checkout session failed for account ${accountId}: ${e?.message || e}`, loggerCtx);
             throw new SettlementsError('stripe_error', e?.message || 'Stripe request failed', 502);
@@ -724,7 +755,8 @@ export class SettlementsService implements OnModuleInit {
         });
         let session;
         try {
-            session = await createCheckoutSession(apiKey, params, { fetchImpl: this.fetchImpl });
+            const idempotencyKey = `bc-topup-${accountId}-${amount}-${Math.floor(Date.now() / 60_000)}`;
+            session = await createCheckoutSession(apiKey, params, { fetchImpl: this.fetchImpl, idempotencyKey });
         } catch (e: any) {
             Logger.error(`Stripe top-up session failed for account ${accountId}: ${e?.message || e}`, loggerCtx);
             throw new SettlementsError('stripe_error', e?.message || 'Stripe request failed', 502);

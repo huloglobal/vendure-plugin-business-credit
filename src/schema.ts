@@ -1,4 +1,5 @@
 import { DbAdapter } from '@huloglobal/vendure-licence-sdk';
+import { Logger } from '@vendure/core';
 
 /**
  * All tables of the plugin. One place, one owner, so every module shares the
@@ -372,7 +373,32 @@ export async function ensureBusinessCreditSchema(db: DbAdapter): Promise<void> {
     await addColumnIfMissing(db, T.config, 'invitationDays', 'INT NOT NULL DEFAULT 14');
     await addColumnIfMissing(db, T.config, 'allowCustomerPlanRequests', 'TINYINT NOT NULL DEFAULT 1');
     await addColumnIfMissing(db, T.config, 'allowMemberManagement', 'TINYINT NOT NULL DEFAULT 1');
+    // 0.3.2
+    await addColumnIfMissing(db, T.account, 'lastStatementPeriod', 'VARCHAR(7) NULL');
+    await addIndexIfMissing(db, T.invoice, 'idx_bci_channel_issued', '(channelId, issuedAt)');
+    await addIndexIfMissing(db, T.event, 'idx_bce_channel_created', '(channelId, createdAt)');
+    await addIndexIfMissing(db, T.loyaltyTx, 'idx_bclt_channel_created', '(channelId, createdAt)');
+    await addIndexIfMissing(db, T.settlement, 'uq_bcs_provider_ref', '(providerRef)', true);
     ensured = true;
+}
+
+/** Add an index when it does not exist yet. A unique index that cannot be
+ *  built over existing duplicate rows is logged and skipped, never fatal. */
+export async function addIndexIfMissing(db: DbAdapter, table: string, index: string, columns: string, unique = false): Promise<void> {
+    const rows: any[] = db.dialect === 'postgres'
+        ? await db.query(`SELECT COUNT(*) AS n FROM pg_indexes WHERE schemaname = current_schema() AND LOWER(tablename) = LOWER(?) AND LOWER(indexname) = LOWER(?)`, [table, index])
+        : await db.query(`SELECT COUNT(*) AS n FROM information_schema.statistics WHERE table_schema = DATABASE() AND LOWER(table_name) = LOWER(?) AND LOWER(index_name) = LOWER(?)`, [table, index]);
+    if (Number(rows?.[0]?.n ?? rows?.[0]?.N ?? 0) > 0) return;
+    try {
+        await db.query(`CREATE ${unique ? 'UNIQUE ' : ''}INDEX ${index} ON ${table} ${columns}`);
+    } catch (e: any) {
+        const msg = String(e?.message || '');
+        if (/duplicate entry|could not create unique|already exists|duplicate key name/i.test(msg)) {
+            if (!/already exists|duplicate key name/i.test(msg)) Logger.warn(`Could not create ${index} on ${table}: ${msg}`, 'BusinessCredit');
+            return;
+        }
+        throw e;
+    }
 }
 
 /** Add a column when it does not exist yet (MySQL/MariaDB + Postgres; unquoted

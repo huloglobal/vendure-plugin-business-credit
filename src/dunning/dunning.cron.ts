@@ -1,6 +1,8 @@
 import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
-import { Logger, ProcessContext } from '@vendure/core';
+import { Logger, ProcessContext, TransactionalConnection } from '@vendure/core';
+
+import { withDbLock } from '../db-lock';
 
 import { getPluginOptions } from '../runtime';
 import { DunningService } from './dunning.service';
@@ -29,6 +31,7 @@ export class DunningCron implements OnModuleInit, OnModuleDestroy {
     constructor(
         private service: DunningService,
         private processContext: ProcessContext,
+        private connection: TransactionalConnection,
     ) {
         const at = getPluginOptions().crons?.dailyAt;
         this.dailyAt = at && msUntilNextDailyAt(at, new Date()) !== null ? at : null;
@@ -98,7 +101,14 @@ export class DunningCron implements OnModuleInit, OnModuleDestroy {
         }
         this.running = true;
         try {
-            const r = await this.service.runDaily(now);
+            // One run at a time across every process (two workers, or the
+            // admin "Run now" on the server racing the worker's tick).
+            const locked = await withDbLock(this.connection.rawConnection, 'dunning', () => this.service.runDaily(now));
+            if (!locked.acquired) {
+                Logger.warn(`dunning run (${trigger}) skipped — another process holds the dunning lock`, loggerCtx);
+                return null;
+            }
+            const r = locked.result!;
             Logger.info(
                 `Dunning (${trigger}): ${r.scanned} unpaid invoice(s) scanned, ${r.markedOverdue} marked overdue, ${r.remindersSent} reminder(s), ` +
                 `${r.feesApplied} fee(s), ${r.suspended} suspended, ${r.tempLimitsExpired} temp limit(s) expired, ${r.statementsSent} statement(s), ` +

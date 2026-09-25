@@ -84,6 +84,7 @@ export class ShopSettlementsController {
             return res.status(402).json({ error: 'licence_required', feature: 'card_pay_links' });
         }
         if (!who.accountId) return res.status(404).json({ error: 'no_account' });
+        if (who.role === 'viewer') return res.status(403).json({ error: 'forbidden', message: 'Viewers cannot add funds' });
         try {
             const base = await this.config.resolveStorefrontBaseUrl(Number(ctx.channelId));
             const link = await this.settlements.createTopUpLink(who.accountId, Number(body?.amountMinor), {
@@ -115,6 +116,7 @@ export class ShopSettlementsController {
             return res.status(402).json({ error: 'licence_required', feature: 'card_pay_links' });
         }
         if (!who.accountId) return res.status(404).json({ error: 'no_account' });
+        if (who.role === 'viewer') return res.status(403).json({ error: 'forbidden', message: 'Viewers cannot pay invoices' });
         try {
             const ids = (Array.isArray(body?.invoiceIds) ? body!.invoiceIds! : []).map(Number);
             const link = await this.settlements.createPayLink(ids, {
@@ -151,6 +153,7 @@ export class ShopSettlementsController {
             return res.status(402).json({ error: 'licence_required', feature: 'payment_plans' });
         }
         if (!who.accountId) return res.status(404).json({ error: 'no_account' });
+        if (who.role === 'viewer') return res.status(403).json({ error: 'forbidden', message: 'Viewers cannot request payment plans' });
         try {
             const requested = await this.settlements.requestPlan(Number(id), { instalments: Number(body?.instalments), message: body?.message ?? null }, who.customerId, { accountId: who.accountId });
             return res.status(202).json(requested);

@@ -92,6 +92,12 @@ describe('lateFeeForPeriod (pro-rata monthly)', () => {
         expect(lateFeeForPeriod({ ...base, now: d('2026-08-30T00:00:00Z') })).toBeNull();
     });
 
+    it('a fee applied today, or 29 days ago, blocks another one (same-day re-run is a no-op)', () => {
+        const now = d('2026-09-30T00:00:00Z');
+        expect(lateFeeForPeriod({ ...base, lastFeeAppliedAt: now, now })).toBeNull();
+        expect(lateFeeForPeriod({ ...base, lastFeeAppliedAt: d('2026-09-01T00:00:00Z'), now })).toBeNull();
+    });
+
     it('a full monthly fee on day 30: 2% of £1,000 = £20', () => {
         const fee = lateFeeForPeriod({ ...base, now: d('2026-08-31T00:00:00Z') });
         expect(fee).toMatchObject({ feeMinor: 2000, days: 30 });

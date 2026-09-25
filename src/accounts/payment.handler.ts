@@ -79,15 +79,36 @@ export const businessCreditPaymentHandler = new PaymentMethodHandler({
             // Own account or a membership (buyer may order; viewer is declined by decideCredit).
             const resolved = await accountsService.resolveAccountForCustomer(channelId, Number(customerId));
             const account = resolved?.account ?? null;
-            const availability = account ? accountsService.availabilityFor(account) : null;
             const purchaseOrder = purchaseOrderFrom(metadata, order);
-            const decision = decideCredit(availability, amount, {
+            const decide = (availability: ReturnType<AccountsService['availabilityFor']> | null) => decideCredit(availability, amount, {
                 requirePo: !!account?.requirePurchaseOrder,
                 poProvided: !!purchaseOrder,
                 orderCurrencyCode: order.currencyCode,
                 role: resolved?.role ?? null,
             });
-            if (!decision.ok || !account || !availability) {
+            if (!account) {
+                const decision = decide(null);
+                Logger.info(`Pay on account declined for order ${order.code}: ${decision.reason}`, loggerCtx);
+                return declined(decision.reason || 'declined', decision.message || 'Pay on account is not available for this order.', {
+                    availableMinor: 0, creditLimitMinor: 0, currencyCode: order.currencyCode,
+                });
+            }
+            // The limit check and the invoice insert run under a per-account
+            // lock with availability re-read inside it, so two orders placed
+            // together cannot both squeeze through the last of the limit.
+            const svc = accountsService;
+            const outcome = await svc.withAccountLock(account.id, async () => {
+                const fresh = await svc.availability(account.id);
+                const decision = decide(fresh);
+                if (!decision.ok) return { declined: decision, availability: fresh, invoice: null };
+                const invoice = await svc.issueInvoiceForOrder(ctx, order, {
+                    accountId: account.id, purchaseOrder, amountMinor: amount, actor: resolved?.isOwner ? 'customer' : `member:${customerId}`,
+                });
+                return { declined: null, availability: fresh, invoice };
+            });
+            if (outcome.declined || !outcome.invoice) {
+                const decision = outcome.declined || { reason: 'declined', message: undefined };
+                const availability = outcome.availability;
                 Logger.info(`Pay on account declined for order ${order.code}: ${decision.reason}`, loggerCtx);
                 return declined(decision.reason || 'declined', decision.message || 'Pay on account is not available for this order.', {
                     availableMinor: availability?.availableMinor ?? 0,
@@ -95,9 +116,7 @@ export const businessCreditPaymentHandler = new PaymentMethodHandler({
                     currencyCode: availability?.currencyCode ?? order.currencyCode,
                 });
             }
-            const invoice = await accountsService.issueInvoiceForOrder(ctx, order, {
-                accountId: account.id, purchaseOrder, amountMinor: amount, actor: resolved?.isOwner ? 'customer' : `member:${customerId}`,
-            });
+            const invoice = outcome.invoice;
             let remittanceText: string | null = null;
             try { remittanceText = (await configService?.getConfig(channelId))?.remittanceText ?? null; } catch { /* optional */ }
             return {

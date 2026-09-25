@@ -1,6 +1,8 @@
 import { Injectable } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
-import { Logger, ProcessContext } from '@vendure/core';
+import { Logger, ProcessContext, TransactionalConnection } from '@vendure/core';
+
+import { withDbLock } from '../db-lock';
 
 import { getPluginOptions } from '../runtime';
 import { LoyaltyService } from './loyalty.service';
@@ -32,6 +34,7 @@ export class LoyaltyCron {
     constructor(
         private service: LoyaltyService,
         private processContext: ProcessContext,
+        private connection: TransactionalConnection,
     ) {}
 
     /** Worker only, unless the host forces crons on this process. */
@@ -71,10 +74,17 @@ export class LoyaltyCron {
         }
         this.running = true;
         try {
-            const sweep = await this.service.sweepPendingRedemptions(now);
-            const monthly = opts.expire === true || (trigger === 'cron' && now.getDate() === 1);
-            const expiry = monthly ? await this.service.expirePoints(now) : null;
-            return { trigger, ranAt: now.toISOString(), sweep, expiry };
+            const locked = await withDbLock(this.connection.rawConnection, 'loyalty', async () => {
+                const sweep = await this.service.sweepPendingRedemptions(now);
+                const monthly = opts.expire === true || (trigger === 'cron' && now.getDate() === 1);
+                const expiry = monthly ? await this.service.expirePoints(now) : null;
+                return { trigger, ranAt: now.toISOString(), sweep, expiry } as LoyaltyCronReport;
+            });
+            if (!locked.acquired) {
+                Logger.warn(`loyalty run (${trigger}) skipped — another process holds the loyalty lock`, loggerCtx);
+                return null;
+            }
+            return locked.result;
         } catch (e: any) {
             Logger.error(`loyalty run (${trigger}) failed: ${e?.message || e}`, loggerCtx);
             throw e;

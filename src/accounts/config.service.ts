@@ -41,12 +41,23 @@ function intIn(v: unknown, min: number, max: number, fallback: number): number {
  * @docsCategory Services
  * @category Services
  */
+const CONFIG_CACHE_MS = 15_000;
+
 @Injectable()
 export class ConfigService implements OnModuleInit {
     constructor(private connection: TransactionalConnection) {}
 
+    /** Short read cache: every order, reminder and shop page reads the channel config. */
+    private readonly cache = new Map<number, { value: ChannelConfig; until: number }>();
+
     private get db() {
         return adapterFor(this.connection.rawConnection);
+    }
+
+    /** Drop the cached config (after a write, or in tests that edit the table directly). */
+    invalidate(channelId?: number): void {
+        if (channelId === undefined) this.cache.clear();
+        else this.cache.delete(Number(channelId));
     }
 
     async onModuleInit() {
@@ -101,8 +112,14 @@ export class ConfigService implements OnModuleInit {
     async getConfig(channelId: number): Promise<ChannelConfig> {
         const id = Number(channelId);
         if (!Number.isFinite(id) || id <= 0) throw new BusinessCreditError(400, 'bad_channel', 'channelId is required');
+        const hit = this.cache.get(id);
+        if (hit && hit.until > Date.now()) return hit.value;
         const rows = await this.db.query(`SELECT * FROM ${T.config} WHERE channelId = ?`, [id]);
-        if (rows?.length) return this.rowToConfig(rows[0]);
+        if (rows?.length) {
+            const value = this.rowToConfig(rows[0]);
+            this.cache.set(id, { value, until: Date.now() + CONFIG_CACHE_MS });
+            return value;
+        }
         const currency = await this.channelCurrency(id);
         try {
             await this.db.query(
@@ -194,6 +211,7 @@ export class ConfigService implements OnModuleInit {
         sets.push('updatedAt = NOW(3)');
         params.push(Number(channelId));
         await this.db.query(`UPDATE ${T.config} SET ${sets.join(', ')} WHERE channelId = ?`, params);
+        this.invalidate(channelId);
         await writeEventRow(this.db, Number(channelId), null, 'config.updated', { changed }, actor);
         Logger.info(`Business-credit config updated for channel ${channelId}: ${changed.join(', ')}`, loggerCtx);
         return this.getConfig(channelId);

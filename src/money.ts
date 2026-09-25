@@ -1,12 +1,30 @@
 /** Integer-minor-unit money helpers shared by every module. */
 
-export function formatMinor(amountMinor: number | null | undefined, currency: string = 'GBP', locale = 'en-GB'): string {
-    const n = Number(amountMinor || 0) / 100;
+const FORMATTERS = new Map<string, { fmt: Intl.NumberFormat; divisor: number }>();
+
+/** A cached `Intl.NumberFormat` per locale|currency (a statement renders hundreds of amounts). */
+function formatterFor(locale: string, currency: string): { fmt: Intl.NumberFormat; divisor: number } | null {
+    const key = `${locale}|${currency}`;
+    const hit = FORMATTERS.get(key);
+    if (hit) return hit;
     try {
-        return new Intl.NumberFormat(locale, { style: 'currency', currency }).format(n);
+        const fmt = new Intl.NumberFormat(locale, { style: 'currency', currency });
+        const digits = fmt.resolvedOptions().maximumFractionDigits ?? 2;
+        const entry = { fmt, divisor: 10 ** digits };
+        if (FORMATTERS.size > 200) FORMATTERS.clear();
+        FORMATTERS.set(key, entry);
+        return entry;
     } catch {
-        return `${currency} ${n.toFixed(2)}`;
+        return null;
     }
+}
+
+/** Minor units → a localised amount, honouring zero- and three-decimal currencies (JPY, KWD). */
+export function formatMinor(amountMinor: number | null | undefined, currency: string = 'GBP', locale = 'en-GB'): string {
+    const minor = Number(amountMinor || 0);
+    const f = formatterFor(locale, String(currency || 'GBP').toUpperCase());
+    if (!f) return `${currency} ${(minor / 100).toFixed(2)}`;
+    return f.fmt.format(minor / f.divisor);
 }
 
 export function toMinor(value: unknown): number {

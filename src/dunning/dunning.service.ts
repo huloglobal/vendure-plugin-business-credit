@@ -328,15 +328,15 @@ export class DunningService implements OnModuleInit {
                     if (!premium) { noteLocked('late_fees'); report.skipped.fees++; continue; }
                     try {
                         const note = `Late payment fee: ${cfg.lateFeePercentMonthly}% per month on ${formatMinor(balanceOf(inv), inv.currencyCode)} for ${fee.days} day(s) (${fee.from.toISOString().slice(0, 10)} → ${fee.to.toISOString().slice(0, 10)})`;
-                        await this.settlements.addFee(inv.id, fee.feeMinor, note, ACTOR);
-                        await this.db.query(
-                            `UPDATE ${T.invoice} SET lastFeeAppliedAt = ?, updatedAt = NOW(3) WHERE id = ?`,
-                            [toSqlDateTime(now), inv.id],
-                        );
+                        // Guarded: the fee is only booked if nobody has applied one since `fee.from`.
+                        await this.settlements.addFee(inv.id, fee.feeMinor, note, ACTOR, { notAppliedSince: fee.from, appliedAt: now });
                         inv.lateFeeMinor += fee.feeMinor;
                         inv.lastFeeAppliedAt = now;
                         report.feesApplied++;
-                    } catch (e) { fail(`late fee ${inv.invoiceNumber}`, e); }
+                    } catch (e: any) {
+                        if (e?.code === 'fee_already_applied') { inv.lastFeeAppliedAt = now; continue; }
+                        fail(`late fee ${inv.invoiceNumber}`, e);
+                    }
                 }
             }
 
@@ -420,9 +420,21 @@ export class DunningService implements OnModuleInit {
                     for (const accountId of accountIds) {
                         try {
                             if (await this.statementAlreadySent(accountId, period.label)) continue;
-                            const r = await this.sendStatement(accountId, period, cfg, rawConfig);
+                            // Claim the period on the account row first (conditional UPDATE), so a
+                            // second process cannot send the same statement; release it if nothing went out.
+                            if (!(await this.claimStatementPeriod(accountId, period.label))) continue;
+                            let r: SendMailResult;
+                            try {
+                                r = await this.sendStatement(accountId, period, cfg, rawConfig);
+                            } catch (e) {
+                                await this.releaseStatementPeriod(accountId, period.label);
+                                throw e;
+                            }
                             if (r.ok) report.statementsSent++;
-                            else if (r.reason !== 'empty_statement' && r.reason !== 'no_recipient') fail(`statement account ${accountId}`, new Error(r.reason));
+                            else {
+                                await this.releaseStatementPeriod(accountId, period.label);
+                                if (r.reason !== 'empty_statement' && r.reason !== 'no_recipient') fail(`statement account ${accountId}`, new Error(r.reason));
+                            }
                         } catch (e) { fail(`statement account ${accountId}`, e); }
                     }
                 }
@@ -1022,11 +1034,30 @@ export class DunningService implements OnModuleInit {
     }
 
     private async statementAlreadySent(accountId: number, periodLabel: string): Promise<boolean> {
+        // Fast path: the claimed period on the account row (0.3.2+); the event
+        // scan remains for statements sent before the column existed.
+        const acc: any[] = await this.db.query(`SELECT lastStatementPeriod FROM ${T.account} WHERE id = ?`, [accountId]);
+        const last = acc?.[0]?.lastStatementPeriod ? String(acc[0].lastStatementPeriod) : '';
+        if (last && last >= periodLabel) return true;
         const rows: any[] = await this.db.query(
             `SELECT id FROM ${T.event} WHERE accountId = ? AND type = 'statement.sent' AND payload LIKE ? LIMIT 1`,
             [accountId, `%"period":"${periodLabel}"%`],
         );
         return !!rows?.length;
+    }
+
+    private async claimStatementPeriod(accountId: number, periodLabel: string): Promise<boolean> {
+        const res = await this.db.query(
+            `UPDATE ${T.account} SET lastStatementPeriod = ? WHERE id = ? AND (lastStatementPeriod IS NULL OR lastStatementPeriod < ?)`,
+            [periodLabel, accountId, periodLabel], { needAffected: true },
+        );
+        return Number(res?.affectedRows ?? res?.rowCount ?? 1) > 0;
+    }
+
+    private async releaseStatementPeriod(accountId: number, periodLabel: string): Promise<void> {
+        await this.db.query(
+            `UPDATE ${T.account} SET lastStatementPeriod = NULL WHERE id = ? AND lastStatementPeriod = ?`, [accountId, periodLabel],
+        ).catch(() => undefined);
     }
 }
 

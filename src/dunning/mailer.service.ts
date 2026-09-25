@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, OnModuleDestroy } from '@nestjs/common';
 import { Logger } from '@vendure/core';
 import * as nodemailer from 'nodemailer';
 
@@ -30,8 +30,35 @@ export type MailSender = (message: {
  * @category Services
  */
 @Injectable()
-export class MailerService {
+export class MailerService implements OnModuleDestroy {
     private sender: MailSender | null = null;
+    /** One pooled SMTP transport per settings tuple (a statement day used to open a TLS+AUTH session per email). */
+    private transport: { key: string; t: nodemailer.Transporter } | null = null;
+
+    onModuleDestroy() {
+        try { this.transport?.t.close(); } catch { /* already closed */ }
+        this.transport = null;
+    }
+
+    private transportFor(smtp: SmtpOptions): nodemailer.Transporter {
+        const key = [smtp.host, smtp.port, smtp.user || '', smtp.pass || ''].join('|');
+        if (this.transport?.key === key) return this.transport.t;
+        try { this.transport?.t.close(); } catch { /* ignore */ }
+        const t = nodemailer.createTransport({
+            host: smtp.host,
+            port: smtp.port,
+            secure: smtp.port === 465,
+            auth: smtp.user ? { user: smtp.user, pass: smtp.pass } : undefined,
+            pool: true,
+            maxConnections: 3,
+            maxMessages: 100,
+            connectionTimeout: 10_000,
+            greetingTimeout: 10_000,
+            socketTimeout: 30_000,
+        } as any);
+        this.transport = { key, t };
+        return t;
+    }
 
     /** Plugin option → env fallback. Null when neither is configured. */
     smtpSettings(): SmtpOptions | null {
@@ -95,12 +122,7 @@ export class MailerService {
             }
             const smtp = this.smtpSettings();
             if (!smtp) return { ok: false, reason: 'smtp_not_configured' };
-            const transporter = nodemailer.createTransport({
-                host: smtp.host,
-                port: smtp.port,
-                secure: smtp.port === 465,
-                auth: smtp.user ? { user: smtp.user, pass: smtp.pass } : undefined,
-            });
+            const transporter = this.transportFor(smtp);
             await transporter.sendMail({
                 from: this.fromHeader(smtp.from, input.fromName),
                 to,
@@ -112,6 +134,9 @@ export class MailerService {
             });
             return { ok: true };
         } catch (e: any) {
+            // A broken pooled connection is dropped so the next email reconnects.
+            try { this.transport?.t.close(); } catch { /* ignore */ }
+            this.transport = null;
             const reason = String(e?.message || e || 'send_failed');
             Logger.warn(`email to ${to} ("${subject}") failed: ${reason}`, loggerCtx);
             return { ok: false, reason };

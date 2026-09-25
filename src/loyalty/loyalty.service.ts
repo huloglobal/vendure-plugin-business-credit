@@ -316,6 +316,17 @@ export class LoyaltyService implements OnModuleInit {
         return account;
     }
 
+    /** Take `points` off the balance only if they are there; false when they are not. */
+    private async debitIfAvailable(accountId: number, points: number): Promise<boolean> {
+        const p = Math.trunc(points);
+        if (p <= 0) return true;
+        const res = await this.db.query(
+            `UPDATE ${T.loyaltyAccount} SET balancePoints = balancePoints - ?, updatedAt = NOW(3) WHERE id = ? AND balancePoints >= ?`,
+            [p, accountId, p], { needAffected: true },
+        );
+        return Number(res?.affectedRows ?? res?.rowCount ?? 1) > 0;
+    }
+
     /** Atomic balance/lifetime increments (no read-modify-write). */
     private async applyDelta(accountId: number, balanceDelta: number, lifetimeDelta: number): Promise<void> {
         await this.db.query(
@@ -346,7 +357,11 @@ export class LoyaltyService implements OnModuleInit {
             points: account.balancePoints, lifetimePoints: account.lifetimePoints,
         };
         await this.audit(channelId, 'loyalty.tier_changed', payload, 'system');
-        if (newTier) {
+        // Only an upgrade is announced to the customer; a downgrade after a
+        // cancellation is audited but never emailed as "you have reached…".
+        const rank = (name: string | null) => (config.tiers || []).findIndex((t: any) => t?.name === name);
+        const upgrade = !!newTier && (account.tier == null || rank(newTier) > rank(account.tier));
+        if (upgrade) {
             try {
                 await this.eventBus.publish(new BusinessCreditEvent('loyalty.tier_changed', Number(channelId), null, payload, 'system'));
             } catch (e: any) {
@@ -436,11 +451,17 @@ export class LoyaltyService implements OnModuleInit {
         if (delta < 0 && -delta > account.balancePoints) {
             throw new LoyaltyError(400, 'insufficient_points', `Only ${account.balancePoints} points are available`, { balancePoints: account.balancePoints });
         }
+        if (delta < 0) {
+            if (!(await this.debitIfAvailable(account.id, -delta))) {
+                throw new LoyaltyError(400, 'insufficient_points', `Only ${account.balancePoints} points are available`, { balancePoints: account.balancePoints });
+            }
+        } else {
+            await this.applyDelta(account.id, delta, delta);
+        }
         const txId = await this.insertTx({
             loyaltyAccountId: account.id, channelId: chId, customerId: account.customerId, kind: 'adjust', points: delta,
             note: note ? String(note).slice(0, 500) : null, expiresAt: delta > 0 ? expiresAtFor(new Date(), cfg.expiryMonths) : null, actorName: actor || 'admin',
         });
-        await this.applyDelta(account.id, delta, delta > 0 ? delta : 0);
         await this.recomputeTier(chId, account.id, cfg);
         await this.audit(chId, 'loyalty.adjusted', { customerId: account.customerId, points: delta, note }, actor);
         const [txRow] = await this.db.query(`SELECT * FROM ${T.loyaltyTx} WHERE id = ?`, [txId]);
@@ -677,13 +698,27 @@ export class LoyaltyService implements OnModuleInit {
         });
         if (!check.ok) throw new LoyaltyError(400, check.reason, check.message, { maxPoints: check.maxPoints, balancePoints: balance });
 
-        const updated = await this.orderService.addSurchargeToOrder(ctx, order.id, {
-            description: `${cfg.programmeName}: ${wanted} points`,
-            sku: LOYALTY_SURCHARGE_SKU,
-            listPrice: -check.valueMinor,
-            listPriceIncludesTax: true,
-            taxLines: [],
-        });
+        // Debit first, conditionally (compare-and-set on the live balance), so
+        // two simultaneous redemptions cannot both pass the JS check and take
+        // the account negative; the surcharge is only added once the points are held.
+        if (!(await this.debitIfAvailable(account.id, wanted))) {
+            const [live] = await this.db.query(`SELECT balancePoints FROM ${T.loyaltyAccount} WHERE id = ?`, [account.id]);
+            const balancePoints = num(live?.balancePoints);
+            throw new LoyaltyError(400, 'insufficient_points', `Only ${balancePoints} points are available`, { balancePoints });
+        }
+        let updated;
+        try {
+            updated = await this.orderService.addSurchargeToOrder(ctx, order.id, {
+                description: `${cfg.programmeName}: ${wanted} points`,
+                sku: LOYALTY_SURCHARGE_SKU,
+                listPrice: -check.valueMinor,
+                listPriceIncludesTax: true,
+                taxLines: [],
+            });
+        } catch (e) {
+            await this.applyDelta(account.id, wanted, 0).catch(() => undefined);
+            throw e;
+        }
         const surcharge = (updated.surcharges || [])
             .filter(s => s.sku === LOYALTY_SURCHARGE_SKU)
             .sort((a, b) => Number(b.id) - Number(a.id))[0];
@@ -692,7 +727,6 @@ export class LoyaltyService implements OnModuleInit {
             surchargeId: surcharge ? Number(surcharge.id) : null, valueMinor: check.valueMinor, status: 'pending',
             note: `Order ${updated.code}`, actorName: 'customer',
         });
-        await this.applyDelta(account.id, -wanted, 0);
         Logger.verbose(`Loyalty: ${wanted} points (${check.valueMinor} minor) redeemed on order ${updated.code}`, loggerCtx);
         return { ok: true, pointsRedeemed: wanted, valueMinor: check.valueMinor, order: { code: updated.code, totalWithTax: num(updated.totalWithTax) } };
     }
@@ -784,7 +818,7 @@ export class LoyaltyService implements OnModuleInit {
             try {
                 let ctx = ctxCache.get(tx.channelId);
                 if (!ctx) { ctx = await this.ctxForChannel(tx.channelId); ctxCache.set(tx.channelId, ctx); }
-                const order = tx.orderId ? await this.orderService.findOne(ctx, tx.orderId) : undefined;
+                const order = tx.orderId ? await this.orderService.findOne(ctx, tx.orderId, ['surcharges']) : undefined;
                 if (order && order.state !== 'Cancelled' && (order.orderPlacedAt || !EDITABLE_ORDER_STATES.has(String(order.state)))) {
                     report.finalised += await this.finaliseRedemption(tx.orderId!);
                     continue;

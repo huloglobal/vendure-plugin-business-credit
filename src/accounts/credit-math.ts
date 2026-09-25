@@ -221,7 +221,10 @@ export function agingBuckets(invoices: InvoiceLike[], now: Date = new Date()): A
 
 /** `dueAt = issuedAt + termsDays` — grace is deliberately NOT added. */
 export function invoiceDueDate(issuedAt: Date, termsDays: number): Date {
-    return addDays(issuedAt, Math.max(0, Math.floor(Number(termsDays) || 0)));
+    // The whole due day counts: "due 25 October" means until the end of that day (UTC), not the moment of issue.
+    const d = addDays(issuedAt, Math.max(0, Math.floor(Number(termsDays) || 0)));
+    d.setUTCHours(23, 59, 59, 999);
+    return d;
 }
 
 /** `INV-000042` — prefix straight from config, sequence zero-padded to 6. */

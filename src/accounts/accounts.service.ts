@@ -2,6 +2,8 @@ import { adapterFor } from '@huloglobal/vendure-licence-sdk';
 import { Injectable, OnModuleInit } from '@nestjs/common';
 import { EventBus, Logger, Order, RequestContext, TransactionalConnection } from '@vendure/core';
 
+import { withDbLock } from '../db-lock';
+
 import {
     ACCOUNT_STATUSES, AccountStatus, ApplicationStatus, ensureBusinessCreditSchema, INVITATION_STATUSES, InvitationStatus, MemberRole, T,
 } from '../schema';
@@ -111,6 +113,18 @@ export class AccountsService implements OnModuleInit {
 
     private get db() {
         return adapterFor(this.connection.rawConnection);
+    }
+
+    /**
+     * Run `fn` while holding a cross-process lock on one account, so the
+     * limit check and the invoice insert for two simultaneous orders on the
+     * same account cannot interleave. Waits up to `waitSeconds`; a lock held
+     * that long elsewhere raises `account_busy` (409).
+     */
+    async withAccountLock<R>(accountId: number, fn: () => Promise<R>, waitSeconds = 10): Promise<R> {
+        const r = await withDbLock(this.connection.rawConnection, `account:${Number(accountId)}`, fn, waitSeconds);
+        if (!r.acquired) throw new BusinessCreditError(409, 'account_busy', 'Another order on this account is being processed — please try again');
+        return r.result as R;
     }
 
     async onModuleInit() {
@@ -547,6 +561,9 @@ export class AccountsService implements OnModuleInit {
             if (acc.exposureMinor > 0) {
                 throw new BusinessCreditError(409, 'exposure_outstanding', 'The account still has open invoices', { exposureMinor: acc.exposureMinor });
             }
+            if (acc.creditBalanceMinor > 0) {
+                throw new BusinessCreditError(409, 'credit_held', 'The account still holds unallocated credit — refund it first', { creditBalanceMinor: acc.creditBalanceMinor });
+            }
             await this.db.query(
                 `UPDATE ${T.account} SET status = 'closed', holdReason = ?, closedAt = NOW(3), tempLimitMinor = NULL, tempLimitExpiresAt = NULL, updatedAt = NOW(3) WHERE id = ?`,
                 [why, acc.id],
@@ -737,7 +754,7 @@ export class AccountsService implements OnModuleInit {
             }
         }
         const pending = await this.db.query(
-            `SELECT id FROM ${T.application} WHERE channelId = ? AND status = 'pending' AND (LOWER(email) = ? ${customerId ? 'OR customerId = ?' : ''}) LIMIT 1`,
+            `SELECT id FROM ${T.application} WHERE channelId = ? AND status = 'pending' AND (email = ? ${customerId ? 'OR customerId = ?' : ''}) LIMIT 1`,
             customerId ? [chId, email, customerId] : [chId, email],
         );
         if (pending?.length) throw new BusinessCreditError(409, 'application_pending', 'An application is already awaiting review', { applicationId: Number(pending[0].id) });
@@ -1300,7 +1317,7 @@ export class AccountsService implements OnModuleInit {
             else { where.push('status = ?'); sqlParams.push(params.status); }
         }
         const email = String(params.email || '').trim().toLowerCase();
-        if (email) { where.push('LOWER(email) LIKE ?'); sqlParams.push(`%${email}%`); }
+        if (email) { where.push('email LIKE ?'); sqlParams.push(`%${email}%`); }
         const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
         const [countRow] = await this.db.query(`SELECT COUNT(*) AS n FROM ${T.invitation} ${whereSql}`, sqlParams);
         const rows: any[] = await this.db.query(
@@ -1351,7 +1368,7 @@ export class AccountsService implements OnModuleInit {
                 throw new BusinessCreditError(409, 'account_exists', 'That customer already has a credit account in this channel', { accountId: existing.id });
             }
         }
-        const open = await this.invitationRow('channelId = ? AND LOWER(email) = ? AND status = ? AND expiresAt > ?', [chId, email, 'pending', toSqlDateTime(new Date())]);
+        const open = await this.invitationRow('channelId = ? AND email = ? AND status = ? AND expiresAt > ?', [chId, email, 'pending', toSqlDateTime(new Date())]);
         if (open) throw new BusinessCreditError(409, 'invitation_pending', 'An invitation for that e-mail is still open — resend or revoke it', { invitationId: Number(open.id) });
 
         const now = new Date();

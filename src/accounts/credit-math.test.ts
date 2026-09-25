@@ -178,9 +178,11 @@ describe('invoice numbering and due dates', () => {
         expect(formatInvoiceNumber('ACME/', 1234567)).toBe('ACME/1234567');
     });
     it('dueAt = issuedAt + termsDays (grace not added)', () => {
-        expect(invoiceDueDate(NOW, 30).toISOString()).toBe(daysAhead(30).toISOString());
-        expect(invoiceDueDate(NOW, 0).toISOString()).toBe(NOW.toISOString());
-        expect(invoiceDueDate(NOW, -5).toISOString()).toBe(NOW.toISOString());
+        const endOfDay = (d: Date) => { const x = new Date(d); x.setUTCHours(23, 59, 59, 999); return x; };
+        expect(invoiceDueDate(NOW, 30).toISOString()).toBe(endOfDay(daysAhead(30)).toISOString());
+        expect(invoiceDueDate(NOW, 0).toISOString()).toBe(endOfDay(NOW).toISOString());
+        expect(invoiceDueDate(NOW, -5).toISOString()).toBe(endOfDay(NOW).toISOString());
+        expect(invoiceDueDate(NOW, 30).getTime()).toBeGreaterThan(daysAhead(30).getTime());
     });
 });
 
