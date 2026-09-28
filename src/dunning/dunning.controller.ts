@@ -28,7 +28,7 @@ function channelIdOf(raw: unknown, ctx: RequestContext): number {
  * `/business-credit` prefix:
  *
  *   GET  /business-credit/dunning/status                    → premium, SMTP summary, kinds, next/last run
- *   POST /business-credit/dunning/run          { now? }     → run the daily pass now, returns the report
+ *   POST /business-credit/dunning/run       { now?, wait? } → start the daily pass: 202 { started } (poll status), or the report with wait: true
  *   GET  /business-credit/dunning/preview?kind=&channelId=  → rendered sample email
  *   POST /business-credit/dunning/test-email   { kind, to, channelId? }
  */
@@ -50,12 +50,20 @@ export class DunningController {
             running: this.cron.isRunning(),
             runsOnThisProcess: this.cron.shouldRun(),
             nextRunAt: this.cron.nextRunAt(),
+            lastRun: this.cron.lastRun(),
             lastReport: this.service.getLastReport(),
         });
     }
 
+    /**
+     * Starts the daily pass and answers `202 { started: true }` straight
+     * away — a full pass on a large install can outlive a proxy's request
+     * timeout, so the admin UI polls `dunning/status` until `running` is
+     * false and reads `lastReport`. `wait: true` keeps the synchronous form
+     * (scripts, tests): the report, or 409 when a run is already going.
+     */
     @Post('dunning/run')
-    async run(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body?: { now?: string }) {
+    async run(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body?: { now?: string; wait?: boolean }) {
         if (denyUnlessAdmin(ctx, res, true)) return;
         let now = new Date();
         if (body?.now) {
@@ -63,13 +71,17 @@ export class DunningController {
             if (Number.isNaN(d.getTime())) return res.status(400).json({ error: 'bad_now' });
             now = d;
         }
-        try {
-            const report = await this.cron.runNow(now);
-            if (!report) return res.status(409).json({ error: 'already_running' });
-            return res.status(200).json(report);
-        } catch (e: any) {
-            return res.status(500).json({ error: 'run_failed', message: e?.message || String(e) });
+        if (body?.wait === true) {
+            try {
+                const report = await this.cron.runNow(now);
+                if (!report) return res.status(409).json({ error: 'already_running' });
+                return res.status(200).json(report);
+            } catch (e: any) {
+                return res.status(500).json({ error: 'run_failed', message: e?.message || String(e) });
+            }
         }
+        if (!this.cron.startNow(now)) return res.status(409).json({ error: 'already_running' });
+        return res.status(202).json({ started: true, now: now.toISOString() });
     }
 
     @Get('dunning/preview')

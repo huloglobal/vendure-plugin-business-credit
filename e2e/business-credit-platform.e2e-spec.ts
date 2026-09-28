@@ -457,7 +457,7 @@ run('@huloglobal/vendure-plugin-business-credit 0.3.0 platform (MariaDB)', () =>
         expect(pubRevoked.body.invitation.status).toBe('revoked');
 
         // The daily pass marks the expired row and reports it.
-        const report = await admin('POST', 'dunning/run', { now: new Date().toISOString() });
+        const report = await admin('POST', 'dunning/run', { now: new Date().toISOString(), wait: true });
         expect(report.status).toBe(200);
         expect(report.body.invitationsExpired).toBe(1);
         expect(report.body.reviewsDue).toBe(0);
@@ -465,7 +465,7 @@ run('@huloglobal/vendure-plugin-business-credit 0.3.0 platform (MariaDB)', () =>
         expect(report.body.errors).toBe(0);
         const [row] = await raw().query('SELECT status FROM business_credit_invitation WHERE token = ?', [expiredToken]);
         expect(row.status).toBe('expired');
-        const again2 = await admin('POST', 'dunning/run', { now: new Date().toISOString() });
+        const again2 = await admin('POST', 'dunning/run', { now: new Date().toISOString(), wait: true });
         expect(again2.body.invitationsExpired).toBe(0);
     });
 
@@ -712,7 +712,7 @@ run('@huloglobal/vendure-plugin-business-credit 0.3.0 platform (MariaDB)', () =>
         const dash = await admin('GET', 'dashboard');
         expect(dash.body.reviewsDue).toBe(1);
 
-        const report = await admin('POST', 'dunning/run', { now: new Date().toISOString() });
+        const report = await admin('POST', 'dunning/run', { now: new Date().toISOString(), wait: true });
         expect(report.body.reviewsDue).toBe(1);
         expect(report.body.errors).toBe(0);
         const notice = await mailAfter(before, /Credit account review due: Platform Co/);
@@ -723,7 +723,7 @@ run('@huloglobal/vendure-plugin-business-credit 0.3.0 platform (MariaDB)', () =>
         expect(events.body.items.map((e: any) => e.type)).toContain('account.review_due');
 
         // Flagged once; quiet for the next 30 days.
-        const again = await admin('POST', 'dunning/run', { now: new Date().toISOString() });
+        const again = await admin('POST', 'dunning/run', { now: new Date().toISOString(), wait: true });
         expect(again.body.reviewsDue).toBe(0);
 
         const reviewed = await admin('POST', `accounts/${ownerAccountId}/review`, { note: 'Accounts filed, trade references fine.' });
@@ -838,7 +838,7 @@ run('@huloglobal/vendure-plugin-business-credit 0.3.0 platform (MariaDB)', () =>
         await raw().query('UPDATE business_credit_plan SET instalments = ? WHERE id = ?', [JSON.stringify(instalments), planId]);
 
         const before = sent.length;
-        const report = await admin('POST', 'dunning/run', { now: new Date().toISOString() });
+        const report = await admin('POST', 'dunning/run', { now: new Date().toISOString(), wait: true });
         expect(report.status).toBe(200);
         expect(report.body.planInstalmentsOverdue).toBe(1);
         expect(report.body.markedOverdue).toBe(1);
@@ -871,7 +871,7 @@ run('@huloglobal/vendure-plugin-business-credit 0.3.0 platform (MariaDB)', () =>
         expect(sentEvent.payload.instalment).toBe(2);
 
         // Same day again: nothing new.
-        const again = await admin('POST', 'dunning/run', { now: new Date().toISOString() });
+        const again = await admin('POST', 'dunning/run', { now: new Date().toISOString(), wait: true });
         expect(again.body.planInstalmentsOverdue).toBe(0);
         expect(again.body.markedOverdue).toBe(0);
         expect(again.body.remindersSent).toBe(0);
@@ -893,7 +893,7 @@ run('@huloglobal/vendure-plugin-business-credit 0.3.0 platform (MariaDB)', () =>
         expect((await admin('GET', `plans?accountId=${ownerAccountId}&status=cancelled`)).body.total).toBe(1);
         expect((await mine('GET', `invoices/${invoice2Id}`)).body.plan).toBeNull(); // cancelled plans are not shown to the customer
 
-        const resumed = await admin('POST', 'dunning/run', { now: new Date().toISOString() });
+        const resumed = await admin('POST', 'dunning/run', { now: new Date().toISOString(), wait: true });
         expect(resumed.body.feesApplied).toBe(1);
         expect(resumed.body.remindersSent).toBe(1); // the invoice's own schedule, caught up
         const fee = await admin('GET', `invoices/${invoice2Id}`);
@@ -1212,7 +1212,13 @@ run('@huloglobal/vendure-plugin-business-credit 0.3.0 platform (MariaDB)', () =>
         const firstEarn = all.find((t: any) => t.kind === 'earn' && t.orderId === loyalOrder1.id);
         const adjust = all.find((t: any) => t.kind === 'adjust');
         await raw().query('UPDATE business_credit_loyalty_tx SET expiresAt = ? WHERE id IN (?, ?)', [sqlDate(daysAgo(1)), firstEarn.id, adjust.id]);
-        const consumed = all.filter((t: any) => t.points < 0).reduce((s: number, t: any) => s + -t.points, 0);
+        // Every deduction counts as consumption except a redeem that was later released (its
+        // `release` row gave the points back, so it never really spent anything) — 0.3.3.
+        const consumed = all
+            .filter((t: any) => t.points < 0 && !(t.kind === 'redeem' && t.status === 'released'))
+            .reduce((s: number, t: any) => s + -t.points, 0);
+        const releasedRedeems = all.filter((t: any) => t.kind === 'redeem' && t.status === 'released').length;
+        expect(releasedRedeems).toBeGreaterThan(0); // the scenario has abandoned redemptions, so the rule is exercised
         const expectedExpiry = Math.max(0, Math.min(5300, 5120 - consumed));
         expect(expectedExpiry).toBeGreaterThan(0);
 
@@ -1273,7 +1279,7 @@ run('@huloglobal/vendure-plugin-business-credit 0.3.0 platform (MariaDB)', () =>
             expect(csv.status).toBe(402);
 
             // The free daily pass still expires invitations and flags reviews, but sends nothing.
-            const report = await admin('POST', 'dunning/run', { now: new Date().toISOString() });
+            const report = await admin('POST', 'dunning/run', { now: new Date().toISOString(), wait: true });
             expect(report.body.premium).toBe(false);
             expect(report.body.errors).toBe(0);
         } finally {

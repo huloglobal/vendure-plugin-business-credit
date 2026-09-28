@@ -3,7 +3,7 @@
  * refunds, Stripe pay links + webhook, statements, CSV exports, payment plans.
  */
 export { SettlementsService, OPEN_INVOICE_STATUSES, mapPlanRow } from './settlements.service';
-export { StatementsService, monthlyPeriod, previousMonthPeriod, parsePeriodDate } from './statements.service';
+export { StatementsService, monthlyPeriod, previousMonthPeriod, parsePeriodDate, clampStatementPeriod, MAX_STATEMENT_DAYS } from './statements.service';
 export { SettlementsController } from './settlements.controller';
 export { ShopSettlementsController } from './shop-settlements.controller';
 export { allocateOldestFirst, allocateExplicit, reverseProportionally, AllocationError } from './allocation';

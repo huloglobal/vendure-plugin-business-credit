@@ -1,4 +1,4 @@
-import { Component, OnInit, OnDestroy, ChangeDetectorRef } from '@angular/core';
+import { ChangeDetectionStrategy, ChangeDetectorRef, Component, OnDestroy, OnInit } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { DomSanitizer, SafeHtml } from '@angular/platform-browser';
 import { NotificationService, ModalService, DataService } from '@vendure/admin-ui/core';
@@ -7,6 +7,8 @@ import { NotificationService, ModalService, DataService } from '@vendure/admin-u
 const API = '/business-credit';
 
 type Tab = 'overview' | 'accounts' | 'applications' | 'invoices' | 'invitations' | 'settlements' | 'loyalty' | 'settings';
+/** A list fetched less than this long ago is not fetched again when its tab is revisited. */
+const LIST_TTL_MS = 30_000;
 type Pane = 'summary' | 'team' | 'invoices' | 'ledger' | 'settle' | 'funds' | 'statement' | 'events';
 type InvActionKind = 'write_off' | 'void' | 'fee' | 'plan';
 
@@ -91,6 +93,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
 
 @Component({
     selector: 'hulo-business-credit',
+    changeDetection: ChangeDetectionStrategy.OnPush,
     standalone: false,
     template: `
         <!-- ── HULO brand hero ─────────────────────────────────────── -->
@@ -408,7 +411,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                                 <tr><th>Account</th><th>Customer</th><th>Status</th><th class="num-col">Limit</th><th class="num-col">Exposure</th><th class="num-col">Available</th><th class="num-col">Overdue</th><th>Terms</th><th></th></tr>
                             </thead>
                             <tbody>
-                                <tr *ngFor="let a of visibleAccounts()">
+                                <tr *ngFor="let a of visibleAccounts(); trackBy: trackById">
                                     <td><a href="javascript:void(0)" (click)="openAccount(a.id)">{{ a.companyName || a.accountRef || ('#' + a.id) }}</a><div class="small muted mono" *ngIf="a.accountRef && a.companyName">{{ a.accountRef }}</div></td>
                                     <td>{{ customerName(a) }}<div class="small muted" *ngIf="a.emailAddress">{{ a.emailAddress }}</div></td>
                                     <td><span class="level-pill" [ngClass]="statusClass(a.status)">{{ a.status }}</span><span class="level-pill lvl-warn" *ngIf="a.reviewDue" style="margin-left:4px" title="Periodic review is due">Review due</span><div class="small muted" *ngIf="a.status === 'suspended' && a.holdReason">{{ a.holdReason }}</div></td>
@@ -640,7 +643,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                             <table class="table" *ngIf="ledger.length; else noLedger">
                                 <thead><tr><th>When</th><th>Kind</th><th>Reference</th><th>Note</th><th class="num-col">Debit</th><th class="num-col">Credit</th><th>By</th></tr></thead>
                                 <tbody>
-                                    <tr *ngFor="let l of ledger">
+                                    <tr *ngFor="let l of ledger; trackBy: trackById">
                                         <td class="nowrap">{{ l.createdAt | date: 'd MMM y, HH:mm' }}</td>
                                         <td><span class="level-pill" [ngClass]="ledgerClass(l.kind)">{{ l.kind }}</span></td>
                                         <td class="mono small">{{ l.reference || (l.invoiceNumber ? l.invoiceNumber : (l.invoiceId ? 'invoice #' + l.invoiceId : '—')) }}</td>
@@ -1058,7 +1061,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                     <tr><th>Invoice</th><th *ngIf="showAccount">Account</th><th>Order</th><th>Issued</th><th>Due</th><th>Status</th><th>Plan</th><th class="num-col">Amount</th><th class="num-col">Paid</th><th class="num-col">Balance</th><th></th></tr>
                 </thead>
                 <tbody>
-                    <tr *ngFor="let inv of rows">
+                    <tr *ngFor="let inv of rows; trackBy: trackById">
                         <td class="mono">{{ inv.invoiceNumber }}<div class="small muted" *ngIf="inv.purchaseOrder">PO {{ inv.purchaseOrder }}</div></td>
                         <td *ngIf="showAccount"><a href="javascript:void(0)" (click)="openAccount(inv.accountId)">{{ inv.companyName || inv.accountRef || ('#' + inv.accountId) }}</a><div class="small muted" *ngIf="inv.emailAddress">{{ inv.emailAddress }}</div></td>
                         <td><a *ngIf="inv.orderId" [routerLink]="['/orders', inv.orderId]">{{ inv.orderCode || inv.orderId }}</a><span *ngIf="!inv.orderId">{{ inv.orderCode || '—' }}</span></td>
@@ -1126,7 +1129,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                         <table class="table" *ngIf="settlements.length; else noSettlements">
                             <thead><tr><th>Received</th><th>Account</th><th>Method</th><th>Reference</th><th class="num-col">Amount</th><th class="num-col">Unallocated</th><th>Status</th><th>By</th><th></th></tr></thead>
                             <tbody>
-                                <tr *ngFor="let s of settlements">
+                                <tr *ngFor="let s of settlements; trackBy: trackById">
                                     <td class="nowrap">{{ s.receivedAt | date: 'd MMM y' }}</td>
                                     <td><a href="javascript:void(0)" (click)="openAccount(s.accountId)">{{ s.companyName || s.accountRef || ('#' + s.accountId) }}</a></td>
                                     <td>{{ methodLabel(s.method) }}<div class="small muted" *ngIf="isFundsRow(s)">Funds top-up / deposit</div></td>
@@ -1289,7 +1292,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                                 <table class="table" *ngIf="loyaltyTx.length; else noTx">
                                     <thead><tr><th>When</th><th>Kind</th><th class="num-col">Points</th><th>Detail</th></tr></thead>
                                     <tbody>
-                                        <tr *ngFor="let t of loyaltyTx">
+                                        <tr *ngFor="let t of loyaltyTx; trackBy: trackById">
                                             <td class="nowrap">{{ t.createdAt | date: 'd MMM y, HH:mm' }}</td>
                                             <td><span class="level-pill" [ngClass]="txClass(t.kind)">{{ txLabel(t.kind) }}</span><div class="small muted" *ngIf="t.status && t.status !== 'final'">{{ t.status }}</div></td>
                                             <td class="num-col" [class.exp-soon]="num(t.points) < 0">{{ num(t.points) > 0 ? '+' : '' }}{{ num(t.points) | number }}</td>
@@ -1368,7 +1371,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                             <table class="table" *ngIf="loyaltyMembers.length; else noLoyaltyMembers">
                                 <thead><tr><th>Customer</th><th>Tier</th><th class="num-col">Balance</th><th class="num-col">Lifetime</th><th></th></tr></thead>
                                 <tbody>
-                                    <tr *ngFor="let m of loyaltyMembers">
+                                    <tr *ngFor="let m of loyaltyMembers; trackBy: trackById">
                                         <td><a href="javascript:void(0)" (click)="openLoyaltyAccount(m)">{{ memberName(m) || ('customer #' + m.customerId) }}</a><div class="small muted" *ngIf="memberEmail(m)">{{ memberEmail(m) }}</div></td>
                                         <td><span class="level-pill lvl-info" *ngIf="m.tier">{{ m.tier }}</span><span class="muted" *ngIf="!m.tier">—</span></td>
                                         <td class="num-col">{{ num(m.balancePoints) | number }}<div class="small muted">{{ fmt(pointsValueMinor(m.balancePoints), dashCurrency()) }}</div></td>
@@ -2068,6 +2071,10 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
     testSending = false;
     dunningRunning = false;
     dunningReport: any = null;
+    private dunningPoll: any = null;
+
+    /** When each list was last fetched; `go()` skips a refetch younger than LIST_TTL_MS unless forced (Refresh, channel change, a mutation). */
+    private loadedAt: Record<string, number> = {};
 
     // Update banner
     updating = false;
@@ -2093,19 +2100,27 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
 
     ngOnDestroy() {
         this.stopClaimPoll();
+        this.stopDunningPoll();
         if (this.custTimer) clearTimeout(this.custTimer);
+    }
+
+    /** One identity function for every table (`*ngFor … trackBy: trackById`). */
+    trackById(index: number, row: any): any {
+        return row && row.id != null ? row.id : index;
     }
 
     // ── Loading ──────────────────────────────────────────────────────
 
+    /** Refresh button, channel change, first load: everything again, ignoring the freshness window. */
     reloadAll() {
         this.loading = true;
+        this.loadedAt = {};
         this.loadMeta();
         this.loadServerSettings();
+        // The dashboard carries the Overview counts (pending applications and
+        // invitations, active plans) and the loyalty stats — one call, no fan-out.
         this.loadDashboard();
-        this.loadPendingCount();
-        this.loadOverviewExtras();
-        this.loadTab(this.tab);
+        this.loadTab(this.tab, true);
     }
 
     goReviewsDue() {
@@ -2123,8 +2138,21 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
 
     go(tab: Tab) {
         this.tab = tab;
-        this.loadTab(tab);
+        this.loadTab(tab, false);
         this.cdr.markForCheck();
+    }
+
+    /** True when `key` was fetched less than LIST_TTL_MS ago; marks it fetched otherwise. */
+    private fresh(key: string, force: boolean): boolean {
+        const at = this.loadedAt[key] || 0;
+        if (!force && Date.now() - at < LIST_TTL_MS) return true;
+        this.loadedAt[key] = Date.now();
+        return false;
+    }
+
+    /** A mutation changed what a list shows: forget its fetch time so the next visit refetches. */
+    private stale(...keys: string[]) {
+        for (const k of keys) delete this.loadedAt[k];
     }
 
     goOverdue() {
@@ -2139,30 +2167,22 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
         this.reloadAll();
     }
 
-    private loadTab(tab: Tab) {
-        if (tab === 'accounts') { if (this.selectedId) this.loadDetail(); else this.loadAccounts(false); }
-        else if (tab === 'applications') this.loadApplications();
-        else if (tab === 'invoices') { if (this.invView === 'plans') this.loadPlans(); else this.loadInvoices(false); }
-        else if (tab === 'invitations') this.loadInvitations();
-        else if (tab === 'settlements') this.loadSettlements(false);
-        else if (tab === 'loyalty') this.loadLoyalty();
-        else if (tab === 'settings') { this.loadConfig(); }
+    private loadTab(tab: Tab, force: boolean) {
+        if (tab === 'accounts') {
+            if (this.selectedId) { if (!this.fresh('detail:' + this.selectedId, force)) this.loadDetail(); }
+            else if (!this.fresh('accounts', force)) this.loadAccounts(false);
+        }
+        else if (tab === 'applications') { if (!this.fresh('applications', force)) this.loadApplications(); }
+        else if (tab === 'invoices') {
+            if (this.invView === 'plans') { if (!this.fresh('plans', force)) this.loadPlans(); }
+            else if (!this.fresh('invoices', force)) this.loadInvoices(false);
+        }
+        else if (tab === 'invitations') { if (!this.fresh('invitations', force)) this.loadInvitations(); }
+        else if (tab === 'settlements') { if (!this.fresh('settlements', force)) this.loadSettlements(false); }
+        else if (tab === 'loyalty') { if (!this.fresh('loyalty', force)) this.loadLoyalty(); }
+        else if (tab === 'settings') { if (!this.fresh('config', force)) this.loadConfig(); }
         // The config also feeds hints elsewhere (review months, invitation days, self-service flags).
         if (!this.cfg && !this.cfgLoading && tab !== 'settings') this.loadConfig();
-    }
-
-    /**
-     * Counts for the Overview KPIs that the dashboard may not carry yet
-     * (pending invitations, active plans, loyalty stats). Each is optional:
-     * a 402/404 leaves the tile hidden rather than raising a toast.
-     */
-    private loadOverviewExtras() {
-        this.http.get<any>(`${API}/invitations`, { params: this.chanParams({ status: 'pending' }) }).subscribe({
-            next: r => { this.pendingInvitationsCount = this.asList<any>(r, 'items', 'invitations', 'rows').length; this.cdr.markForCheck(); },
-            error: () => { this.pendingInvitationsCount = null; },
-        });
-        this.loadActivePlans();
-        this.loadLoyaltyStats(true);
     }
 
     /** Query params shared by the list endpoints; the channel filter only when one is chosen. */
@@ -2212,15 +2232,13 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
     loadDashboard() {
         this.dashLoading = true;
         this.http.get<any>(`${API}/dashboard`, { params: this.chanParams() }).subscribe({
-            next: d => { this.dashboard = d || {}; this.dashLoading = false; this.loading = false; this.cdr.markForCheck(); },
+            next: d => {
+                this.dashboard = d || {};
+                // 0.3.3 servers embed the channel's loyalty stats; older ones leave the tile to the Loyalty tab's own load.
+                if (d && d.loyalty && typeof d.loyalty === 'object') this.loyaltyStats = d.loyalty;
+                this.dashLoading = false; this.loading = false; this.cdr.markForCheck();
+            },
             error: e => { this.dashLoading = false; this.loading = false; this.notification.error(this.errMsg(e, 'Could not load the dashboard')); this.cdr.markForCheck(); },
-        });
-    }
-
-    private loadPendingCount() {
-        this.http.get<any>(`${API}/applications`, { params: this.chanParams({ status: 'pending' }) }).subscribe({
-            next: r => { this.pendingCount = this.asList<any>(r, 'items', 'applications', 'rows').length; this.cdr.markForCheck(); },
-            error: () => undefined,
         });
     }
 
@@ -3407,17 +3425,60 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
             if (!ok) return;
             this.dunningRunning = true;
             this.cdr.markForCheck();
+            // 0.3.3: the server answers 202 { started } at once and works in the
+            // background; poll the status every 3 s until the run is over. An older
+            // server still returns the report itself.
             this.http.post<any>(`${API}/dunning/run`, {}).subscribe({
                 next: r => {
-                    this.dunningRunning = false;
-                    this.dunningReport = r?.report || r || {};
-                    this.notification.success('Daily run finished');
-                    this.loadDashboard();
-                    this.cdr.markForCheck();
+                    if (r && r.started === true) { this.startDunningPoll(); return; }
+                    this.finishDunning(r?.report || r || {});
                 },
                 error: e => { this.dunningRunning = false; this.notification.error(this.errMsg(e, 'The run failed')); this.cdr.markForCheck(); },
             });
         });
+    }
+
+    private startDunningPoll() {
+        this.stopDunningPoll();
+        const tick = () => {
+            this.http.get<any>(`${API}/dunning/status`).subscribe({
+                next: st => {
+                    if (st && st.running) return;
+                    this.stopDunningPoll();
+                    const last = st?.lastRun;
+                    if (last && last.outcome === 'locked') {
+                        this.dunningRunning = false;
+                        this.notification.warning('Skipped: another process is running the daily pass');
+                        this.cdr.markForCheck();
+                        return;
+                    }
+                    if (last && last.outcome === 'failed') {
+                        this.dunningRunning = false;
+                        this.notification.error(last.error || 'The run failed');
+                        this.cdr.markForCheck();
+                        return;
+                    }
+                    this.finishDunning(st?.lastReport || {});
+                },
+                error: () => undefined, // transient; the next tick tries again
+            });
+        };
+        this.dunningPoll = setInterval(tick, 3000);
+        tick();
+    }
+
+    private stopDunningPoll() {
+        if (this.dunningPoll) clearInterval(this.dunningPoll);
+        this.dunningPoll = null;
+    }
+
+    private finishDunning(report: any) {
+        this.dunningRunning = false;
+        this.dunningReport = report;
+        this.notification.success('Daily run finished');
+        this.loadDashboard();
+        this.stale('accounts', 'invoices', 'plans', 'settlements');
+        this.cdr.markForCheck();
     }
 
     reportRows(): Array<{ key: string; value: string }> {
@@ -3558,6 +3619,7 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
                 this.busyKey = '';
                 if (r && r.ok === false) this.notification.error(r.message || r.error || 'The action was refused');
                 else this.notification.success(r?.message || okMessage);
+                this.loadedAt = {}; // data changed: every list refetches on its next visit
                 after(r);
                 this.cdr.markForCheck();
             },

@@ -27,6 +27,7 @@ export class DunningCron implements OnModuleInit, OnModuleDestroy {
     private running = false;
     private timer: NodeJS.Timeout | null = null;
     private readonly dailyAt: string | null;
+    private last: DunningLastRun | null = null;
 
     constructor(
         private service: DunningService,
@@ -57,6 +58,11 @@ export class DunningCron implements OnModuleInit, OnModuleDestroy {
         return this.running;
     }
 
+    /** How the most recent run on this process ended (null before the first one). */
+    lastRun(): DunningLastRun | null {
+        return this.last;
+    }
+
     /** When the next scheduled run is due on this process (null when it never runs here). */
     nextRunAt(): string | null {
         if (!this.shouldRun()) return null;
@@ -77,9 +83,22 @@ export class DunningCron implements OnModuleInit, OnModuleDestroy {
         await this.runGuarded('cron');
     }
 
-    /** Manual trigger (admin button). Ignores the worker check; respects the single-flight guard. */
+    /** Manual trigger (scripts, tests). Ignores the worker check; respects the single-flight guard. */
     async runNow(now: Date = new Date()): Promise<DunningReport | null> {
         return this.runGuarded('manual', now);
+    }
+
+    /**
+     * Manual trigger for the admin button: starts the run in the background
+     * and returns at once (a full pass on a big install outlives a proxy's
+     * request timeout). `false` when a run is already in progress here; the
+     * outcome is then readable through `isRunning()` / `lastRun()` and the
+     * service's `getLastReport()`.
+     */
+    startNow(now: Date = new Date()): boolean {
+        if (this.running) return false;
+        this.runGuarded('manual', now).catch(() => undefined); // already logged inside
+        return true;
     }
 
     private armTimer(): void {
@@ -100,15 +119,21 @@ export class DunningCron implements OnModuleInit, OnModuleDestroy {
             return null;
         }
         this.running = true;
+        const startedAt = new Date().toISOString();
+        const finish = (outcome: DunningLastRun['outcome'], error?: string) => {
+            this.last = { trigger, startedAt, finishedAt: new Date().toISOString(), outcome, ...(error ? { error } : {}) };
+        };
         try {
             // One run at a time across every process (two workers, or the
             // admin "Run now" on the server racing the worker's tick).
             const locked = await withDbLock(this.connection.rawConnection, 'dunning', () => this.service.runDaily(now));
             if (!locked.acquired) {
                 Logger.warn(`dunning run (${trigger}) skipped — another process holds the dunning lock`, loggerCtx);
+                finish('locked');
                 return null;
             }
             const r = locked.result!;
+            finish('completed');
             Logger.info(
                 `Dunning (${trigger}): ${r.scanned} unpaid invoice(s) scanned, ${r.markedOverdue} marked overdue, ${r.remindersSent} reminder(s), ` +
                 `${r.feesApplied} fee(s), ${r.suspended} suspended, ${r.tempLimitsExpired} temp limit(s) expired, ${r.statementsSent} statement(s), ` +
@@ -120,9 +145,20 @@ export class DunningCron implements OnModuleInit, OnModuleDestroy {
             return r;
         } catch (e: any) {
             Logger.error(`dunning run (${trigger}) failed: ${e?.message || e}`, loggerCtx);
+            finish('failed', String(e?.message || e));
             throw e;
         } finally {
             this.running = false;
         }
     }
+}
+
+/** Outcome of the most recent run on this process, for `GET dunning/status`. */
+export interface DunningLastRun {
+    trigger: 'cron' | 'manual';
+    startedAt: string;
+    finishedAt: string;
+    /** `locked` = another process held the dunning lock, so nothing ran here. */
+    outcome: 'completed' | 'locked' | 'failed';
+    error?: string;
 }

@@ -6,7 +6,7 @@ import { ConfigService } from '../accounts';
 import type { RequestWithRawBody } from '../raw-body.middleware';
 import { hasPremium } from '../runtime';
 import { SettlementsService } from './settlements.service';
-import { StatementsService } from './statements.service';
+import { MAX_STATEMENT_DAYS, StatementsService, clampStatementPeriod } from './statements.service';
 import { ExportKind, InvoiceFilters, PlanFilters, SettlementFilters, SettlementsError } from './types';
 
 const loggerCtx = 'BusinessCredit:Settlements';
@@ -312,7 +312,10 @@ export class SettlementsController {
     async statement(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Query('from') from?: string, @Query('to') to?: string) {
         if (denyUnlessAdmin(ctx, res, false)) return;
         try {
-            return res.json(await this.statements.statement(Number(id), { from, to }));
+            // Periods longer than MAX_STATEMENT_DAYS are cut back (the response's `to` says where).
+            const period = clampStatementPeriod({ from, to });
+            if (period.clamped) res.setHeader('X-Statement-Clamped', String(MAX_STATEMENT_DAYS));
+            return res.json(await this.statements.statement(Number(id), period));
         } catch (e) { sendError(res, e); }
     }
 
@@ -320,7 +323,9 @@ export class SettlementsController {
     async statementHtml(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Query('from') from?: string, @Query('to') to?: string) {
         if (denyUnlessAdmin(ctx, res, false)) return;
         try {
-            const st = await this.statements.statement(Number(id), { from, to });
+            const period = clampStatementPeriod({ from, to });
+            if (period.clamped) res.setHeader('X-Statement-Clamped', String(MAX_STATEMENT_DAYS));
+            const st = await this.statements.statement(Number(id), period);
             const cfg = await this.config.getConfig(st.account.channelId).catch(() => null);
             res.type('html').send(this.statements.renderStatementHtml(st, cfg));
         } catch (e) { sendError(res, e); }

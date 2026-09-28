@@ -7,7 +7,7 @@ import type { MemberRole } from '../schema';
 import { hasPremium, noteLocked } from '../runtime';
 import { sendError } from './settlements.controller';
 import { SettlementsService } from './settlements.service';
-import { StatementsService } from './statements.service';
+import { MAX_STATEMENT_DAYS, StatementsService, clampStatementPeriod } from './statements.service';
 import { InvoiceStatus } from '../schema';
 import type { PlanRow } from './types';
 
@@ -166,7 +166,10 @@ export class ShopSettlementsController {
         if (!who) return;
         if (!who.accountId) return res.status(404).json({ error: 'no_account' });
         try {
-            const st = await this.statements.statement(who.accountId, { from, to });
+            // Periods longer than MAX_STATEMENT_DAYS are cut back (the response's `to` says where).
+            const period = clampStatementPeriod({ from, to });
+            if (period.clamped) res.setHeader('X-Statement-Clamped', String(MAX_STATEMENT_DAYS));
+            const st = await this.statements.statement(who.accountId, period);
             if (format === 'html') {
                 const cfg = await this.config.getConfig(st.account.channelId).catch(() => null);
                 res.type('html').send(this.statements.renderStatementHtml(st, cfg));

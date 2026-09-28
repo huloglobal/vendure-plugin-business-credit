@@ -197,7 +197,7 @@ export class SettlementsService implements OnModuleInit {
     // ── Reads ───────────────────────────────────────────────────────
     private async loadAccount(accountId: number): Promise<AccountLite> {
         const [r] = await this.db.query(
-            `SELECT a.id, a.channelId, a.customerId, a.status, a.currencyCode, a.billingEmail, a.companyName, c.emailAddress
+            `SELECT a.id, a.channelId, a.customerId, a.status, a.currencyCode, a.billingEmail, a.companyName, c.\`emailAddress\`
              FROM ${T.account} a LEFT JOIN customer c ON c.id = a.customerId WHERE a.id = ?`, [accountId],
         );
         if (!r) throw new SettlementsError('account_not_found', `Account ${accountId} not found`, 404);
@@ -250,14 +250,14 @@ export class SettlementsService implements OnModuleInit {
         if (filters.overdueOnly) where.push(`i.status IN ('open','part_paid','overdue') AND i.dueAt < NOW(3)`);
         if (filters.search && filters.search.trim()) {
             const like = `%${filters.search.trim().slice(0, 100)}%`;
-            where.push('(i.invoiceNumber LIKE ? OR i.orderCode LIKE ? OR i.purchaseOrder LIKE ? OR a.companyName LIKE ? OR c.emailAddress LIKE ?)');
+            where.push('(i.invoiceNumber LIKE ? OR i.orderCode LIKE ? OR i.purchaseOrder LIKE ? OR a.companyName LIKE ? OR c.\`emailAddress\` LIKE ?)');
             params.push(like, like, like, like, like);
         }
         const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
         const from = `FROM ${T.invoice} i LEFT JOIN ${T.account} a ON a.id = i.accountId LEFT JOIN customer c ON c.id = i.customerId ${whereSql}`;
         const [cnt] = await this.db.query(`SELECT COUNT(*) AS n ${from}`, params);
         const rows: any[] = await this.db.query(
-            `SELECT i.*, a.companyName AS companyName, c.firstName AS firstName, c.lastName AS lastName, c.emailAddress AS emailAddress
+            `SELECT i.*, a.companyName AS companyName, c.\`firstName\` AS firstName, c.\`lastName\` AS lastName, c.\`emailAddress\` AS emailAddress
              ${from} ORDER BY i.issuedAt DESC, i.id DESC LIMIT ${pageSize} OFFSET ${offset}`, params,
         );
         const now = new Date();
@@ -266,7 +266,7 @@ export class SettlementsService implements OnModuleInit {
 
     async getInvoice(invoiceId: number): Promise<{ invoice: InvoiceRow; ledger: LedgerRow[]; settlements: SettlementRow[]; plan: PlanRow | null }> {
         const [r] = await this.db.query(
-            `SELECT i.*, a.companyName AS companyName, c.firstName AS firstName, c.lastName AS lastName, c.emailAddress AS emailAddress
+            `SELECT i.*, a.companyName AS companyName, c.\`firstName\` AS firstName, c.\`lastName\` AS lastName, c.\`emailAddress\` AS emailAddress
              FROM ${T.invoice} i LEFT JOIN ${T.account} a ON a.id = i.accountId LEFT JOIN customer c ON c.id = i.customerId WHERE i.id = ?`,
             [invoiceId],
         );
@@ -910,7 +910,7 @@ export class SettlementsService implements OnModuleInit {
     // ── Payment plans (premium `payment_plans`) ─────────────────────
     private planSelect(): string {
         return `SELECT p.*, i.invoiceNumber AS invoiceNumber, i.currencyCode AS invoiceCurrency, i.status AS invoiceStatus,
-                       a.companyName AS companyName, c.emailAddress AS emailAddress
+                       a.companyName AS companyName, c.\`emailAddress\` AS emailAddress
                 FROM ${T.plan} p
                 LEFT JOIN ${T.invoice} i ON i.id = p.invoiceId
                 LEFT JOIN ${T.account} a ON a.id = p.accountId

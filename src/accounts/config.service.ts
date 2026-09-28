@@ -148,7 +148,7 @@ export class ConfigService implements OnModuleInit {
 
     private async channelCurrency(channelId: number): Promise<string> {
         try {
-            const rows = await this.db.query(`SELECT defaultCurrencyCode FROM channel WHERE id = ?`, [channelId]);
+            const rows = await this.db.query(`SELECT \`defaultCurrencyCode\` FROM channel WHERE id = ?`, [channelId]);
             const c = rows?.[0]?.defaultCurrencyCode;
             return c ? String(c).toUpperCase().slice(0, 8) : 'GBP';
         } catch {

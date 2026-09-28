@@ -518,19 +518,40 @@ dunning now*, or `POST /business-credit/dunning/run`) does, per channel:
    invoices.
 8. **Statement emails** (premium) on the channel's *Statement day* of the
    month, for the previous calendar month, to every active or suspended
-   account with activity — once per account per month.
+   account with activity — once per account per month. Accounts with no
+   ledger activity in the month and a zero opening balance are skipped
+   before any work is done; the rest are emailed five at a time.
 
-The run returns a report (`scanned`, `markedOverdue`, `remindersSent`,
+**Every calendar-day figure is UTC.** Due dates (`issuedAt + termsDays`,
+to the end of that UTC day), grace, the reminder schedule's "days relative
+to due", days overdue, late-fee days, the statement day and the monthly
+statement period are all computed on UTC calendar days, whatever time zone
+the server or the database session runs in. A customer in Sydney whose
+invoice is "due 25 October" is overdue from 00:00 UTC on the 26th (plus
+grace), which is 11:00 local — not from their local midnight.
+
+The run produces a report (`scanned`, `markedOverdue`, `remindersSent`,
 `feesApplied`, `suspended`, `tempLimitsExpired`, `invitationsExpired`,
 `reviewsDue`, `planInstalmentsOverdue`, `statementsSent`, `creditApplied`,
 `errors`, `errorDetails`, and `skipped` counts for premium steps on the
-free tier). `GET /business-credit/dunning/status` shows the
-SMTP state, whether the cron runs on this process, when it next runs and
-the last report.
+free tier). `POST /business-credit/dunning/run` starts the pass in the
+background and answers `202 { started: true }` at once — a full pass on a
+large install can outlive a reverse proxy's request timeout — so poll
+`GET /business-credit/dunning/status` until `running` is `false` and read
+`lastReport` (the admin *Run now* button does exactly that, every 3 s).
+Pass `{ wait: true }` to get the report in the response instead (scripts,
+tests; 409 `already_running` when a run is going). The status also shows
+the SMTP state, whether the cron runs on this process, when it next runs,
+and `lastRun` — how the most recent run on this process ended
+(`completed`, `locked` when another process held the dunning lock, or
+`failed` with the error).
 
 Statements (`GET /business-credit/accounts/:id/statement?from&to`, `.html`
 for the rendered page, and `GET /business-credit/my/statement` for the
-customer) cover any period; without one, the previous calendar month.
+customer) cover any period; without one, the previous calendar month. A
+period longer than 400 days is cut back to 400 days from `from` (the
+response's `to` says where it ends, and an `X-Statement-Clamped` header is
+set), so page on from there for older history.
 
 ## Reward points programme
 
@@ -682,7 +703,7 @@ accepts `all` on listings.
 
 | Method | Path | Body / query → response |
 |---|---|---|
-| GET | `dashboard?channelId=` | `{ accountsByStatus, totalAccounts, totalExposureMinor, totalOverdueMinor, creditBalanceHeldMinor, dueIn7Days: { count, amountMinor }, openInvoiceCount, overdueInvoiceCount, pendingApplications, reviewsDue, aging: { current, d1_30, d31_60, d61_90, d90plus }, topExposures: [...], currencyCode }` |
+| GET | `dashboard?channelId=` | `{ accountsByStatus, totalAccounts, totalExposureMinor, totalOverdueMinor, creditBalanceHeldMinor, dueIn7Days: { count, amountMinor }, openInvoiceCount, overdueInvoiceCount, pendingApplications, reviewsDue, pendingInvitations, activePlans, aging: { current, d1_30, d31_60, d61_90, d90plus }, topExposures: [...], currencyCode, loyalty }` — everything the admin Overview shows in one call; `loyalty` is the channel's `loyalty/stats` object (`null` when unreadable). Figures are aggregated in SQL, so the size of the invoice table does not matter. |
 | GET | `config?channelId=` | `{ premium, config }` — see the config fields below; `channelId=all` → `{ premium, configs: [...] }` |
 | POST | `config` | `{ channelId?, ...patch }` → `{ config }` |
 | GET | `accounts?channelId&status&search&overdueOnly&reviewDueOnly&page&pageSize` | `{ items: AccountRow[], total, page, pageSize }` — each row carries `exposureMinor, creditBalanceMinor, effectiveLimitMinor, availableMinor, overdueMinor, oldestOverdueDays, openInvoiceCount, reviewAt, reviewNote, reviewDue, customerName, customerEmail` |
@@ -734,7 +755,7 @@ accepts `all` on listings.
 | POST | `accounts/:id/top-up-link` | `{ amountMinor, successUrl?, cancelUrl? }` → `{ ok, url, sessionId, amountMinor, currencyCode }` — Stripe Checkout link that adds funds (premium; 409 `stripe_not_configured`) |
 | GET | `accounts/:id/funds` | `{ accountId, fundsHeldMinor }` |
 | GET | `accounts/:id/ledger?page&pageSize` | `{ items: LedgerRow[], total, page, pageSize, balanceMinor }` |
-| GET | `accounts/:id/statement?from&to` | `{ account, from, to, openingBalanceMinor, lines: [{ date, type, reference, description, debitMinor, creditMinor, balanceMinor, invoiceId, settlementId }], closingBalanceMinor, totals: { debitMinor, creditMinor }, aging, openInvoices, currencyCode, generatedAt }` |
+| GET | `accounts/:id/statement?from&to` | (periods over 400 days are cut back to 400 from `from`; header `X-Statement-Clamped`) `{ account, from, to, openingBalanceMinor, lines: [{ date, type, reference, description, debitMinor, creditMinor, balanceMinor, invoiceId, settlementId }], closingBalanceMinor, totals: { debitMinor, creditMinor }, aging, openInvoices, currencyCode, generatedAt }` |
 | GET | `accounts/:id/statement.html?from&to` | the rendered statement (`text/html`) |
 | GET | `export/invoices.csv` · `export/settlements.csv` · `export/ledger.csv?accountId=` | CSV download, same filters as the listings (premium) |
 | POST | `stripe-webhook` | Stripe (signed, public) → `{ handled, duplicate?, settlementId?, invoiceIds?, topUp?, reason? }` |
@@ -766,8 +787,8 @@ accepts `all` on listings.
 
 | Method | Path | Body / query → response |
 |---|---|---|
-| GET | `dunning/status` | `{ premium, smtp: { configured, host, from, source }, kinds, running, runsOnThisProcess, nextRunAt, lastReport }` |
-| POST | `dunning/run` | `{ now? }` → the report (409 `already_running`) |
+| GET | `dunning/status` | `{ premium, smtp: { configured, host, from, source }, kinds, running, runsOnThisProcess, nextRunAt, lastRun: { trigger, startedAt, finishedAt, outcome, error? } \| null, lastReport }` |
+| POST | `dunning/run` | `{ now? }` → 202 `{ started: true, now }` and the pass runs in the background (poll `dunning/status`); `{ now?, wait: true }` → the report itself. 409 `already_running` either way. |
 | GET | `dunning/preview?kind=&channelId=` | `{ kind, subject, text, html }` |
 | POST | `dunning/test-email` | `{ kind, to, channelId? }` → `{ ok, reason? }` |
 | GET | `meta` · `settings` | version, update status, licence tier; effective options with secrets redacted |
@@ -1086,7 +1107,11 @@ on the 1st of the month. Set it to `null` for points that never expire.
 Expiry never changes a customer's tier.
 
 **Postgres?** Yes — the SQL is written once and translated by the licence
-SDK's dialect adapter, the same way the other HULO plugins work.
+SDK's dialect adapter, the same way the other HULO plugins work. Every raw
+statement in the package is exercised against a real PostgreSQL by
+`src/pg-corpus.test.ts` (run it with `HULO_PG_URL=postgres://… npx vitest
+run`); columns of Vendure's own tables are quoted, since TypeORM creates
+them camelCase on Postgres.
 
 **Does it need the worker?** The daily pass runs on the worker by default.
 On a single-process install set `crons: { enabled: true }`; you can always

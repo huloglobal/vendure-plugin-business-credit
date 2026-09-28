@@ -5,6 +5,25 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and this project
 adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-09-28
+
+Performance pass on the admin overview and the daily run — no new schema, no
+migration.
+
+### Changed
+- **`POST /business-credit/dunning/run` answers `202 { started: true }` at once** and runs the pass in the background (a full pass on a large install outlived reverse-proxy timeouts). The admin *Run now* button polls `dunning/status` every 3 s and shows the report when `running` turns false; `dunning/status` gained `lastRun` (`completed` / `locked` / `failed`). `{ wait: true }` keeps the synchronous response for scripts and tests.
+- **`GET /business-credit/dashboard`** now aggregates exposure, overdue (honouring each account's grace days), due-in-7-days, the aging buckets and the top-10 exposures **in SQL** instead of loading up to 20 000 invoice rows, and also returns `pendingInvitations`, `activePlans` and the channel's `loyalty` stats. The admin UI loads the Overview with one call instead of five, keeps a 30 s freshness window per list (Refresh, a channel change or any mutation bypasses it), tracks table rows by id and runs with `OnPush` change detection.
+- **Loyalty monthly expiry** finds the accounts with something to expire in one aggregate query per batch of 500 (`GROUP BY … HAVING`) instead of one query per account.
+- **Daily run fan-out**: the storefront base URL is resolved once per channel; exposure and held credit for every account with a reminder due come from one `GROUP BY accountId` query; newly-overdue invoices are marked with one bulk `UPDATE` and one multi-row event `INSERT` per channel (same event payloads); on the statement day only accounts with ledger activity in the month or a non-zero opening balance are considered, five at a time.
+- Statement periods longer than 400 days are cut back to 400 days from `from` (`X-Statement-Clamped` header; the response's `to` says where it ends); statement emails use the run's clock.
+
+### Fixed
+- **Loyalty expiry maths**: a redeem that was later released (order abandoned) no longer counts as consumption, so the points it briefly held expire when their earnings expire instead of being sheltered.
+- **PostgreSQL**: every column of Vendure's own tables the plugin reads (`customer.firstName` / `lastName` / `emailAddress` / `deletedAt`, `order.subTotalWithTax` / `shippingWithTax` / `customerId`, `order_channels_channel` and `customer_channels_channel` keys, `channel.defaultCurrencyCode`) is now quoted; TypeORM creates them camelCase on Postgres, so the unquoted reads failed there. Found by the new `src/pg-corpus.test.ts`, which runs every raw SQL statement of the package against a real PostgreSQL (skipped unless `HULO_PG_URL` is set).
+
+### Documentation
+- Calendar-day arithmetic (due dates, grace, reminder days, days overdue, late-fee days, statement day and period) is UTC — now said so in the README.
+
 ## [0.3.2] - 2026-09-25
 
 Reliability and performance pass — no new features, no schema migration (two

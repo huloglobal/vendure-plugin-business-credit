@@ -5,6 +5,7 @@
  */
 export { DunningService, STOREFRONT_PATHS, REVIEW_DUE_REPEAT_DAYS, toDunningConfig } from './dunning.service';
 export { DunningCron, DUNNING_DEFAULT_CRON } from './dunning.cron';
+export type { DunningLastRun } from './dunning.cron';
 export { MailerService } from './mailer.service';
 export type { MailSender } from './mailer.service';
 export { DunningController } from './dunning.controller';

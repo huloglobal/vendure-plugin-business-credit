@@ -19,6 +19,8 @@ import { DunningConfig, DunningReport, EmailKind, EmailVars, RenderedEmail, Send
 
 const loggerCtx = 'BusinessCredit';
 const ACTOR = 'dunning';
+/** Statement emails in flight at once on the statement day (the SMTP pool holds 3 connections). */
+const STATEMENT_BATCH = 5;
 const UNPAID = `('open','part_paid','overdue')`;
 
 /** Storefront routes the emails link to (relative to the channel's storefront base URL). */
@@ -57,6 +59,12 @@ interface Contact {
     /** billingEmail || the customer's email */
     email: string | null;
     name: string;
+}
+
+/** Exposure and held credit for one account, pooled for a whole channel by `availabilitySums`. */
+interface AvailabilitySums {
+    exposureMinor: number;
+    creditBalanceMinor: number;
 }
 
 interface InvoiceRow {
@@ -199,6 +207,8 @@ export class DunningService implements OnModuleInit {
             try {
                 rawConfig = await this.config.getConfig(channelId);
                 cfg = toDunningConfig(rawConfig, channelId);
+                // Resolved once here; every email of this channel then short-circuits in storefrontBase().
+                cfg.storefrontBaseUrl = await this.storefrontBase(channelId, cfg);
             } catch (e) { fail(`config channel ${channelId}`, e); continue; }
 
             let invoices: InvoiceRow[] = [];
@@ -215,8 +225,15 @@ export class DunningService implements OnModuleInit {
                 if (!contacts.has(accountId)) contacts.set(accountId, await this.loadContact(accountId));
                 return contacts.get(accountId) ?? null;
             };
+            // Per-account exposure/credit, computed in one query for the reminder
+            // candidates; an entry is dropped whenever this run changes the account's
+            // figures (a late fee) so the next email re-reads it.
+            let sums = new Map<number, AvailabilitySums>();
 
-            // (2) overdue marking (free) — planned invoices go by their next unpaid instalment
+            // (2) overdue marking (free) — planned invoices go by their next unpaid instalment.
+            // Newly-overdue invoices are collected and marked with one bulk UPDATE
+            // (id list, chunked) and one multi-row event INSERT per channel.
+            const newlyOverdue: Array<{ inv: InvoiceRow; payload: Record<string, unknown> }> = [];
             for (const inv of invoices) {
                 const grace = inv.accountGraceDays > 0 ? inv.accountGraceDays : cfg.graceDays;
                 const plan = plans.get(inv.id);
@@ -229,34 +246,39 @@ export class DunningService implements OnModuleInit {
                         }
                         report.planInstalmentsOverdue += marked.newlyOverdue.length;
                         if (marked.overdue && (inv.status === 'open' || inv.status === 'part_paid')) {
-                            await this.db.query(
-                                `UPDATE ${T.invoice} SET status = 'overdue', updatedAt = NOW(3) WHERE id = ? AND status IN ('open','part_paid')`, [inv.id],
-                            );
-                            inv.status = 'overdue';
-                            report.markedOverdue++;
-                            await this.accounts.logEvent(channelId, inv.accountId, 'invoice.overdue', {
+                            newlyOverdue.push({ inv, payload: {
                                 invoiceId: inv.id, invoiceNumber: inv.invoiceNumber, dueAt: inv.dueAt.toISOString(), planId: plan.id,
                                 instalment: marked.overdue.n, instalmentDueAt: marked.overdue.dueAt, instalmentMinor: marked.overdue.amountMinor - marked.overdue.paidMinor,
                                 daysOverdue: instalmentDaysOverdue(marked.overdue, now), graceDays: grace, balanceMinor: balanceOf(inv),
-                            }, ACTOR);
+                            } });
                         }
                     } catch (e) { fail(`mark overdue ${inv.invoiceNumber} (plan)`, e); }
                     continue;
                 }
                 if (inv.status !== 'open' && inv.status !== 'part_paid') continue;
                 if (!isOverdue(inv.dueAt, grace, now)) continue;
+                newlyOverdue.push({ inv, payload: {
+                    invoiceId: inv.id, invoiceNumber: inv.invoiceNumber, dueAt: inv.dueAt.toISOString(),
+                    daysOverdue: daysSinceDue(inv.dueAt, now), graceDays: grace, balanceMinor: balanceOf(inv),
+                } });
+            }
+            if (newlyOverdue.length) {
                 try {
-                    await this.db.query(
-                        `UPDATE ${T.invoice} SET status = 'overdue', updatedAt = NOW(3) WHERE id = ? AND status IN ('open','part_paid')`,
-                        [inv.id],
-                    );
-                    inv.status = 'overdue';
-                    report.markedOverdue++;
-                    await this.accounts.logEvent(channelId, inv.accountId, 'invoice.overdue', {
-                        invoiceId: inv.id, invoiceNumber: inv.invoiceNumber, dueAt: inv.dueAt.toISOString(),
-                        daysOverdue: daysSinceDue(inv.dueAt, now), graceDays: grace, balanceMinor: balanceOf(inv),
-                    }, ACTOR);
-                } catch (e) { fail(`mark overdue ${inv.invoiceNumber}`, e); }
+                    const ids = newlyOverdue.map(n => n.inv.id);
+                    for (let i = 0; i < ids.length; i += 500) {
+                        const chunk = ids.slice(i, i + 500);
+                        await this.db.query(
+                            `UPDATE ${T.invoice} SET status = 'overdue', updatedAt = NOW(3)
+                             WHERE status IN ('open','part_paid') AND id IN (${chunk.map(() => '?').join(',')})`,
+                            chunk,
+                        );
+                    }
+                    for (const n of newlyOverdue) n.inv.status = 'overdue';
+                    report.markedOverdue += newlyOverdue.length;
+                    await this.accounts.logEvents(channelId, newlyOverdue.map(n => ({
+                        accountId: n.inv.accountId, type: 'invoice.overdue', payload: n.payload, actorName: ACTOR,
+                    })));
+                } catch (e) { fail(`mark overdue channel ${channelId}`, e); }
             }
 
             // (3) reminders (premium `dunning`) — a planned invoice reminds on its next unpaid instalment
@@ -280,12 +302,16 @@ export class DunningService implements OnModuleInit {
                 } else if (candidates.length && !this.mailer.isConfigured()) {
                     fail('reminders', new Error(`SMTP is not configured — ${candidates.length} reminder(s) not sent`));
                 } else {
+                    // Exposure + held credit for every account with a reminder due, in one query.
+                    try {
+                        sums = await this.availabilitySums([...new Set(candidates.map(c => c.inv.accountId))]);
+                    } catch (e) { fail(`availability channel ${channelId}`, e); sums = new Map(); }
                     for (const c of candidates) {
                         try {
                             const contact = await contactFor(c.inv.accountId);
                             if (!contact?.email) { fail(`reminder ${c.inv.invoiceNumber}`, new Error('no email address on the account or customer')); continue; }
                             const kind = reminderKindForDay(c.day);
-                            const vars = await this.invoiceVars(c.inv, contact, cfg, now, c.plan && c.instalment ? { plan: c.plan, instalment: c.instalment } : undefined);
+                            const vars = await this.invoiceVars(c.inv, contact, cfg, now, c.plan && c.instalment ? { plan: c.plan, instalment: c.instalment } : undefined, sums);
                             const sent = await this.deliver(kind, contact.email, vars, cfg, contact.channelId, {
                                 ctaUrl: vars.payUrl, ctaLabel: 'View & pay invoice',
                             });
@@ -332,6 +358,7 @@ export class DunningService implements OnModuleInit {
                         await this.settlements.addFee(inv.id, fee.feeMinor, note, ACTOR, { notAppliedSince: fee.from, appliedAt: now });
                         inv.lateFeeMinor += fee.feeMinor;
                         inv.lastFeeAppliedAt = now;
+                        sums.delete(inv.accountId);
                         report.feesApplied++;
                     } catch (e: any) {
                         if (e?.code === 'fee_already_applied') { inv.lastFeeAppliedAt = now; continue; }
@@ -378,7 +405,7 @@ export class DunningService implements OnModuleInit {
                                 reason, auto: true, invoiceId: w.inv.id, invoiceNumber: w.inv.invoiceNumber, daysOverdue: w.days,
                             }, ACTOR);
                             contacts.delete(accountId);
-                            const sent = await this.sendSuspendedEmail(accountId, reason, cfg);
+                            const sent = await this.sendSuspendedEmail(accountId, reason, cfg, sums);
                             if (!sent.ok && sent.reason !== 'no_recipient') fail(`suspended email account ${accountId}`, new Error(sent.reason));
                         } catch (e) { fail(`suspend account ${accountId}`, e); }
                     }
@@ -403,29 +430,28 @@ export class DunningService implements OnModuleInit {
                 }
             } catch (e) { fail(`reviews channel ${channelId}`, e); }
 
-            // (7) statement emails (premium `statement_emails`) — on the statement day, for last month
+            // (7) statement emails (premium `statement_emails`) — on the statement day, for last month.
+            // Only accounts that would not produce an empty statement are considered
+            // (ledger activity in the period, or a non-zero opening balance), five at a time.
             if (cfg.statementEmails && isStatementDay(cfg.statementDay, now)) {
                 const period = lastMonthPeriod(now);
                 let accountIds: number[] = [];
                 try {
-                    const rows: any[] = await this.db.query(
-                        `SELECT id FROM ${T.account} WHERE channelId = ? AND status IN ('active','suspended') ORDER BY id`, [channelId],
-                    );
-                    accountIds = (rows ?? []).map(r => Number(r.id));
+                    accountIds = await this.statementAccounts(channelId, period);
                 } catch (e) { fail(`statement accounts channel ${channelId}`, e); }
                 if (!premium) {
                     if (accountIds.length) noteLocked('statement_emails');
                     report.skipped.statements += accountIds.length;
                 } else {
-                    for (const accountId of accountIds) {
+                    const one = async (accountId: number) => {
                         try {
-                            if (await this.statementAlreadySent(accountId, period.label)) continue;
+                            if (await this.statementAlreadySent(accountId, period.label)) return;
                             // Claim the period on the account row first (conditional UPDATE), so a
                             // second process cannot send the same statement; release it if nothing went out.
-                            if (!(await this.claimStatementPeriod(accountId, period.label))) continue;
+                            if (!(await this.claimStatementPeriod(accountId, period.label))) return;
                             let r: SendMailResult;
                             try {
-                                r = await this.sendStatement(accountId, period, cfg, rawConfig);
+                                r = await this.sendStatement(accountId, period, cfg, rawConfig, now);
                             } catch (e) {
                                 await this.releaseStatementPeriod(accountId, period.label);
                                 throw e;
@@ -436,6 +462,9 @@ export class DunningService implements OnModuleInit {
                                 if (r.reason !== 'empty_statement' && r.reason !== 'no_recipient') fail(`statement account ${accountId}`, new Error(r.reason));
                             }
                         } catch (e) { fail(`statement account ${accountId}`, e); }
+                    };
+                    for (let i = 0; i < accountIds.length; i += STATEMENT_BATCH) {
+                        await Promise.all(accountIds.slice(i, i + STATEMENT_BATCH).map(one));
                     }
                 }
             }
@@ -626,22 +655,22 @@ export class DunningService implements OnModuleInit {
     }
 
     /** Suspension notice (auto-suspend, or an admin's manual suspension). */
-    async sendSuspendedEmail(accountId: number, reason: string, cfg?: DunningConfig): Promise<SendMailResult> {
+    async sendSuspendedEmail(accountId: number, reason: string, cfg?: DunningConfig, sums?: Map<number, AvailabilitySums>): Promise<SendMailResult> {
         const contact = await this.loadContact(accountId);
         if (!contact?.email) return { ok: false, reason: 'no_recipient' };
         const config = cfg ?? await this.channelConfig(contact.channelId);
-        const vars = await this.accountVars(contact, config, { reason: reason || contact.holdReason || 'Overdue invoices' });
+        const vars = await this.accountVars(contact, config, { reason: reason || contact.holdReason || 'Overdue invoices' }, sums);
         return this.deliver('suspended', contact.email, vars, config, contact.channelId, { ctaUrl: vars.statementUrl, ctaLabel: 'View & pay invoices' });
     }
 
-    /** Email one account's statement for a period (premium `statement_emails`). */
-    async sendStatement(accountId: number, period: StatementPeriod, cfg?: DunningConfig, rawConfig?: any): Promise<SendMailResult> {
+    /** Email one account's statement for a period (premium `statement_emails`). `now` is the run's clock (aging, generatedAt). */
+    async sendStatement(accountId: number, period: StatementPeriod, cfg?: DunningConfig, rawConfig?: any, now: Date = new Date()): Promise<SendMailResult> {
         if (!hasPremium()) { noteLocked('statement_emails'); return { ok: false, reason: 'licence_required' }; }
         const contact = await this.loadContact(accountId);
         if (!contact?.email) return { ok: false, reason: 'no_recipient' };
         const config = cfg ?? await this.channelConfig(contact.channelId);
         const raw = rawConfig ?? await this.config.getConfig(contact.channelId);
-        const statement: any = await this.statements.statement(accountId, { from: period.from, to: period.to });
+        const statement: any = await this.statements.statement(accountId, { from: period.from, to: period.to }, now);
         if (!statement) return { ok: false, reason: 'no_statement' };
         const lines = Array.isArray(statement.lines) ? statement.lines : [];
         const opening = Number(statement.openingBalanceMinor) || 0;
@@ -693,7 +722,7 @@ export class DunningService implements OnModuleInit {
     private async reviewsDue(channelId: number, now: Date): Promise<Array<{ id: number; reviewAt: string | null; reviewNote: string | null; companyName: string | null; customerEmail: string | null }>> {
         const since = new Date(now.getTime() - REVIEW_DUE_REPEAT_DAYS * 86_400_000);
         const rows: any[] = await this.db.query(
-            `SELECT a.id, a.reviewAt, a.reviewNote, a.companyName, c.emailAddress
+            `SELECT a.id, a.reviewAt, a.reviewNote, a.companyName, c.\`emailAddress\`
              FROM ${T.account} a LEFT JOIN customer c ON c.id = a.customerId
              WHERE a.channelId = ? AND a.status IN ('active','suspended') AND a.reviewAt IS NOT NULL AND a.reviewAt <= ?
                AND NOT EXISTS (SELECT 1 FROM ${T.event} e WHERE e.accountId = a.id AND e.type = 'account.review_due' AND e.createdAt >= ?)
@@ -871,7 +900,13 @@ export class DunningService implements OnModuleInit {
         return toDunningConfig(await this.config.getConfig(channelId), channelId);
     }
 
-    private async storefrontBase(channelId: number): Promise<string> {
+    /**
+     * Storefront base URL for links in emails. A config that already carries a
+     * resolved `storefrontBaseUrl` (the daily run sets it once per channel)
+     * short-circuits; otherwise channel config → plugin options.
+     */
+    private async storefrontBase(channelId: number, cfg?: DunningConfig | null): Promise<string> {
+        if (cfg && typeof cfg.storefrontBaseUrl === 'string') return cfg.storefrontBaseUrl.replace(/\/+$/, '');
         let base = '';
         try {
             base = String((await this.config.resolveStorefrontBaseUrl(channelId)) || '');
@@ -884,7 +919,7 @@ export class DunningService implements OnModuleInit {
     }
 
     private async baseVars(cfg: DunningConfig, channelId: number, extra: Partial<EmailVars>): Promise<EmailVars> {
-        const base = await this.storefrontBase(channelId);
+        const base = await this.storefrontBase(channelId, cfg);
         return {
             customerName: 'there', businessName: cfg.businessName || 'our team', invoiceNumber: '', amount: '', dueDate: '',
             daysOverdue: '', payUrl: `${base}${STOREFRONT_PATHS.account}`, statementUrl: `${base}${STOREFRONT_PATHS.account}`,
@@ -894,8 +929,8 @@ export class DunningService implements OnModuleInit {
         };
     }
 
-    private async accountVars(contact: Contact, cfg: DunningConfig, extra: Partial<EmailVars> = {}): Promise<EmailVars> {
-        const avail = await this.availability(contact);
+    private async accountVars(contact: Contact, cfg: DunningConfig, extra: Partial<EmailVars> = {}, sums?: Map<number, AvailabilitySums>): Promise<EmailVars> {
+        const avail = await this.availability(contact, sums);
         return this.baseVars(cfg, contact.channelId, {
             customerName: contact.name,
             creditLimit: formatMinor(avail.effectiveLimitMinor, contact.currencyCode || cfg.currencyCode),
@@ -905,8 +940,10 @@ export class DunningService implements OnModuleInit {
         });
     }
 
-    private async invoiceVars(inv: InvoiceRow, contact: Contact, cfg: DunningConfig, now: Date, planned?: { plan: PlanRow; instalment: Instalment }): Promise<EmailVars> {
-        const base = await this.storefrontBase(inv.channelId);
+    private async invoiceVars(
+        inv: InvoiceRow, contact: Contact, cfg: DunningConfig, now: Date, planned?: { plan: PlanRow; instalment: Instalment }, sums?: Map<number, AvailabilitySums>,
+    ): Promise<EmailVars> {
+        const base = await this.storefrontBase(inv.channelId, cfg);
         const currency = inv.currencyCode || contact.currencyCode || cfg.currencyCode;
         const inst = planned?.instalment;
         const dueAt = inst ? toDate(inst.dueAt) || inv.dueAt : inv.dueAt;
@@ -923,31 +960,76 @@ export class DunningService implements OnModuleInit {
             payUrl: `${base}${STOREFRONT_PATHS.invoice(inv.id)}`,
             orderRef: inv.orderCode ? ` ${inv.orderCode}` : '',
             purchaseOrderLine: inv.purchaseOrder ? `Purchase order: ${inv.purchaseOrder}` : '',
-        });
+        }, sums);
     }
 
-    /** Limit / exposure / credit snapshot straight from the tables (no Module A API needed). */
-    private async availability(contact: Contact): Promise<{ effectiveLimitMinor: number; exposureMinor: number; creditBalanceMinor: number; availableMinor: number }> {
-        const [exp]: any[] = await this.db.query(
-            `SELECT COALESCE(SUM(amountMinor + lateFeeMinor - paidMinor), 0) AS n FROM ${T.invoice} WHERE accountId = ? AND status IN ${UNPAID}`,
-            [contact.id],
-        );
-        const [cred]: any[] = await this.db.query(
-            `SELECT COALESCE(SUM(unallocatedMinor), 0) AS n FROM ${T.settlement} WHERE accountId = ? AND status = 'completed'`,
-            [contact.id],
-        );
-        const exposureMinor = Number(exp?.n) || 0;
-        const creditBalanceMinor = Number(cred?.n) || 0;
+    /** Limit / exposure / credit snapshot straight from the tables (no Module A API needed); `sums` = a pooled read from `availabilitySums`. */
+    private async availability(contact: Contact, sums?: Map<number, AvailabilitySums>): Promise<{ effectiveLimitMinor: number; exposureMinor: number; creditBalanceMinor: number; availableMinor: number }> {
+        let pooled = sums?.get(contact.id);
+        if (!pooled) {
+            pooled = (await this.availabilitySums([contact.id])).get(contact.id) ?? { exposureMinor: 0, creditBalanceMinor: 0 };
+            sums?.set(contact.id, pooled);
+        }
+        const { exposureMinor, creditBalanceMinor } = pooled;
         const tempActive = contact.tempLimitMinor != null && contact.tempLimitExpiresAt != null && contact.tempLimitExpiresAt.getTime() > Date.now();
         const effectiveLimitMinor = tempActive ? Number(contact.tempLimitMinor) : contact.creditLimitMinor;
         return { effectiveLimitMinor, exposureMinor, creditBalanceMinor, availableMinor: Math.max(0, effectiveLimitMinor - exposureMinor + creditBalanceMinor) };
+    }
+
+    /**
+     * Unpaid exposure and held credit for many accounts in one `GROUP BY
+     * accountId` query (a UNION of the invoice and settlement sums). Accounts
+     * with neither come back as zeros.
+     */
+    private async availabilitySums(accountIds: number[]): Promise<Map<number, AvailabilitySums>> {
+        const out = new Map<number, AvailabilitySums>();
+        const ids = [...new Set(accountIds.map(Number).filter(n => Number.isFinite(n) && n > 0))];
+        for (const id of ids) out.set(id, { exposureMinor: 0, creditBalanceMinor: 0 });
+        for (let i = 0; i < ids.length; i += 500) {
+            const chunk = ids.slice(i, i + 500);
+            const marks = chunk.map(() => '?').join(',');
+            const rows: any[] = await this.db.query(
+                `SELECT x.accountId, COALESCE(SUM(x.exposure), 0) AS exposure, COALESCE(SUM(x.credit), 0) AS credit
+                 FROM (
+                     SELECT i.accountId, (i.amountMinor + i.lateFeeMinor - i.paidMinor) AS exposure, 0 AS credit
+                     FROM ${T.invoice} i WHERE i.accountId IN (${marks}) AND i.status IN ${UNPAID}
+                     UNION ALL
+                     SELECT s.accountId, 0 AS exposure, s.unallocatedMinor AS credit
+                     FROM ${T.settlement} s WHERE s.accountId IN (${marks}) AND s.status = 'completed'
+                 ) x
+                 GROUP BY x.accountId`,
+                [...chunk, ...chunk],
+            );
+            for (const r of rows ?? []) {
+                out.set(Number(r.accountId), { exposureMinor: Number(r.exposure) || 0, creditBalanceMinor: Number(r.credit) || 0 });
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Accounts of a channel that get a statement for the period: active or
+     * suspended, with ledger activity in the period or a non-zero opening
+     * balance — the same test `sendStatement` applies (`empty_statement`),
+     * moved in front of the per-account work.
+     */
+    private async statementAccounts(channelId: number, period: StatementPeriod): Promise<number[]> {
+        const rows: any[] = await this.db.query(
+            `SELECT a.id FROM ${T.account} a
+             WHERE a.channelId = ? AND a.status IN ('active','suspended')
+               AND (EXISTS (SELECT 1 FROM ${T.ledger} l WHERE l.accountId = a.id AND l.createdAt >= ? AND l.createdAt <= ?)
+                    OR COALESCE((SELECT SUM(l2.amountMinor) FROM ${T.ledger} l2 WHERE l2.accountId = a.id AND l2.createdAt < ?), 0) <> 0)
+             ORDER BY a.id`,
+            [channelId, toSqlDateTime(period.from), toSqlDateTime(period.to), toSqlDateTime(period.from)],
+        );
+        return (rows ?? []).map(r => Number(r.id));
     }
 
     private async loadContact(accountId: number): Promise<Contact | null> {
         const rows: any[] = await this.db.query(
             `SELECT a.id, a.channelId, a.customerId, a.status, a.currencyCode, a.creditLimitMinor, a.tempLimitMinor, a.tempLimitExpiresAt,
                     a.termsDays, a.companyName, a.billingEmail, a.holdReason,
-                    c.firstName, c.lastName, c.emailAddress
+                    c.\`firstName\`, c.\`lastName\`, c.\`emailAddress\`
              FROM ${T.account} a
              LEFT JOIN customer c ON c.id = a.customerId
              WHERE a.id = ?`,

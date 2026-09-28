@@ -483,7 +483,7 @@ run('@huloglobal/vendure-plugin-business-credit (MariaDB)', () => {
 
         // Time passes: the expiry is now in the past; the daily run clears it.
         await raw().query('UPDATE business_credit_account SET tempLimitExpiresAt = ? WHERE id = ?', [sqlDate(new Date(Date.now() - 3_600_000)), accountId]);
-        const runRes = await admin('POST', 'dunning/run', { now: new Date().toISOString() });
+        const runRes = await admin('POST', 'dunning/run', { now: new Date().toISOString(), wait: true });
         expect(runRes.status).toBe(200);
         expect(runRes.body.tempLimitsExpired).toBe(1);
         expect(runRes.body.markedOverdue).toBe(0);
@@ -493,6 +493,21 @@ run('@huloglobal/vendure-plugin-business-credit (MariaDB)', () => {
         expect(after.body.account.tempLimitMinor).toBeNull();
         expect(after.body.account.effectiveLimitMinor).toBe(50000);
         expect(after.body.availability.availableMinor).toBe(50000);
+
+        // Without `wait` the endpoint answers 202 at once and the run happens in the
+        // background; the status endpoint reports it and then carries the report.
+        const bgNow = new Date();
+        const started = await admin('POST', 'dunning/run', { now: bgNow.toISOString() });
+        expect(started.status).toBe(202);
+        expect(started.body).toEqual({ started: true, now: bgNow.toISOString() });
+        const finished = await waitFor(async () => {
+            const st = await admin('GET', 'dunning/status');
+            return !st.body.running && st.body.lastReport?.ranAt === bgNow.toISOString() ? st.body : null;
+        }, 'background dunning run');
+        expect(finished.lastRun.outcome).toBe('completed');
+        expect(finished.lastRun.trigger).toBe('manual');
+        expect(finished.lastReport.errors).toBe(0);
+        expect(finished.lastReport.tempLimitsExpired).toBe(0);
         const history = await admin('GET', `accounts/${accountId}/limit-history`);
         expect(history.body.items.map((h: any) => h.kind)).toEqual(['expired', 'temporary', 'permanent']);
         expect(history.body.items[0].newLimitMinor).toBe(50000);
@@ -521,7 +536,7 @@ run('@huloglobal/vendure-plugin-business-credit (MariaDB)', () => {
     it('dunning marks the invoice overdue, sends the reminder, charges the late fee and suspends the account', async () => {
         await raw().query('UPDATE business_credit_invoice SET dueAt = ?, issuedAt = ? WHERE id = ?', [sqlDate(daysAgo(40)), sqlDate(daysAgo(70)), invoice2Id]);
         const before = sent.length;
-        const report = await admin('POST', 'dunning/run', { now: new Date().toISOString() });
+        const report = await admin('POST', 'dunning/run', { now: new Date().toISOString(), wait: true });
         expect(report.status).toBe(200);
         expect(report.body.premium).toBe(true);
         expect(report.body.scanned).toBe(1);
@@ -575,7 +590,7 @@ run('@huloglobal/vendure-plugin-business-credit (MariaDB)', () => {
         expect(elig?.eligibilityMessage).toMatch(/on hold/);
 
         // Same day again: nothing new happens (one reminder per schedule day, one fee per 30-day period).
-        const again = await admin('POST', 'dunning/run', { now: new Date().toISOString() });
+        const again = await admin('POST', 'dunning/run', { now: new Date().toISOString(), wait: true });
         expect(again.body.markedOverdue).toBe(0);
         expect(again.body.remindersSent).toBe(0);
         expect(again.body.feesApplied).toBe(0);

@@ -29,6 +29,26 @@ export function previousMonthPeriod(now: Date = new Date()): { from: Date; to: D
     return { ...monthlyPeriod(year, month), year, month };
 }
 
+/** Longest statement period served in one request (about 13 months). */
+export const MAX_STATEMENT_DAYS = 400;
+
+/**
+ * Resolve a requested period exactly as `statement()` will and, when it
+ * spans more than `maxDays`, pull `to` back to `from + maxDays`. The
+ * returned `to` is what the statement then reports, so a caller asking for
+ * five years of history gets the first 400 days and can page on from there.
+ */
+export function clampStatementPeriod(
+    period: { from?: Date | string | null; to?: Date | string | null }, now: Date = new Date(), maxDays = MAX_STATEMENT_DAYS,
+): { from?: Date | string | null; to?: Date | string | null; clamped: boolean } {
+    const prev = previousMonthPeriod(now);
+    const from = parsePeriodDate(period.from, false) ?? prev.from;
+    const to = parsePeriodDate(period.to, true) ?? (period.from ? now : prev.to);
+    const limit = from.getTime() + maxDays * 86_400_000;
+    if (to.getTime() <= limit) return { from: period.from, to: period.to, clamped: false };
+    return { from, to: new Date(limit), clamped: true };
+}
+
 /** Accepts `YYYY-MM-DD`, ISO datetime or Date. `endOfDay` pads a bare date to 23:59:59.999. */
 export function parsePeriodDate(value: unknown, endOfDay: boolean): Date | null {
     if (value === undefined || value === null || value === '') return null;
@@ -75,7 +95,7 @@ export class StatementsService implements OnModuleInit {
     private async loadAccount(accountId: number): Promise<StatementAccount> {
         const [r] = await this.db.query(
             `SELECT a.id, a.channelId, a.customerId, a.accountRef, a.companyName, a.billingEmail, a.status, a.creditLimitMinor, a.termsDays, a.currencyCode,
-                    c.firstName, c.lastName, c.emailAddress
+                    c.\`firstName\`, c.\`lastName\`, c.\`emailAddress\`
              FROM ${T.account} a LEFT JOIN customer c ON c.id = a.customerId WHERE a.id = ?`, [accountId],
         );
         if (!r) throw new SettlementsError('account_not_found', `Account ${accountId} not found`, 404);

@@ -88,3 +88,35 @@ export async function writeEventRow(
     );
     return Number(res?.insertId || 0);
 }
+
+export interface EventRowInput {
+    accountId: number | null;
+    type: string;
+    payload: Record<string, unknown> | null;
+    actorName: string | null;
+}
+
+/**
+ * Several audit rows in one multi-row INSERT (chunks of 200). Used by the
+ * daily run, which can mark hundreds of invoices overdue at once.
+ */
+export async function writeEventRows(db: DbAdapter, channelId: number, rows: EventRowInput[]): Promise<number> {
+    let written = 0;
+    for (let i = 0; i < rows.length; i += 200) {
+        const chunk = rows.slice(i, i + 200);
+        const params: any[] = [];
+        for (const r of chunk) {
+            params.push(
+                Number(channelId), r.accountId == null ? null : Number(r.accountId), String(r.type).slice(0, 64),
+                r.payload ? JSON.stringify(r.payload) : null, r.actorName ? String(r.actorName).slice(0, 191) : null,
+            );
+        }
+        await db.query(
+            `INSERT INTO ${T.event} (channelId, accountId, type, payload, actorName, createdAt)
+             VALUES ${chunk.map(() => '(?, ?, ?, ?, ?, NOW(3))').join(', ')}`,
+            params,
+        );
+        written += chunk.length;
+    }
+    return written;
+}

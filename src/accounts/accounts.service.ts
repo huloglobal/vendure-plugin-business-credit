@@ -3,6 +3,7 @@ import { Injectable, OnModuleInit } from '@nestjs/common';
 import { EventBus, Logger, Order, RequestContext, TransactionalConnection } from '@vendure/core';
 
 import { withDbLock } from '../db-lock';
+import { addDays } from '../money';
 
 import {
     ACCOUNT_STATUSES, AccountStatus, ApplicationStatus, ensureBusinessCreditSchema, INVITATION_STATUSES, InvitationStatus, MemberRole, T,
@@ -10,10 +11,10 @@ import {
 import { hasPremium, noteLocked } from '../runtime';
 import { ConfigService } from './config.service';
 import {
-    agingBuckets, computeAvailability, daysPastDue, effectiveLimit, invoiceBalance, invoiceDueDate, InvoiceLike, isInvoiceOverdue,
+    computeAvailability, daysPastDue, effectiveLimit, invoiceBalance, invoiceDueDate, InvoiceLike, isInvoiceOverdue,
     OPEN_INVOICE_STATUSES, summariseInvoices,
 } from './credit-math';
-import { BusinessCreditEvent, PUBLISHED_EVENT_TYPES, writeEventRow } from './events';
+import { BusinessCreditEvent, EventRowInput, PUBLISHED_EVENT_TYPES, writeEventRow, writeEventRows } from './events';
 import {
     buildAcceptUrl, canAcceptInvitation, effectiveInvitationStatus, evaluateAutoApproval, generateInvitationToken, initialReviewAt,
     invitationExpiry, isInvitationTokenShape, isReviewDue, maskEmail, nextReviewAt,
@@ -79,9 +80,9 @@ function pageParams(page?: number, pageSize?: number): { page: number; pageSize:
     return { page: p, pageSize: ps, offset: (p - 1) * ps };
 }
 
-const ACCOUNT_SELECT = `a.*, c.firstName AS customerFirstName, c.lastName AS customerLastName, c.emailAddress AS customerEmail`;
+const ACCOUNT_SELECT = `a.*, c.\`firstName\` AS customerFirstName, c.\`lastName\` AS customerLastName, c.\`emailAddress\` AS customerEmail`;
 const ACCOUNT_FROM = `${T.account} a LEFT JOIN customer c ON c.id = a.customerId`;
-const MEMBER_SELECT = `m.*, c.firstName AS customerFirstName, c.lastName AS customerLastName, c.emailAddress AS customerEmail`;
+const MEMBER_SELECT = `m.*, c.\`firstName\` AS customerFirstName, c.\`lastName\` AS customerLastName, c.\`emailAddress\` AS customerEmail`;
 const MEMBER_FROM = `${T.member} m LEFT JOIN customer c ON c.id = m.customerId`;
 /** Order states that count as "settled" for the auto-approval rule. */
 const SETTLED_ORDER_STATES = ['PaymentSettled', 'Shipped', 'PartiallyShipped', 'Delivered'];
@@ -397,8 +398,8 @@ export class AccountsService implements OnModuleInit {
         const search = String(params.search || '').trim().toLowerCase();
         if (search) {
             const like = `%${search}%`;
-            where.push(`(LOWER(COALESCE(a.companyName, '')) LIKE ? OR LOWER(COALESCE(a.accountRef, '')) LIKE ? OR LOWER(COALESCE(c.emailAddress, '')) LIKE ?
-                OR LOWER(CONCAT(COALESCE(c.firstName, ''), ' ', COALESCE(c.lastName, ''))) LIKE ? OR LOWER(COALESCE(a.billingEmail, '')) LIKE ?)`);
+            where.push(`(LOWER(COALESCE(a.companyName, '')) LIKE ? OR LOWER(COALESCE(a.accountRef, '')) LIKE ? OR LOWER(COALESCE(c.\`emailAddress\`, '')) LIKE ?
+                OR LOWER(CONCAT(COALESCE(c.\`firstName\`, ''), ' ', COALESCE(c.\`lastName\`, ''))) LIKE ? OR LOWER(COALESCE(a.billingEmail, '')) LIKE ?)`);
             sqlParams.push(like, like, like, like, like);
         }
         if (params.overdueOnly) {
@@ -454,7 +455,7 @@ export class AccountsService implements OnModuleInit {
     // ── Accounts: write ─────────────────────────────────────────────────
     private async customerById(customerId: number): Promise<CustomerLite | null> {
         const rows = await this.db.query(
-            `SELECT id, firstName, lastName, emailAddress FROM customer WHERE id = ? AND deletedAt IS NULL`, [Number(customerId)],
+            `SELECT id, \`firstName\`, \`lastName\`, \`emailAddress\` FROM customer WHERE id = ? AND \`deletedAt\` IS NULL`, [Number(customerId)],
         );
         if (!rows?.length) return null;
         const r = rows[0];
@@ -465,7 +466,7 @@ export class AccountsService implements OnModuleInit {
         const e = String(email || '').trim().toLowerCase();
         if (!e) return null;
         const rows = await this.db.query(
-            `SELECT id, firstName, lastName, emailAddress FROM customer WHERE LOWER(emailAddress) = ? AND deletedAt IS NULL ORDER BY id DESC LIMIT 1`, [e],
+            `SELECT id, \`firstName\`, \`lastName\`, \`emailAddress\` FROM customer WHERE LOWER(\`emailAddress\`) = ? AND \`deletedAt\` IS NULL ORDER BY id DESC LIMIT 1`, [e],
         );
         if (!rows?.length) return null;
         const r = rows[0];
@@ -636,8 +637,8 @@ export class AccountsService implements OnModuleInit {
     /** Clear expired temporary limits (dunning cron, daily). Returns how many. */
     async expireTemporaryLimits(now: Date = new Date()): Promise<number> {
         const rows: any[] = await this.db.query(
-            `SELECT a.id, a.channelId, a.creditLimitMinor, a.tempLimitMinor, a.tempLimitExpiresAt, c.emailAddress AS customerEmail,
-                    a.billingEmail, a.companyName, a.currencyCode, c.firstName, c.lastName
+            `SELECT a.id, a.channelId, a.creditLimitMinor, a.tempLimitMinor, a.tempLimitExpiresAt, c.\`emailAddress\` AS customerEmail,
+                    a.billingEmail, a.companyName, a.currencyCode, c.\`firstName\`, c.\`lastName\`
              FROM ${T.account} a LEFT JOIN customer c ON c.id = a.customerId
              WHERE a.tempLimitMinor IS NOT NULL AND a.tempLimitExpiresAt IS NOT NULL AND a.tempLimitExpiresAt <= ?`,
             [toSqlDateTime(now)],
@@ -798,9 +799,9 @@ export class AccountsService implements OnModuleInit {
     async settledOrderFacts(channelId: number, customerId: number): Promise<{ orderCount: number; spendMinor: number }> {
         const states = SETTLED_ORDER_STATES.map(() => '?').join(', ');
         const [row] = await this.db.query(
-            `SELECT COUNT(*) AS n, COALESCE(SUM(COALESCE(o.subTotalWithTax, 0) + COALESCE(o.shippingWithTax, 0)), 0) AS spend
-             FROM \`order\` o JOIN order_channels_channel oc ON oc.orderId = o.id AND oc.channelId = ?
-             WHERE o.customerId = ? AND o.state IN (${states})`,
+            `SELECT COUNT(*) AS n, COALESCE(SUM(COALESCE(o.\`subTotalWithTax\`, 0) + COALESCE(o.\`shippingWithTax\`, 0)), 0) AS spend
+             FROM \`order\` o JOIN order_channels_channel oc ON oc.\`orderId\` = o.id AND oc.\`channelId\` = ?
+             WHERE o.\`customerId\` = ? AND o.state IN (${states})`,
             [Number(channelId), Number(customerId), ...SETTLED_ORDER_STATES],
         );
         return { orderCount: Number(row?.n || 0), spendMinor: money(row?.spend) };
@@ -1047,6 +1048,24 @@ export class AccountsService implements OnModuleInit {
         }
     }
 
+    /** Bulk form of `logEvent` for one channel: one multi-row INSERT, then the EventBus publications. Never throws. */
+    async logEvents(channelId: number, rows: EventRowInput[]): Promise<void> {
+        if (!rows.length) return;
+        try {
+            await writeEventRows(this.db, channelId, rows);
+        } catch (e: any) {
+            Logger.error(`Could not write ${rows.length} business-credit event(s): ${e.message}`, loggerCtx);
+        }
+        for (const r of rows) {
+            if (!PUBLISHED_EVENT_TYPES.has(r.type)) continue;
+            try {
+                await this.eventBus.publish(new BusinessCreditEvent(r.type, Number(channelId), r.accountId == null ? null : Number(r.accountId), r.payload || {}, r.actorName));
+            } catch (e: any) {
+                Logger.error(`Could not publish BusinessCreditEvent ${r.type}: ${e.message}`, loggerCtx);
+            }
+        }
+    }
+
     async listEvents(accountId: number | null, limit = 50, channelId?: number): Promise<EventRow[]> {
         const safe = Math.max(1, Math.min(500, Math.floor(Number(limit) || 50)));
         const where: string[] = [];
@@ -1060,6 +1079,12 @@ export class AccountsService implements OnModuleInit {
     }
 
     // ── Dashboard ───────────────────────────────────────────────────────
+    /**
+     * Overview figures, aggregated in SQL (an install with tens of thousands
+     * of open invoices no longer streams them all into the process). The
+     * overdue test honours each account's `graceDays` exactly as
+     * `isInvoiceOverdue` does; day arithmetic is UTC, like everywhere else.
+     */
     async dashboard(channelId?: number | null, now: Date = new Date()): Promise<Dashboard> {
         const chWhere = channelId ? 'WHERE a.channelId = ?' : '';
         const chParams = channelId ? [Number(channelId)] : [];
@@ -1068,44 +1093,52 @@ export class AccountsService implements OnModuleInit {
         for (const r of statusRows ?? []) if (r.status in accountsByStatus) accountsByStatus[r.status as AccountStatus] = Number(r.n || 0);
         const totalAccounts = Object.values(accountsByStatus).reduce((s, n) => s + n, 0);
 
-        const invRows: any[] = await this.db.query(
-            `SELECT i.id, i.accountId, i.amountMinor, i.paidMinor, i.lateFeeMinor, i.status, i.dueAt, a.graceDays, a.accountRef, a.companyName,
-                    a.creditLimitMinor, a.status AS accountStatus, a.currencyCode, c.firstName, c.lastName, c.emailAddress
-             FROM ${T.invoice} i JOIN ${T.account} a ON a.id = i.accountId LEFT JOIN customer c ON c.id = a.customerId
-             WHERE i.status IN ('open', 'part_paid', 'overdue') ${channelId ? 'AND i.channelId = ?' : ''}
-             LIMIT 20000`,
-            chParams,
+        const nowSql = toSqlDateTime(now);
+        const in7Sql = toSqlDateTime(addDays(now, 7));
+        const bal = '(i.amountMinor + i.lateFeeMinor - i.paidMinor)';
+        // Fragments with placeholders push their params as the SQL string is
+        // assembled (template expressions evaluate left to right).
+        const params: any[] = [];
+        const overdue = () => { params.push(nowSql); return `(i.status = 'overdue' OR ${this.dueWithGraceSql('i.dueAt', 'a.graceDays')} < ?)`; };
+        const dueIn7 = () => { params.push(nowSql, nowSql, in7Sql); return `(NOT (i.status = 'overdue' OR ${this.dueWithGraceSql('i.dueAt', 'a.graceDays')} < ?) AND i.dueAt >= ? AND i.dueAt <= ?)`; };
+        const days = () => { params.push(nowSql); return this.daysPastDueSql('i.dueAt'); };
+        const invoiceFrom = `FROM ${T.invoice} i JOIN ${T.account} a ON a.id = i.accountId`;
+        const invoiceWhere = () => { if (channelId) params.push(Number(channelId)); return `WHERE i.status IN ('open', 'part_paid', 'overdue') AND ${bal} > 0${channelId ? ' AND i.channelId = ?' : ''}`; };
+        const totalsSql = `SELECT COUNT(*) AS openCount,
+                    COALESCE(SUM(${bal}), 0) AS exposure,
+                    COALESCE(SUM(CASE WHEN ${overdue()} THEN ${bal} ELSE 0 END), 0) AS overdueMinor,
+                    COALESCE(SUM(CASE WHEN ${overdue()} THEN 1 ELSE 0 END), 0) AS overdueCount,
+                    COALESCE(SUM(CASE WHEN ${dueIn7()} THEN 1 ELSE 0 END), 0) AS due7Count,
+                    COALESCE(SUM(CASE WHEN ${dueIn7()} THEN ${bal} ELSE 0 END), 0) AS due7Minor,
+                    COALESCE(SUM(CASE WHEN ${days()} <= 0 THEN ${bal} ELSE 0 END), 0) AS agingCurrent,
+                    COALESCE(SUM(CASE WHEN ${days()} BETWEEN 1 AND 30 THEN ${bal} ELSE 0 END), 0) AS aging1_30,
+                    COALESCE(SUM(CASE WHEN ${days()} BETWEEN 31 AND 60 THEN ${bal} ELSE 0 END), 0) AS aging31_60,
+                    COALESCE(SUM(CASE WHEN ${days()} BETWEEN 61 AND 90 THEN ${bal} ELSE 0 END), 0) AS aging61_90,
+                    COALESCE(SUM(CASE WHEN ${days()} > 90 THEN ${bal} ELSE 0 END), 0) AS aging90plus
+             ${invoiceFrom} ${invoiceWhere()}`;
+        const [t]: any[] = await this.db.query(totalsSql, params);
+
+        const topParams: any[] = [];
+        const topOverdue = () => { topParams.push(nowSql); return `(i.status = 'overdue' OR ${this.dueWithGraceSql('i.dueAt', 'a.graceDays')} < ?)`; };
+        const topWhere = () => { if (channelId) topParams.push(Number(channelId)); return `WHERE i.status IN ('open', 'part_paid', 'overdue') AND ${bal} > 0${channelId ? ' AND i.channelId = ?' : ''}`; };
+        const topRows: any[] = await this.db.query(
+            `SELECT i.accountId, a.accountRef, a.companyName, a.creditLimitMinor, a.status AS accountStatus, a.currencyCode,
+                    c.\`firstName\`, c.\`lastName\`, c.\`emailAddress\`,
+                    SUM(${bal}) AS exposureMinor,
+                    SUM(CASE WHEN ${topOverdue()} THEN ${bal} ELSE 0 END) AS overdueMinor
+             ${invoiceFrom} LEFT JOIN customer c ON c.id = a.customerId
+             ${topWhere()}
+             GROUP BY i.accountId, a.accountRef, a.companyName, a.creditLimitMinor, a.status, a.currencyCode, c.\`firstName\`, c.\`lastName\`, c.\`emailAddress\`
+             ORDER BY exposureMinor DESC, i.accountId ASC
+             LIMIT 10`,
+            topParams,
         );
-        const invoices: Array<InvoiceLike & { accountId: number; graceDays: number }> = (invRows ?? []).map(r => ({
-            accountId: Number(r.accountId), amountMinor: money(r.amountMinor), paidMinor: money(r.paidMinor), lateFeeMinor: money(r.lateFeeMinor),
-            status: String(r.status), dueAt: r.dueAt, graceDays: Number(r.graceDays || 0),
+        const topExposures = (topRows ?? []).map(r => ({
+            accountId: Number(r.accountId), accountRef: r.accountRef ?? null, companyName: r.companyName ?? null,
+            customerName: customerName(r.firstName, r.lastName, r.emailAddress || ''), customerEmail: r.emailAddress ?? null,
+            exposureMinor: money(r.exposureMinor), overdueMinor: money(r.overdueMinor), creditLimitMinor: money(r.creditLimitMinor),
+            status: String(r.accountStatus) as AccountStatus,
         }));
-        let totalExposureMinor = 0, totalOverdueMinor = 0, openInvoiceCount = 0, overdueInvoiceCount = 0;
-        const due7 = { count: 0, amountMinor: 0 };
-        const perAccount = new Map<number, { exposureMinor: number; overdueMinor: number; row: any }>();
-        invoices.forEach((inv, idx) => {
-            const balance = invoiceBalance(inv);
-            if (balance <= 0) return;
-            openInvoiceCount++;
-            totalExposureMinor += balance;
-            const overdue = isInvoiceOverdue(inv, inv.graceDays, now);
-            if (overdue) { overdueInvoiceCount++; totalOverdueMinor += balance; }
-            const s = summariseInvoices([inv], inv.graceDays, now);
-            due7.count += s.dueIn7Count; due7.amountMinor += s.dueIn7Minor;
-            const agg = perAccount.get(inv.accountId) || { exposureMinor: 0, overdueMinor: 0, row: invRows[idx] };
-            agg.exposureMinor += balance;
-            if (overdue) agg.overdueMinor += balance;
-            perAccount.set(inv.accountId, agg);
-        });
-        const topExposures = Array.from(perAccount.entries())
-            .sort((x, y) => y[1].exposureMinor - x[1].exposureMinor)
-            .slice(0, 10)
-            .map(([accountId, agg]) => ({
-                accountId, accountRef: agg.row.accountRef ?? null, companyName: agg.row.companyName ?? null,
-                customerName: customerName(agg.row.firstName, agg.row.lastName, agg.row.emailAddress || ''), customerEmail: agg.row.emailAddress ?? null,
-                exposureMinor: agg.exposureMinor, overdueMinor: agg.overdueMinor, creditLimitMinor: money(agg.row.creditLimitMinor),
-                status: String(agg.row.accountStatus) as AccountStatus,
-            }));
 
         const [creditRow] = await this.db.query(
             `SELECT SUM(s.unallocatedMinor) AS credit FROM ${T.settlement} s JOIN ${T.account} a ON a.id = s.accountId
@@ -1116,32 +1149,53 @@ export class AccountsService implements OnModuleInit {
         );
         const [reviewRow] = await this.db.query(
             `SELECT COUNT(*) AS n FROM ${T.account} a WHERE a.reviewAt IS NOT NULL AND a.reviewAt <= ? AND a.status <> 'closed' ${channelId ? 'AND a.channelId = ?' : ''}`,
-            [toSqlDateTime(now), ...chParams],
+            [nowSql, ...chParams],
         ).catch(() => [{ n: 0 }]);
         const [invRow] = await this.db.query(
             `SELECT COUNT(*) AS n FROM ${T.invitation} WHERE status = 'pending' AND expiresAt > ? ${channelId ? 'AND channelId = ?' : ''}`,
-            [toSqlDateTime(now), ...chParams],
+            [nowSql, ...chParams],
+        ).catch(() => [{ n: 0 }]);
+        const [planRow] = await this.db.query(
+            `SELECT COUNT(*) AS n FROM ${T.plan} WHERE status = 'active' ${channelId ? 'AND channelId = ?' : ''}`, chParams,
         ).catch(() => [{ n: 0 }]);
         let currencyCode = 'GBP';
         if (channelId) {
             try { currencyCode = (await this.configService.getConfig(Number(channelId))).currencyCode; } catch { /* default */ }
-        } else if (invRows?.length) {
-            currencyCode = String(invRows[0].currencyCode || 'GBP');
+        } else if (topRows?.length) {
+            currencyCode = String(topRows[0].currencyCode || 'GBP');
         }
         return {
             channelId: channelId ? Number(channelId) : null,
             accountsByStatus, totalAccounts,
-            totalExposureMinor, totalOverdueMinor,
+            totalExposureMinor: money(t?.exposure), totalOverdueMinor: money(t?.overdueMinor),
             creditBalanceHeldMinor: money(creditRow?.credit),
-            dueIn7Days: due7,
-            openInvoiceCount, overdueInvoiceCount,
+            dueIn7Days: { count: Number(t?.due7Count || 0), amountMinor: money(t?.due7Minor) },
+            openInvoiceCount: Number(t?.openCount || 0), overdueInvoiceCount: Number(t?.overdueCount || 0),
             pendingApplications: Number(pendingRow?.n || 0),
             reviewsDue: Number(reviewRow?.n || 0),
             pendingInvitations: Number(invRow?.n || 0),
-            aging: agingBuckets(invoices, now),
+            activePlans: Number(planRow?.n || 0),
+            aging: {
+                current: money(t?.agingCurrent), d1_30: money(t?.aging1_30), d31_60: money(t?.aging31_60),
+                d61_90: money(t?.aging61_90), d90plus: money(t?.aging90plus),
+            },
             topExposures,
             currencyCode,
         };
+    }
+
+    /** `dueAt + graceDays days` for the dialect (the adapter's DATE_ADD rewrite only takes literal intervals). */
+    private dueWithGraceSql(dueCol: string, graceCol: string): string {
+        return this.db.dialect === 'postgres'
+            ? `(${dueCol} + make_interval(days => ${graceCol}))`
+            : `DATE_ADD(${dueCol}, INTERVAL ${graceCol} DAY)`;
+    }
+
+    /** Whole UTC days between `dueCol` and the `?` that follows (negative before the due date) — `daysBetween` in SQL. */
+    private daysPastDueSql(dueCol: string): string {
+        return this.db.dialect === 'postgres'
+            ? `FLOOR(EXTRACT(EPOCH FROM (CAST(? AS TIMESTAMP) - ${dueCol})) / 86400)`
+            : `FLOOR(TIMESTAMPDIFF(SECOND, ${dueCol}, ?) / 86400)`;
     }
 
     // ── Members (multi-user accounts) ───────────────────────────────────
@@ -1201,7 +1255,7 @@ export class AccountsService implements OnModuleInit {
     private async customerInChannel(customerId: number, channelId: number): Promise<boolean> {
         try {
             const rows = await this.db.query(
-                `SELECT 1 AS ok FROM customer_channels_channel WHERE customerId = ? AND channelId = ? LIMIT 1`, [Number(customerId), Number(channelId)],
+                `SELECT 1 AS ok FROM customer_channels_channel WHERE \`customerId\` = ? AND \`channelId\` = ? LIMIT 1`, [Number(customerId), Number(channelId)],
             );
             return !!rows?.length;
         } catch (e: any) {
@@ -1529,9 +1583,9 @@ export class AccountsService implements OnModuleInit {
         const safe = Math.max(1, Math.min(50, Math.floor(Number(limit) || 20)));
         const byId = /^\d+$/.test(term) ? ' OR c.id = ?' : '';
         const rows: any[] = await this.db.query(
-            `SELECT c.id, c.firstName, c.lastName, c.emailAddress, a.id AS accountId, a.status AS accountStatus
+            `SELECT c.id, c.\`firstName\`, c.\`lastName\`, c.\`emailAddress\`, a.id AS accountId, a.status AS accountStatus
              FROM customer c LEFT JOIN ${T.account} a ON a.customerId = c.id AND a.channelId = ?
-             WHERE c.deletedAt IS NULL AND (LOWER(c.emailAddress) LIKE ? OR LOWER(CONCAT(COALESCE(c.firstName, ''), ' ', COALESCE(c.lastName, ''))) LIKE ?${byId})
+             WHERE c.\`deletedAt\` IS NULL AND (LOWER(c.\`emailAddress\`) LIKE ? OR LOWER(CONCAT(COALESCE(c.\`firstName\`, ''), ' ', COALESCE(c.\`lastName\`, ''))) LIKE ?${byId})
              ORDER BY c.id DESC LIMIT ${safe}`,
             byId ? [Number(channelId), like, like, Number(term)] : [Number(channelId), like, like],
         );

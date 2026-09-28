@@ -4,6 +4,7 @@ import { AdministratorService, Ctx, Permission, RequestContext } from '@vendure/
 
 import { AccountStatus, ApplicationStatus, InvitationStatus } from '../schema';
 import { hasPremium } from '../runtime';
+import { LoyaltyService } from '../loyalty/loyalty.service';
 import { AccountsService } from './accounts.service';
 import { ConfigService } from './config.service';
 import { BusinessCreditError } from './types';
@@ -68,6 +69,7 @@ export class AccountsController {
         private accounts: AccountsService,
         private config: ConfigService,
         private administratorService: AdministratorService,
+        private loyalty: LoyaltyService,
     ) {}
 
     private async actor(ctx: RequestContext): Promise<string> {
@@ -93,7 +95,18 @@ export class AccountsController {
     @Get('dashboard')
     async dashboard(@Ctx() ctx: RequestContext, @Res() res: Response, @Query('channelId') channelId?: string) {
         if (denyUnlessAdmin(ctx, res, false)) return;
-        await respond(res, () => this.accounts.dashboard(this.channelFrom(ctx, channelId)));
+        // One round trip for the admin Overview: the credit figures plus the
+        // loyalty programme's stats for the channel (never fatal).
+        await respond(res, async () => {
+            const scoped = this.channelFrom(ctx, channelId);
+            const dash = await this.accounts.dashboard(scoped);
+            const loyaltyChannel = scoped ?? Number(ctx.channelId);
+            let loyalty: Record<string, unknown> | null = null;
+            if (Number.isFinite(loyaltyChannel) && loyaltyChannel > 0) {
+                try { loyalty = (await this.loyalty.stats(loyaltyChannel)) as unknown as Record<string, unknown>; } catch { loyalty = null; }
+            }
+            return { ...dash, loyalty };
+        });
     }
 
     @Get('config')

@@ -185,15 +185,20 @@ export function expiresAtFor(now: Date, expiryMonths: number | null | undefined)
  * to consume the oldest points first, so the expirable amount is what is
  * left of the expired earnings after all deductions so far:
  *
- *   expirable = max(0, min(balance, expiredEarnPoints − consumedPoints))
+ *   expirable = max(0, min(balance, expiredEarnPoints − (consumedPoints − releasedRedeemPoints)))
  *
  * where `expiredEarnPoints` is the sum of positive credits whose `expiresAt`
- * has passed and `consumedPoints` is the sum of the magnitudes of every
- * negative row (redeem, expire, reversal, negative adjust) ever written.
+ * has passed, `consumedPoints` is the sum of the magnitudes of every
+ * negative row (redeem, expire, reversal, negative adjust) ever written and
+ * `releasedRedeemPoints` the magnitudes of the redeem rows that were later
+ * given back (`kind = 'redeem' AND status = 'released'`). A released redeem
+ * never consumed anything — its `release` row put the points back — so it
+ * must not shelter the expired earnings it briefly held.
  */
-export function expirablePoints(input: { balancePoints: number; expiredEarnPoints: number; consumedPoints: number }): number {
+export function expirablePoints(input: { balancePoints: number; expiredEarnPoints: number; consumedPoints: number; releasedRedeemPoints?: number }): number {
     const balance = Math.max(0, Math.trunc(finite(input.balancePoints, 0)));
     const expired = Math.max(0, Math.trunc(finite(input.expiredEarnPoints, 0)));
-    const consumed = Math.max(0, Math.trunc(finite(input.consumedPoints, 0)));
+    const released = Math.max(0, Math.trunc(finite(input.releasedRedeemPoints, 0)));
+    const consumed = Math.max(0, Math.max(0, Math.trunc(finite(input.consumedPoints, 0))) - released);
     return Math.max(0, Math.min(balance, expired - consumed));
 }

@@ -328,12 +328,16 @@ export interface Dashboard {
     reviewsDue: number;
     /** Invitations still open (pending, unexpired). */
     pendingInvitations: number;
+    /** Payment plans in `active` status. */
+    activePlans: number;
     aging: AgingBuckets;
     topExposures: Array<{
         accountId: number; accountRef: string | null; companyName: string | null; customerName: string;
         customerEmail: string | null; exposureMinor: number; overdueMinor: number; creditLimitMinor: number; status: AccountStatus;
     }>;
     currencyCode: string;
+    /** Loyalty programme figures for the channel (added by the controller; `null` when they could not be read). */
+    loyalty?: Record<string, unknown> | null;
 }
 
 export interface CustomerSearchRow {

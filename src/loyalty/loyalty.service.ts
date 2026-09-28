@@ -258,7 +258,7 @@ export class LoyaltyService implements OnModuleInit {
         if (cached) return cached;
         let code = 'GBP';
         try {
-            const rows = await this.db.query(`SELECT defaultCurrencyCode FROM channel WHERE id = ?`, [channelId]);
+            const rows = await this.db.query(`SELECT \`defaultCurrencyCode\` FROM channel WHERE id = ?`, [channelId]);
             if (rows?.[0]?.defaultCurrencyCode) code = String(rows[0].defaultCurrencyCode).toUpperCase().slice(0, 8);
         } catch { /* default */ }
         this.currencyCache.set(channelId, code);
@@ -273,7 +273,7 @@ export class LoyaltyService implements OnModuleInit {
 
     async findAccount(channelId: number, customerId: number): Promise<LoyaltyAccountRow | null> {
         const [r] = await this.db.query(
-            `SELECT a.*, c.firstName, c.lastName, c.emailAddress FROM ${T.loyaltyAccount} a LEFT JOIN customer c ON c.id = a.customerId
+            `SELECT a.*, c.\`firstName\`, c.\`lastName\`, c.\`emailAddress\` FROM ${T.loyaltyAccount} a LEFT JOIN customer c ON c.id = a.customerId
              WHERE a.channelId = ? AND a.customerId = ?`, [Number(channelId), Number(customerId)],
         );
         return r ? mapLoyaltyAccountRow(r) : null;
@@ -343,7 +343,7 @@ export class LoyaltyService implements OnModuleInit {
     async recomputeTier(channelId: number, accountId: number, cfg?: LoyaltyConfig): Promise<{ changed: boolean; tier: string | null }> {
         const config = cfg || await this.getConfig(channelId);
         const [r] = await this.db.query(
-            `SELECT a.*, c.firstName, c.lastName, c.emailAddress FROM ${T.loyaltyAccount} a LEFT JOIN customer c ON c.id = a.customerId WHERE a.id = ?`,
+            `SELECT a.*, c.\`firstName\`, c.\`lastName\`, c.\`emailAddress\` FROM ${T.loyaltyAccount} a LEFT JOIN customer c ON c.id = a.customerId WHERE a.id = ?`,
             [accountId],
         );
         if (!r) return { changed: false, tier: null };
@@ -411,7 +411,7 @@ export class LoyaltyService implements OnModuleInit {
         const at = toIso(next?.at);
         if (!at) return null;
         const sums = await this.expirySums(accountId, new Date(at));
-        const points = expirablePoints({ balancePoints: balance, expiredEarnPoints: sums.expiredEarn, consumedPoints: sums.consumed });
+        const points = expirablePoints({ balancePoints: balance, expiredEarnPoints: sums.expiredEarn, consumedPoints: sums.consumed, releasedRedeemPoints: sums.releasedRedeem });
         return points > 0 ? { points, at } : null;
     }
 
@@ -477,7 +477,7 @@ export class LoyaltyService implements OnModuleInit {
         if (filters.tier) { where.push('a.tier = ?'); params.push(String(filters.tier).slice(0, 64)); }
         const search = (filters.search || '').trim().toLowerCase();
         if (search) {
-            where.push(`(LOWER(c.emailAddress) LIKE ? OR LOWER(c.firstName) LIKE ? OR LOWER(c.lastName) LIKE ? OR LOWER(CONCAT(c.firstName, ' ', c.lastName)) LIKE ?)`);
+            where.push(`(LOWER(c.\`emailAddress\`) LIKE ? OR LOWER(c.\`firstName\`) LIKE ? OR LOWER(c.\`lastName\`) LIKE ? OR LOWER(CONCAT(c.\`firstName\`, ' ', c.\`lastName\`)) LIKE ?)`);
             const like = `%${search}%`;
             params.push(like, like, like, like);
         }
@@ -485,7 +485,7 @@ export class LoyaltyService implements OnModuleInit {
         const from = `FROM ${T.loyaltyAccount} a LEFT JOIN customer c ON c.id = a.customerId${w}`;
         const [cnt] = await this.db.query(`SELECT COUNT(*) AS n ${from}`, params);
         const rows: any[] = await this.db.query(
-            `SELECT a.*, c.firstName, c.lastName, c.emailAddress ${from} ORDER BY a.lifetimePoints DESC, a.id ASC LIMIT ${pageSize} OFFSET ${offset}`, params,
+            `SELECT a.*, c.\`firstName\`, c.\`lastName\`, c.\`emailAddress\` ${from} ORDER BY a.lifetimePoints DESC, a.id ASC LIMIT ${pageSize} OFFSET ${offset}`, params,
         );
         const valueByChannel = new Map<number, number>();
         const items: LoyaltyAccountRow[] = [];
@@ -839,7 +839,9 @@ export class LoyaltyService implements OnModuleInit {
     /**
      * Monthly: for every account with a balance, expire what is left of the
      * earnings whose `expiresAt` has passed (see `expirablePoints` for the
-     * oldest-first rule) as one `expire` row.
+     * oldest-first rule) as one `expire` row. The sums come from one
+     * aggregate query per batch of 500 accounts — only accounts with
+     * something to expire are returned — instead of one query per account.
      */
     async expirePoints(now: Date = new Date()): Promise<LoyaltyExpiryReport> {
         const report: LoyaltyExpiryReport = { premium: hasPremium(), accounts: 0, expired: 0, pointsExpired: 0, errors: 0 };
@@ -847,39 +849,78 @@ export class LoyaltyService implements OnModuleInit {
             noteLocked('loyalty');
             return report;
         }
-        const rows: any[] = await this.db.query(`SELECT * FROM ${T.loyaltyAccount} WHERE balancePoints > 0 ORDER BY id ASC`);
-        for (const r of rows || []) {
-            const account = mapLoyaltyAccountRow(r);
-            report.accounts++;
-            try {
-                const sums = await this.expirySums(account.id, now);
-                const points = expirablePoints({ balancePoints: account.balancePoints, expiredEarnPoints: sums.expiredEarn, consumedPoints: sums.consumed });
-                if (points <= 0) continue;
-                await this.insertTx({
-                    loyaltyAccountId: account.id, channelId: account.channelId, customerId: account.customerId, kind: 'expire', points: -points,
-                    note: `Points expired ${now.toISOString().slice(0, 10)}`, actorName: 'system',
-                });
-                await this.applyDelta(account.id, -points, 0);
-                report.expired++;
-                report.pointsExpired += points;
-            } catch (e: any) {
-                report.errors++;
-                Logger.error(`loyalty expiry failed for account ${account.id}: ${e?.message || e}`, loggerCtx);
+        const [checked] = await this.db.query(`SELECT COUNT(*) AS n FROM ${T.loyaltyAccount} WHERE balancePoints > 0`);
+        report.accounts = num(checked?.n);
+        const asOf = toSqlDateTime(now);
+        let lastId = 0;
+        for (;;) {
+            const rows: any[] = await this.expiryCandidates(asOf, lastId, 500);
+            if (!rows.length) break;
+            for (const r of rows) {
+                const accountId = num(r.accountId);
+                lastId = Math.max(lastId, accountId);
+                try {
+                    const points = expirablePoints({
+                        balancePoints: num(r.balancePoints), expiredEarnPoints: num(r.expiredEarn),
+                        consumedPoints: num(r.consumed), releasedRedeemPoints: num(r.releasedRedeem),
+                    });
+                    if (points <= 0) continue;
+                    await this.insertTx({
+                        loyaltyAccountId: accountId, channelId: num(r.channelId), customerId: num(r.customerId), kind: 'expire', points: -points,
+                        note: `Points expired ${now.toISOString().slice(0, 10)}`, actorName: 'system',
+                    });
+                    await this.applyDelta(accountId, -points, 0);
+                    report.expired++;
+                    report.pointsExpired += points;
+                } catch (e: any) {
+                    report.errors++;
+                    Logger.error(`loyalty expiry failed for account ${accountId}: ${e?.message || e}`, loggerCtx);
+                }
             }
+            if (rows.length < 500) break;
         }
         Logger.info(`Loyalty expiry: ${report.accounts} account(s) checked, ${report.pointsExpired} point(s) expired on ${report.expired}, ${report.errors} error(s)`, loggerCtx);
         return report;
     }
 
-    /** Sums behind the expiry formula: expired credits up to `asOf`, and every deduction ever. */
-    private async expirySums(accountId: number, asOf: Date): Promise<{ expiredEarn: number; consumed: number }> {
+    /**
+     * Accounts (id > `afterId`, ascending, at most `limit`) holding a balance
+     * whose expired credits exceed their real consumption — i.e. the ones
+     * `expirablePoints` will be positive for. `consumed` is every negative
+     * row; `releasedRedeem` the redeem rows later released, which the caller
+     * subtracts (a released redeem was given back by its `release` row).
+     */
+    private async expiryCandidates(asOf: string, afterId: number, limit: number): Promise<any[]> {
+        const expiredEarn = `SUM(CASE WHEN t.points > 0 AND t.expiresAt IS NOT NULL AND t.expiresAt <= ? THEN t.points ELSE 0 END)`;
+        const consumed = `SUM(CASE WHEN t.points < 0 THEN -t.points ELSE 0 END)`;
+        const releasedRedeem = `SUM(CASE WHEN t.points < 0 AND t.kind = 'redeem' AND t.status = 'released' THEN -t.points ELSE 0 END)`;
+        const rows: any[] = await this.db.query(
+            `SELECT a.id AS accountId, a.channelId, a.customerId, a.balancePoints,
+                    COALESCE(${expiredEarn}, 0) AS expiredEarn,
+                    COALESCE(${consumed}, 0) AS consumed,
+                    COALESCE(${releasedRedeem}, 0) AS releasedRedeem
+             FROM ${T.loyaltyAccount} a
+             JOIN ${T.loyaltyTx} t ON t.loyaltyAccountId = a.id
+             WHERE a.balancePoints > 0 AND a.id > ?
+             GROUP BY a.id, a.channelId, a.customerId, a.balancePoints
+             HAVING ${expiredEarn} > ${consumed} - ${releasedRedeem}
+             ORDER BY a.id ASC
+             LIMIT ${Math.max(1, Math.trunc(limit))}`,
+            [asOf, afterId, asOf],
+        );
+        return rows ?? [];
+    }
+
+    /** Sums behind the expiry formula for one account (the storefront's "expiring soon" hint): expired credits up to `asOf`, every deduction, and the redeems later released. */
+    private async expirySums(accountId: number, asOf: Date): Promise<{ expiredEarn: number; consumed: number; releasedRedeem: number }> {
         const [s] = await this.db.query(
             `SELECT
                 COALESCE(SUM(CASE WHEN points > 0 AND expiresAt IS NOT NULL AND expiresAt <= ? THEN points ELSE 0 END), 0) AS expiredEarn,
-                COALESCE(SUM(CASE WHEN points < 0 THEN -points ELSE 0 END), 0) AS consumed
+                COALESCE(SUM(CASE WHEN points < 0 THEN -points ELSE 0 END), 0) AS consumed,
+                COALESCE(SUM(CASE WHEN points < 0 AND kind = 'redeem' AND status = 'released' THEN -points ELSE 0 END), 0) AS releasedRedeem
              FROM ${T.loyaltyTx} WHERE loyaltyAccountId = ?`, [toSqlDateTime(asOf), accountId],
         );
-        return { expiredEarn: num(s?.expiredEarn), consumed: num(s?.consumed) };
+        return { expiredEarn: num(s?.expiredEarn), consumed: num(s?.consumed), releasedRedeem: num(s?.releasedRedeem) };
     }
 
     /** An admin-API RequestContext bound to the channel (the crons have no request). */

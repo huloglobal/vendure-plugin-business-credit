@@ -165,4 +165,16 @@ describe('expiry', () => {
         expect(expirablePoints({ balancePoints: 50, expiredEarnPoints: 1000, consumedPoints: 0 })).toBe(50);
         expect(expirablePoints({ balancePoints: 0, expiredEarnPoints: 1000, consumedPoints: 0 })).toBe(0);
     });
+
+    it('a redeem that was later released does not count as consumption', () => {
+        // 1000 earned (now expired); 400 redeemed at checkout, then the order was abandoned and the
+        // 400 released: the ledger holds -400 (redeem, released) and +400 (release); balance is 1000.
+        expect(expirablePoints({ balancePoints: 1000, expiredEarnPoints: 1000, consumedPoints: 400, releasedRedeemPoints: 400 })).toBe(1000);
+        // Same, but a real (final) 300 redeem also happened: only the 300 shelters points.
+        expect(expirablePoints({ balancePoints: 700, expiredEarnPoints: 1000, consumedPoints: 700, releasedRedeemPoints: 400 })).toBe(700);
+        // Released points never exceed what was consumed (defensive).
+        expect(expirablePoints({ balancePoints: 1000, expiredEarnPoints: 1000, consumedPoints: 100, releasedRedeemPoints: 400 })).toBe(1000);
+        // Omitted → behaves as before.
+        expect(expirablePoints({ balancePoints: 600, expiredEarnPoints: 1000, consumedPoints: 400 })).toBe(600);
+    });
 });
