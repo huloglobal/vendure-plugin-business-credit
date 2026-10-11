@@ -112,6 +112,9 @@ export class BusinessCreditPlugin {
     }
 
     private static licenceHost = '';
+    /** The key now in force (env/init key, admin activation or purchase-claim
+     *  install) — what the heartbeat reports the jti of; null = unlicensed. */
+    private static activeLicenceKey: string | null = null;
 
     static activateRuntimeLicence(key: string): LicenceStatus {
         const status = verifyLicence({
@@ -120,6 +123,7 @@ export class BusinessCreditPlugin {
         });
         if (status.valid) {
             BusinessCreditPlugin.licenceStatus = status;
+            BusinessCreditPlugin.activeLicenceKey = key;
             BusinessCreditPlugin.evalClientInternal?.stop();
         }
         return status;
@@ -130,6 +134,7 @@ export class BusinessCreditPlugin {
             valid: false,
             message: 'No licence key configured. The plugin will run in the free tier.',
         } as LicenceStatus;
+        BusinessCreditPlugin.activeLicenceKey = null;
         BusinessCreditPlugin.startEvaluation();
         BusinessCreditPlugin.evalClientInternal?.start();
     }
@@ -192,6 +197,7 @@ export class BusinessCreditPlugin {
             revokedIds: BusinessCreditPlugin.revocation.getRevokedIds(),
         });
         BusinessCreditPlugin.licenceStatus = status;
+        BusinessCreditPlugin.activeLicenceKey = status.valid ? options.licenceKey || null : null;
         if (!status.valid) {
             BusinessCreditPlugin.startEvaluation();
             // eslint-disable-next-line no-console
@@ -206,6 +212,9 @@ export class BusinessCreditPlugin {
                 packageName: PKG_NAME,
                 packageVersion: PKG_VERSION,
                 licenceKey: options.licenceKey,
+                // Follows admin activation / purchase-claim installs / deactivation,
+                // so licensed installs keep reporting their jti (and usage stats).
+                licenceKeyProvider: () => BusinessCreditPlugin.activeLicenceKey,
                 publicKeyFingerprint: fingerprintPublicKey(HULO_PUBLIC_KEY),
             });
             BusinessCreditPlugin.heartbeat.start();

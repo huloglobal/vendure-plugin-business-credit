@@ -22,7 +22,8 @@ from the licence SDK holds the report settings.
 
 ### Changed
 - Every 402 `licence_required` body now carries `buyUrl`; the admin UI maps any 402 (and `licence-required` / `premium-feature` bodies) to "<what you tried> needs a licence — start the free trial or activate a key at the top of this page."
-- Licence SDK `^0.15.0` (`PluginPrefs`, `WeeklyDigest`, `licenceLifecycleNotice`, `Heartbeat.setStatsProvider`).
+- Licence SDK `^0.15.1` (`PluginPrefs`, `WeeklyDigest`, `licenceLifecycleNotice`, `Heartbeat.setStatsProvider`, `licenceKeyProvider`).
+- The heartbeat reports the jti of the key now in force — a key activated from the admin card or installed by the purchase claim no longer leaves it saying `unlicensed` (which made the licence server drop the usage figures for those installs); deactivation sets it back.
 
 ## [0.3.3] - 2026-09-28
 
