@@ -1,6 +1,6 @@
 {
   "name": "@huloglobal/vendure-plugin-business-credit",
-  "version": "0.3.3",
+  "version": "0.4.0",
   "description": "Trade credit accounts for Vendure B2B: credit applications and approvals, per-customer credit limits with temporary increases and a full audit trail, a Pay-on-Account payment method with an eligibility checker, invoices with net terms, settlements by bank transfer, card (Stripe pay links), direct debit, cheque, credit note or write-off with automatic allocation, prepaid funds (deposits and card top-ups that settle new invoices automatically), multi-user company accounts with buyer / viewer members, credit invitations, auto-approval rules, periodic credit reviews, payment plans, a reward-points programme, statements with aging, reminders and dunning, late fees, auto-suspend on overdue, and an admin dashboard.",
   "license": "AGPL-3.0-or-later",
   "author": "Wayne Garrison <wayne@garrison.me.uk>",
@@ -29,7 +29,7 @@
     "test:watch": "vitest"
   },
   "dependencies": {
-    "@huloglobal/vendure-licence-sdk": "^0.14.1"
+    "@huloglobal/vendure-licence-sdk": "^0.15.0"
   },
   "peerDependencies": {
     "@nestjs/common": ">=10.0.0",

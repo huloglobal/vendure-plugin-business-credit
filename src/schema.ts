@@ -24,6 +24,8 @@ export const T = {
     loyaltyConfig: 'business_credit_loyalty_config',
     loyaltyAccount: 'business_credit_loyalty_account',
     loyaltyTx: 'business_credit_loyalty_tx',
+    /** One row per daily-run pass (0.4.0) — what the weekly report and the "Reminders sent (30d)" tile count. */
+    dunningRun: 'bc_dunning_run',
 } as const;
 
 export const INVITATION_STATUSES = ['pending', 'accepted', 'expired', 'revoked'] as const;
@@ -359,6 +361,20 @@ export async function ensureBusinessCreditSchema(db: DbAdapter): Promise<void> {
             INDEX idx_bclt_account_created (loyaltyAccountId, createdAt),
             INDEX idx_bclt_order (orderId),
             INDEX idx_bclt_kind_status (kind, status)
+        )
+    `);
+    await db.query(`
+        CREATE TABLE IF NOT EXISTS ${T.dunningRun} (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            day DATE NOT NULL,
+            ranAt DATETIME(3) NOT NULL,
+            remindersSent INT NOT NULL DEFAULT 0,
+            feesApplied INT NOT NULL DEFAULT 0,
+            suspended INT NOT NULL DEFAULT 0,
+            statementsSent INT NOT NULL DEFAULT 0,
+            markedOverdue INT NOT NULL DEFAULT 0,
+            errors INT NOT NULL DEFAULT 0,
+            INDEX idx_bcdr_ran (ranAt)
         )
     `);
     // Additive columns (0.3.0)

@@ -1,4 +1,5 @@
 import { LoyaltyTxKind } from '../schema';
+import { BUY_URL } from '../runtime';
 
 /** Thrown by `LoyaltyService`; controllers map it with `sendLoyaltyError`. */
 export class LoyaltyError extends Error {
@@ -7,7 +8,10 @@ export class LoyaltyError extends Error {
         this.name = 'LoyaltyError';
     }
     toJSON(): Record<string, unknown> {
-        return { error: this.code, message: this.message, ...(this.extra || {}) };
+        const body: Record<string, unknown> = { error: this.code, message: this.message, ...(this.extra || {}) };
+        // A locked feature always says where the licence is bought.
+        if (this.status === 402 || this.code === 'licence_required') body.buyUrl = BUY_URL;
+        return body;
     }
 }
 

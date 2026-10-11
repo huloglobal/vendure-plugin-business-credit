@@ -794,6 +794,12 @@ accepts `all` on listings.
 | GET | `meta` · `settings` | version, update status, licence tier; effective options with secrets redacted |
 | POST | `licence/activate` · `licence/deactivate` · `licence/purchase-link` · `licence/portal-link`, GET `licence/claim-status` | licence lifecycle used by the admin card |
 | POST | `update/run` | `{ version? }` — one-click self-update of the plugin package |
+| GET | `setup` | `{ items: [{ key, label, done, hint, tab?, url? }], complete }` — the Overview set-up checklist |
+| GET | `widget` | `{ tier, notice, stats: [{ label, value }], route }` — the dashboard widget's last-7-days figures |
+| GET / POST | `digest/settings` | weekly report settings `{ enabled, recipient, defaultRecipient, lastSentAt, nextDueAt }`; POST `{ enabled?, recipient? }` (400 on an invalid address) |
+| POST | `digest/send-test` | `{ to? }` → `{ sent, to, reason?, subject }` — this week's report now, to `to` or the configured recipient |
+| GET | `digest/preview` | `text/html` of this week's report |
+| POST | `eval/remind-me` | `{ email }` — reminder before the evaluation ends; the address also becomes the weekly report's last-resort recipient |
 
 ### Storefront — `/business-credit/my`
 
@@ -1044,6 +1050,8 @@ statement page if you would rather embed it than build one.
 | `business_credit_loyalty_config` | One row per channel: programme name, earn and redeem rates, minimum, cap, expiry, signup bonus, tiers. |
 | `business_credit_loyalty_account` | One per customer per channel: `balancePoints`, `lifetimePoints`, `tier`. |
 | `business_credit_loyalty_tx` | The points ledger (`earn`, `bonus`, `redeem`, `release`, `reversal`, `expire`, `adjust`; signed `points`, order and surcharge references, `status`, `expiresAt`). |
+| `bc_dunning_run` | One row per daily pass: `day`, `ranAt`, `remindersSent`, `feesApplied`, `suspended`, `statementsSent`, `markedOverdue`, `errors` — what the "Reminders sent (30d)" tile and the weekly report count. |
+| `hulo_plugin_prefs` | Shared by every HULO plugin (licence SDK): the weekly report's `digest.*` settings and the evaluation reminder address, keyed by plugin id. |
 
 Vendure's own tables are only read (`customer`, `channel`, `payment_method`,
 `order` for the auto-approval facts). Dates are `DATETIME(3)` in UTC; money
@@ -1051,6 +1059,51 @@ is `BIGINT` minor units. New columns on existing tables (`reviewAt`,
 `reviewNote` on the account; the auto-approval, review, invitation and
 switch fields on the config) are added on boot with `ALTER TABLE … ADD
 COLUMN` when missing.
+
+## Weekly report, setup checklist and dashboard widget
+
+**Weekly report.** Every Monday at 08:00 (server local time) the worker
+emails a short report of what Business Credit did last week against the
+week before: credit applications received, accounts approved, invoices
+issued and their value, money collected, payment reminders sent, money
+recovered on invoices that were already overdue, and reward points issued.
+It ends with the next set-up steps and, on the free tier or during the
+evaluation, what a licence switches on. Nothing is sent when the week was
+quiet and the set-up is complete except the quiet-week note.
+
+The recipient is, in order, the channel's notification email (*Settings →
+Channel configuration → Emails*), the licence holder's address, then the
+address left in the trial banner's "Email me before it ends" box. Change
+it, turn the report off, send yourself a test or open a preview from
+*Settings → Weekly report*. The report goes out through the same SMTP as
+every other email of the plugin (the `smtp` option or the `SMTP_SERVER` /
+`SMTP_PORT` / `SMTP_USER` / `SMTP_PASSWORD` / `SMTP_FROM` environment);
+without SMTP it is simply not sent. Sending is once per install (the
+`digest.lastSentAt` preference is claimed atomically, so several workers
+never send twice), on the worker only, and respects `crons.enabled`.
+
+**Set-up checklist.** The Overview opens with a checklist of real checks:
+a Pay-on-Account payment method is enabled, credit terms have been saved,
+the notification email is set, SMTP is configured, the Stripe webhook
+secret is configured, and a first account has been approved or invited.
+Each undone row carries a hint and a link to the right tab. *Hide* puts it
+away until a step comes undone again; it disappears by itself once
+everything is done. The same undone items are the "next steps" of the
+weekly report.
+
+**Dashboard widget.** *Dashboard → Add widget → Business Credit* adds a
+tile with collected, invoiced and reminders sent over the last seven days,
+the licence notice when a trial or key is about to end, and a link to the
+plugin page. It reads `GET /business-credit/widget` and needs
+`ReadCustomer`, like the page.
+
+**Usage figures.** The licence banner shows the top three 30-day figures
+("So far: …"), the Overview shows *Collected (30d)*, *Recovered after
+reminders (30d)* and *Reminders sent (30d)*, and the same numbers (counts
+and pence only — never a name, email or order) ride along with the daily
+evaluation ping and, after purchase, the heartbeat, so renewal and
+win-back emails can say what the plugin did. `HULO_HEARTBEAT_DISABLED=true`
+stops the heartbeat as before.
 
 ## Licence & billing
 

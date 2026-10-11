@@ -97,8 +97,18 @@ export class BusinessCreditPlugin {
     static startEvaluation(): void {
         if (!BusinessCreditPlugin.evalClientInternal) {
             BusinessCreditPlugin.evalClientInternal = new EvaluationClient({ packageName: PKG_NAME, packageVersion: PKG_VERSION });
+            if (BusinessCreditPlugin.statsProvider) BusinessCreditPlugin.evalClientInternal.setStatsProvider(BusinessCreditPlugin.statsProvider);
             BusinessCreditPlugin.evalClientInternal.start();
         }
+    }
+
+    /** Anonymous 30-day usage aggregates (numbers only) carried by the evaluation
+     *  ping and — so licensed installs keep reporting after purchase — the heartbeat. */
+    private static statsProvider: (() => Promise<Record<string, number>>) | null = null;
+    static setStatsProvider(fn: () => Promise<Record<string, number>>): void {
+        BusinessCreditPlugin.statsProvider = fn;
+        BusinessCreditPlugin.evalClientInternal?.setStatsProvider(fn);
+        BusinessCreditPlugin.heartbeat?.setStatsProvider(fn);
     }
 
     private static licenceHost = '';
@@ -124,9 +134,10 @@ export class BusinessCreditPlugin {
         BusinessCreditPlugin.evalClientInternal?.start();
     }
 
-    constructor(private connection: TransactionalConnection) {}
+    constructor(private connection: TransactionalConnection, private service: BusinessCreditService) {}
 
     async onApplicationBootstrap() {
+        BusinessCreditPlugin.setStatsProvider(() => this.service.evalStats());
         if (BusinessCreditPlugin.licenceStatus?.valid) return;
         try {
             const store = new LicenceStore((sql, params) => adapterFor(this.connection.rawConnection).query(sql, params));
@@ -152,7 +163,12 @@ export class BusinessCreditPlugin {
 
     static init(options: BusinessCreditPluginOptions): Type<BusinessCreditPlugin> {
         cachedOptions = { ...options };
-        configureBusinessCredit({ getOptions: () => cachedOptions, hasPremiumAccess: () => BusinessCreditPlugin.hasPremiumAccess() });
+        configureBusinessCredit({
+            getOptions: () => cachedOptions,
+            hasPremiumAccess: () => BusinessCreditPlugin.hasPremiumAccess(),
+            getLicenceStatus: () => BusinessCreditPlugin.licenceStatus,
+            getEvalState: () => BusinessCreditPlugin.getEvalState(),
+        });
         warnIfIncompatibleVendure({
             pluginPackageName: PKG_NAME,
             pluginPackageVersion: PKG_VERSION,

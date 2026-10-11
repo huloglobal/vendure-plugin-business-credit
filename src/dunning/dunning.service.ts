@@ -489,7 +489,23 @@ export class DunningService implements OnModuleInit {
 
         report.durationMs = Date.now() - started;
         this.lastReport = report;
+        await this.recordRun(report, now);
         return report;
+    }
+
+    /** Persist the pass so "reminders sent in the last 30 days" is a real
+     *  figure (overview tile, weekly report, usage stats). Never fatal. */
+    private async recordRun(report: DunningReport, now: Date): Promise<void> {
+        try {
+            await this.db.query(
+                `INSERT INTO ${T.dunningRun} (day, ranAt, remindersSent, feesApplied, suspended, statementsSent, markedOverdue, errors)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+                [now.toISOString().slice(0, 10), toSqlDateTime(now), report.remindersSent, report.feesApplied, report.suspended,
+                 report.statementsSent, report.markedOverdue, report.errors],
+            );
+        } catch (e: any) {
+            Logger.warn(`dunning run not recorded: ${e?.message || e}`, loggerCtx);
+        }
     }
 
     // ── Transactional emails (also reachable via BusinessCreditEvent) ───

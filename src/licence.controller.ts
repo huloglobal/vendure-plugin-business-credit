@@ -4,9 +4,20 @@ import { Response } from 'express';
 import { describeLicence, evalInstanceId, performSelfUpdate, selfUpdateEnv } from '@huloglobal/vendure-licence-sdk';
 import { BusinessCreditPlugin, getOptions } from './plugin';
 import { BusinessCreditService } from './business-credit.service';
+import { BUY_URL, premiumFeatureLabels } from './runtime';
 
 function denyUnlessAdmin(ctx: RequestContext, res: Response, write: boolean): boolean {
     const needed = write ? [Permission.UpdateOrder] : [Permission.ReadOrder];
+    if (!ctx.userHasPermissions(needed)) {
+        res.status(403).json({ error: 'forbidden' });
+        return true;
+    }
+    return false;
+}
+
+/** The page's own permissions (what the nav item and the feature controllers use): reads ReadCustomer, settings writes UpdateCustomer. */
+function denyUnlessCustomerAdmin(ctx: RequestContext, res: Response, write: boolean): boolean {
+    const needed = write ? [Permission.UpdateCustomer] : [Permission.ReadCustomer];
     if (!ctx.userHasPermissions(needed)) {
         res.status(403).json({ error: 'forbidden' });
         return true;
@@ -29,6 +40,9 @@ export class BusinessCreditLicenceController {
         if (denyUnlessAdmin(ctx, res, false)) return;
         const updater = BusinessCreditPlugin.getUpdateChecker();
         const licence = BusinessCreditPlugin.getLicenceStatus();
+        // 30-day usage figures for the banner ("So far: …") and the Overview tiles — never fatal.
+        let stats30: Record<string, number> | null = null;
+        try { stats30 = await this.service.evalStats(); } catch { stats30 = null; }
         return res.json({
             name: BusinessCreditPlugin.getPackageName(),
             version: BusinessCreditPlugin.getPackageVersion(),
@@ -39,7 +53,63 @@ export class BusinessCreditLicenceController {
             licenceMessage: licence?.valid ? '' : (licence?.message || 'No licence key configured'),
             tier: licence?.valid ? 'paid' : (BusinessCreditPlugin.getEvalState()?.active ? 'trial' : 'free'),
             eval: BusinessCreditPlugin.getEvalState(),
+            notice: this.service.notice(),
+            premiumFeatures: premiumFeatureLabels(5),
+            recentStats: stats30 ? BusinessCreditService.headline(stats30 as any, 3) : [],
+            stats30,
+            buyUrl: BUY_URL,
         });
+    }
+
+    // ── Set-up checklist, dashboard widget, weekly report (0.4.0) ────────
+
+    @Get('setup')
+    async setup(@Ctx() ctx: RequestContext, @Res() res: Response) {
+        if (denyUnlessCustomerAdmin(ctx, res, false)) return;
+        try { return res.json(await this.service.setup()); }
+        catch (e: any) { return res.status(500).json({ error: 'internal', message: String(e?.message || e) }); }
+    }
+
+    @Get('widget')
+    async widget(@Ctx() ctx: RequestContext, @Res() res: Response) {
+        if (denyUnlessCustomerAdmin(ctx, res, false)) return;
+        try { return res.json(await this.service.widget()); }
+        catch (e: any) { return res.status(500).json({ error: 'internal', message: String(e?.message || e) }); }
+    }
+
+    @Get('digest/settings')
+    async digestSettings(@Ctx() ctx: RequestContext, @Res() res: Response) {
+        if (denyUnlessCustomerAdmin(ctx, res, false)) return;
+        return res.json(await this.service.digestSettings());
+    }
+
+    @Post('digest/settings')
+    async digestUpdate(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
+        if (denyUnlessCustomerAdmin(ctx, res, true)) return;
+        const patch: { enabled?: boolean; recipient?: string | null } = {};
+        if (typeof body?.enabled === 'boolean') patch.enabled = body.enabled;
+        if (body && 'recipient' in body) patch.recipient = body.recipient == null ? null : String(body.recipient);
+        try { return res.json(await this.service.weeklyDigest().updateSettings(patch)); }
+        catch (e: any) { return res.status(400).json({ error: 'bad-request', message: e?.message || 'Invalid settings' }); }
+    }
+
+    @Post('digest/send-test')
+    async digestSendTest(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
+        if (denyUnlessCustomerAdmin(ctx, res, true)) return;
+        const to = String(body?.to || '').trim();
+        if (to && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(to)) return res.status(400).json({ error: 'bad-request', message: 'Enter a valid email address' });
+        const r = await this.service.weeklyDigest().sendNow(to || null);
+        return res.json({ sent: r.sent, to: r.to, reason: r.reason, subject: r.preview.subject });
+    }
+
+    /** This week's report as HTML (what the Monday email will look like). */
+    @Get('digest/preview')
+    async digestPreview(@Ctx() ctx: RequestContext, @Res() res: Response) {
+        if (denyUnlessCustomerAdmin(ctx, res, false)) return;
+        const mail = await this.service.previewDigest();
+        res.setHeader('content-type', 'text/html; charset=utf-8');
+        res.setHeader('cache-control', 'no-store');
+        return res.send(mail.html);
     }
 
     /** Effective options as the plugin sees them (secrets redacted). */
@@ -134,6 +204,8 @@ export class BusinessCreditLicenceController {
                 signal: AbortSignal.timeout(10_000),
             });
             if (!resp.ok) return res.status(502).json({ error: 'upstream', status: resp.status });
+            // Remembered as the weekly report's last-resort recipient.
+            await this.service.prefs.set('eval.leadEmail', email.toLowerCase());
             return res.json({ ok: true });
         } catch {
             return res.status(502).json({ error: 'unreachable' });

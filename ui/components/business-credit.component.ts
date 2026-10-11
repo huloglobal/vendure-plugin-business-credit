@@ -167,6 +167,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                     <a href="https://huloglobal.com/vendure-plugins/business-credit/" target="_blank" class="gbtn gbtn-outline gbtn-sm">Details ↗</a>
                 </div>
             </div>
+            <div class="notice-strip" *ngIf="meta.notice?.message">{{ meta.notice.message }}</div>
         </vdr-page-block>
         <vdr-page-block *ngIf="meta && !meta.licensed">
             <div class="update-banner major" *ngIf="meta.tier === 'trial'">
@@ -177,6 +178,8 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                     </ng-container>
                     <ng-template #evalNoClock>everything is enabled — card pay links, reminders and dunning, late fees, auto-suspend, statement emails, CSV exports and storefront applications included.</ng-template>
                     Afterwards the plugin drops to the free tier.
+                    <div class="banner-line" *ngIf="meta.premiumFeatures?.length">Included now, lost on the free tier: {{ meta.premiumFeatures.join(' · ') }}</div>
+                    <div class="banner-line" *ngIf="meta.recentStats?.length"><strong>So far:</strong> {{ recentStatsLine() }}</div>
                 </div>
                 <div class="actions eval-actions">
                     <select [(ngModel)]="buyPlan" [disabled]="buying" class="plan-select"><option value="monthly">Monthly · 14-day free trial</option><option value="annual">Annual · 14-day free trial, 2 months free</option><option value="lifetime">Lifetime · one-off</option></select>
@@ -184,11 +187,17 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                     <span *ngIf="claim?.state === 'pending'" style="font-size:12.5px;font-weight:600">⏳ Waiting for checkout to finish — the licence installs itself. <a (click)="checkClaim(true)" style="cursor:pointer;text-decoration:underline">Check now</a></span>
                     <a href="https://huloglobal.com/vendure-plugins/business-credit/" target="_blank" class="gbtn gbtn-outline gbtn-sm">Details ↗</a>
                 </div>
+                <div class="actions eval-actions" style="flex-basis:100%">
+                    <input class="eval-email" type="email" placeholder="you@company.com" [(ngModel)]="remindEmail" [disabled]="reminding || remindDone">
+                    <button class="gbtn gbtn-outline gbtn-sm" (click)="remindMe()" [disabled]="reminding || remindDone || !remindEmail">{{ remindDone ? '✓ We will email you' : (reminding ? 'Saving…' : 'Email me before it ends') }}</button>
+                </div>
             </div>
             <div class="update-banner major" *ngIf="meta.tier !== 'trial'">
                 <div>
                     <strong>🔓 Free tier</strong> — accounts, limits and the audit trail, the Pay-on-Account method, invoices, manual settlements with allocation, the ledger and statements stay active. Card pay links, reminders and dunning emails, late fees, auto-suspend, statement emails, CSV exports and storefront credit applications need a licence.
                     Start your <strong>14-day free trial</strong> below (card required, nothing charged until day 15, cancel any time) or buy a lifetime licence.
+                    <div class="banner-line" *ngIf="meta.premiumFeatures?.length">Switch on with a licence: {{ meta.premiumFeatures.join(' · ') }}</div>
+                    <div class="banner-line" *ngIf="meta.recentStats?.length"><strong>{{ meta.eval?.source === 'server' ? 'During your evaluation:' : 'So far:' }}</strong> {{ recentStatsLine() }}</div>
                 </div>
                 <div class="actions">
                     <select [(ngModel)]="buyPlan" [disabled]="buying" class="plan-select"><option value="monthly">Monthly</option><option value="annual">Annual (2 months free)</option><option value="lifetime">Lifetime</option></select>
@@ -197,6 +206,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                     <a href="https://huloglobal.com/vendure-plugins/business-credit/" target="_blank" class="gbtn gbtn-outline gbtn-sm">Details ↗</a>
                 </div>
             </div>
+            <div class="notice-strip" *ngIf="meta.notice?.message">{{ meta.notice.message }}</div>
             <div class="update-banner" style="margin-top:8px">
                 <div><strong>🔑 Already have a licence key?</strong> Paste it from your purchase email to activate instantly — no .env edit, no redeploy.</div>
                 <div class="actions eval-actions">
@@ -258,6 +268,25 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
 
         <!-- ============================================================ OVERVIEW -->
         <ng-container *ngIf="tab === 'overview'">
+            <vdr-page-block *ngIf="setupVisible()">
+                <div class="card">
+                    <div class="card-block">
+                        <div class="row-between">
+                            <h3 class="step-title">Set-up checklist <small>{{ setupDoneCount() }} of {{ setup.items.length }} done</small></h3>
+                            <a href="javascript:void(0)" class="small" (click)="hideSetup()">Hide</a>
+                        </div>
+                        <ul class="feature-list setup-list">
+                            <li *ngFor="let it of setup.items">
+                                <span class="status-dot" [class.on]="it.done"></span>
+                                <span>
+                                    <strong>{{ it.label }}</strong><span *ngIf="!it.done"> — {{ it.hint }}</span>
+                                    <a href="javascript:void(0)" *ngIf="!it.done && (it.tab || it.url)" (click)="setupGo(it)" style="margin-left:6px">{{ it.url && !it.tab ? 'Open ↗' : 'Go →' }}</a>
+                                </span>
+                            </li>
+                        </ul>
+                    </div>
+                </div>
+            </vdr-page-block>
             <vdr-page-block>
                 <div class="kpi-row">
                     <div class="kpi">
@@ -305,6 +334,23 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                         <div class="kpi-num">{{ pointsOutstanding() | number }}</div>
                         <div class="kpi-sub"><a href="javascript:void(0)" (click)="go('loyalty')">{{ loyaltyStats ? fmt(statNum('valueOutstandingMinor'), dashCurrency()) + ' in rewards' : 'loyalty programme' }} →</a></div>
                     </div>
+                    <ng-container *ngIf="meta?.stats30">
+                        <div class="kpi">
+                            <div class="kpi-label">Collected (30d)</div>
+                            <div class="kpi-num">{{ fmt(stat30('collectedPence'), dashCurrency()) }}</div>
+                            <div class="kpi-sub">settlements received, {{ fmt(stat30('invoicedPence'), dashCurrency()) }} invoiced</div>
+                        </div>
+                        <div class="kpi">
+                            <div class="kpi-label">Recovered after reminders (30d)</div>
+                            <div class="kpi-num">{{ fmt(stat30('overdueRecoveredPence'), dashCurrency()) }}</div>
+                            <div class="kpi-sub">paid on invoices that were already overdue</div>
+                        </div>
+                        <div class="kpi">
+                            <div class="kpi-label">Reminders sent (30d)</div>
+                            <div class="kpi-num">{{ stat30('remindersSent') | number }}</div>
+                            <div class="kpi-sub">by the daily run<span *ngIf="premiumLocked"> · needs a licence</span></div>
+                        </div>
+                    </ng-container>
                 </div>
             </vdr-page-block>
 
@@ -1561,13 +1607,32 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                                     <tr *ngFor="let r of reportRows()"><td class="kv-key">{{ r.key }}</td><td class="mono">{{ r.value }}</td></tr>
                                 </tbody>
                             </table>
-                            <div class="subsection-title">Checklist</div>
-                            <ul class="feature-list">
-                                <li><span class="status-dot on"></span> Create a payment method with the <code class="mono">business-credit</code> handler and the <code class="mono">business-credit-eligibility</code> checker for each channel.</li>
-                                <li><span class="status-dot" [class.on]="!!serverSettings?.smtpConfigured"></span> SMTP for reminders, statements and application decisions.</li>
-                                <li><span class="status-dot" [class.on]="!!serverSettings?.stripeWebhookSecretConfigured"></span> Point a Stripe webhook at <code class="mono">{{ webhookUrl() }}</code> for <code class="mono">checkout.session.completed</code> so card pay links and funds top-ups settle automatically.</li>
-                                <li><span class="status-dot" [class.on]="!!(cfg && cfg.storefrontBaseUrl) || !!serverSettings?.storefrontBaseUrl"></span> Storefront URL so emails can link to invoices and statements.</li>
-                            </ul>
+                            <p class="hint" style="margin-top:10px">The set-up checklist (payment method, terms, notification email, SMTP, Stripe webhook at <code class="mono">{{ webhookUrl() }}</code>, first account) lives on the <a href="javascript:void(0)" (click)="go('overview')">Overview</a>.</p>
+                        </div>
+                    </div>
+                    <div class="card">
+                        <div class="card-block">
+                            <h3 class="step-title">Weekly report <small>what Business Credit did for you, every Monday 08:00</small></h3>
+                            <p class="hint">Applications, accounts, invoices, money collected, reminders and what came in on overdue invoices for the week, against the week before — with the next set-up steps. Needs SMTP.</p>
+                            <ng-container *ngIf="digest">
+                                <div class="form-grid">
+                                    <div class="form-row"><label>Send the report</label>
+                                        <span class="gb-switch-group">
+                                            <button class="gb-switch" role="switch" [attr.aria-checked]="digest.enabled" [class.on]="digest.enabled" (click)="toggleDigest()" [disabled]="digestSaving"><span class="gb-switch-knob"></span></button>
+                                            <span class="gb-switch-label">{{ digest.enabled ? 'On' : 'Off' }}</span>
+                                        </span>
+                                    </div>
+                                    <div class="form-row"><label>Recipient</label>
+                                        <input class="form-input" type="email" [(ngModel)]="digestRecipient" [placeholder]="digest.defaultRecipient ? 'Defaults to ' + digest.defaultRecipient : 'No default — enter an address'" (change)="saveDigestRecipient()">
+                                    </div>
+                                </div>
+                                <p class="hint">Last sent {{ digest.lastSentAt ? (digest.lastSentAt | date: 'd MMM y, HH:mm') : 'never' }} · next {{ digest.nextDueAt ? (digest.nextDueAt | date: 'd MMM y, HH:mm') : '—' }}</p>
+                                <div class="picker">
+                                    <button class="gbtn gbtn-outline gbtn-sm" (click)="sendDigestTest()" [disabled]="digestSending">{{ digestSending ? 'Sending…' : 'Send me a test' }}</button>
+                                    <button class="gbtn gbtn-ghost gbtn-sm" (click)="previewDigest()" [disabled]="busyKey === 'digest:preview'">{{ busyKey === 'digest:preview' ? 'Opening…' : 'Preview' }}</button>
+                                </div>
+                            </ng-container>
+                            <p class="hint" *ngIf="!digest && digestLoading">Loading…</p>
                         </div>
                     </div>
                 </div>
@@ -1882,6 +1947,9 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
         .update-banner a { color: var(--gb-blue); overflow-wrap: anywhere; }
         .eval-actions { align-items: center; }
         .eval-email { padding: 5px 9px; border: 1px solid var(--gb-ui-border); border-radius: 7px; font-size: 12.5px; min-width: 190px; background: #fff; color: #0f172a; }
+        .banner-line { margin-top: 6px; font-size: 12.5px; color: var(--gb-strong); }
+        .notice-strip { margin-top: 8px; padding: 10px 14px; border-radius: 10px; font-size: 13px; background: #fffbeb; border: 1px solid #fcd34d; color: #92400e; }
+        .setup-list { margin-top: 10px; }
 
         @media (prefers-reduced-motion: reduce) {
             .gbtn, .tab, .seg, .gauge-fill, .gb-switch-knob { transition: none; }
@@ -2080,6 +2148,19 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
     updating = false;
     updateMessage = '';
 
+    // Set-up checklist (0.4.0)
+    setup: { items: Array<{ key: string; label: string; done: boolean; hint: string; tab?: string; url?: string }>; complete: boolean } | null = null;
+    // Weekly report (0.4.0)
+    digest: any = null;
+    digestLoading = false;
+    digestSaving = false;
+    digestSending = false;
+    digestRecipient = '';
+    // Trial reminder (0.4.0)
+    remindEmail = '';
+    reminding = false;
+    remindDone = false;
+
     /** `<scope>:<id>` of the action in flight (one at a time, like checkout-guard). */
     busyKey = '';
 
@@ -2117,6 +2198,7 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
         this.loadedAt = {};
         this.loadMeta();
         this.loadServerSettings();
+        this.loadSetup();
         // The dashboard carries the Overview counts (pending applications and
         // invitations, active plans) and the loyalty stats — one call, no fan-out.
         this.loadDashboard();
@@ -2180,7 +2262,7 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
         else if (tab === 'invitations') { if (!this.fresh('invitations', force)) this.loadInvitations(); }
         else if (tab === 'settlements') { if (!this.fresh('settlements', force)) this.loadSettlements(false); }
         else if (tab === 'loyalty') { if (!this.fresh('loyalty', force)) this.loadLoyalty(); }
-        else if (tab === 'settings') { if (!this.fresh('config', force)) this.loadConfig(); }
+        else if (tab === 'settings') { if (!this.fresh('config', force)) this.loadConfig(); if (!this.fresh('digest', force)) this.loadDigest(); }
         // The config also feeds hints elsewhere (review months, invitation days, self-service flags).
         if (!this.cfg && !this.cfgLoading && tab !== 'settings') this.loadConfig();
     }
@@ -2227,6 +2309,119 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
             next: s => { this.serverSettings = s || null; this.cdr.markForCheck(); },
             error: () => undefined,
         });
+    }
+
+    // ── Set-up checklist (0.4.0) ───────────────────────────────────────
+
+    private static readonly SETUP_HIDDEN_KEY = 'hulo-vendure-plugin-business-credit-setup-hidden';
+
+    private loadSetup() {
+        this.http.get<any>(`${API}/setup`).subscribe({
+            next: s => { this.setup = s && Array.isArray(s.items) ? s : null; this.cdr.markForCheck(); },
+            error: () => undefined,
+        });
+    }
+
+    /** Hidden once complete, or after "Hide" — unless an item that was done then is undone now. */
+    setupVisible(): boolean {
+        if (!this.setup || !this.setup.items.length || this.setup.complete) return false;
+        let hidden: string | null = null;
+        try { hidden = localStorage.getItem(BusinessCreditComponent.SETUP_HIDDEN_KEY); } catch { hidden = null; }
+        if (!hidden) return true;
+        const undoneThen = new Set(hidden.split(',').filter(k => k && k !== '1'));
+        return this.setup.items.some(i => !i.done && !undoneThen.has(i.key));
+    }
+
+    setupDoneCount(): number { return (this.setup?.items || []).filter(i => i.done).length; }
+
+    hideSetup() {
+        const undone = (this.setup?.items || []).filter(i => !i.done).map(i => i.key);
+        try { localStorage.setItem(BusinessCreditComponent.SETUP_HIDDEN_KEY, ['1', ...undone].join(',')); } catch { /* private mode */ }
+        this.cdr.markForCheck();
+    }
+
+    setupGo(it: { tab?: string; url?: string }) {
+        if (it.tab) { this.go(it.tab as Tab); return; }
+        if (it.url) window.open(`${location.origin}${location.pathname.replace(/\/extensions\/.*$/, '')}${it.url}`, '_blank', 'noopener');
+    }
+
+    // ── Weekly report (0.4.0) ──────────────────────────────────────────
+
+    loadDigest() {
+        this.digestLoading = true;
+        this.http.get<any>(`${API}/digest/settings`).subscribe({
+            next: d => { this.digest = d || null; this.digestRecipient = d?.recipient || ''; this.digestLoading = false; this.cdr.markForCheck(); },
+            error: () => { this.digestLoading = false; this.cdr.markForCheck(); },
+        });
+    }
+
+    toggleDigest() {
+        if (!this.digest) return;
+        this.saveDigest({ enabled: !this.digest.enabled });
+    }
+
+    saveDigestRecipient() {
+        if (!this.digest) return;
+        const r = (this.digestRecipient || '').trim();
+        if (r === (this.digest.recipient || '')) return;
+        this.saveDigest({ recipient: r || null });
+    }
+
+    private saveDigest(patch: { enabled?: boolean; recipient?: string | null }) {
+        this.digestSaving = true;
+        this.http.post<any>(`${API}/digest/settings`, patch).subscribe({
+            next: d => { this.digest = d; this.digestRecipient = d?.recipient || ''; this.digestSaving = false; this.notification.success('Weekly report settings saved'); this.cdr.markForCheck(); },
+            error: e => { this.digestSaving = false; this.notification.error(this.errMsg(e, 'Could not save the weekly report settings')); this.cdr.markForCheck(); },
+        });
+    }
+
+    sendDigestTest() {
+        this.digestSending = true;
+        this.http.post<any>(`${API}/digest/send-test`, { to: (this.digestRecipient || '').trim() || undefined }).subscribe({
+            next: r => {
+                this.digestSending = false;
+                if (r?.sent) this.notification.success(`Test report sent to ${r.to}`);
+                else this.notification.error(r?.reason === 'no-recipient' ? 'No recipient — enter an address or set the channel\'s notification email.' : `Could not send: ${r?.reason || 'unknown error'}`);
+                this.cdr.markForCheck();
+            },
+            error: e => { this.digestSending = false; this.notification.error(this.errMsg(e, 'Could not send the test report')); this.cdr.markForCheck(); },
+        });
+    }
+
+    /** Fetches through HttpClient (so bearer sessions work) and opens the report in a new tab. */
+    previewDigest() {
+        this.busyKey = 'digest:preview';
+        this.http.get(`${API}/digest/preview`, { responseType: 'text' }).subscribe({
+            next: html => {
+                this.busyKey = '';
+                const url = URL.createObjectURL(new Blob([html], { type: 'text/html' }));
+                window.open(url, '_blank', 'noopener');
+                setTimeout(() => URL.revokeObjectURL(url), 60_000);
+                this.cdr.markForCheck();
+            },
+            error: e => { this.busyKey = ''; this.notification.error(this.errMsg(e, 'Could not open the preview')); this.cdr.markForCheck(); },
+        });
+    }
+
+    // ── Trial reminder + banner figures (0.4.0) ────────────────────────
+
+    remindMe() {
+        const email = (this.remindEmail || '').trim();
+        if (!email) return;
+        this.reminding = true;
+        this.http.post<any>(`${API}/eval/remind-me`, { email }).subscribe({
+            next: () => { this.reminding = false; this.remindDone = true; this.notification.success('We will email you before the evaluation ends'); this.cdr.markForCheck(); },
+            error: e => { this.reminding = false; this.notification.error(this.errMsg(e, 'Could not save the reminder — try again shortly')); this.cdr.markForCheck(); },
+        });
+    }
+
+    recentStatsLine(): string {
+        return (this.meta?.recentStats || []).map((s: any) => `${s.value} ${s.label}`).join(' · ');
+    }
+
+    stat30(key: string): number {
+        const v = Number(this.meta?.stats30?.[key]);
+        return Number.isFinite(v) ? v : 0;
     }
 
     loadDashboard() {
@@ -3898,8 +4093,8 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
     private errMsg(e: any, fallback: string): string {
         let body: any = e?.error;
         if (typeof body === 'string') { try { body = JSON.parse(body); } catch { body = { message: body }; } }
-        if (e?.status === 402 || body?.error === 'licence_required') {
-            const f = body?.feature ? String(body.feature).replace(/_/g, ' ') : 'this feature';
+        if (e?.status === 402 || body?.error === 'licence_required' || body?.error === 'licence-required' || body?.error === 'premium-feature') {
+            const f = body?.feature ? String(body.feature).replace(/_/g, ' ') : fallback.replace(/^could not /i, '').replace(/\s*[—-].*$/, '') || 'this feature';
             return `${f[0].toUpperCase() + f.slice(1)} needs a licence — start the free trial or activate a key at the top of this page.`;
         }
         if (e?.status === 403) return 'You do not have permission for this action.';

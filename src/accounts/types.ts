@@ -1,4 +1,5 @@
 import { AccountStatus, ApplicationStatus, InvitationStatus, InvoiceStatus, MemberRole } from '../schema';
+import { BUY_URL } from '../runtime';
 
 export type { MemberRole, InvitationStatus };
 
@@ -15,7 +16,10 @@ export class BusinessCreditError extends Error {
         this.name = 'BusinessCreditError';
     }
     toJSON(): Record<string, unknown> {
-        return { error: this.code, message: this.message, ...(this.extra || {}) };
+        const body: Record<string, unknown> = { error: this.code, message: this.message, ...(this.extra || {}) };
+        // A locked feature always says where the licence is bought.
+        if (this.status === 402 || this.code === 'licence_required') body.buyUrl = BUY_URL;
+        return body;
     }
 }
 

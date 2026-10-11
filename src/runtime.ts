@@ -1,3 +1,5 @@
+import type { EvaluationState, LicenceStatus } from '@huloglobal/vendure-licence-sdk';
+
 /**
  * Runtime shared by every module of the plugin.
  *
@@ -40,11 +42,17 @@ export interface BusinessCreditRuntime {
     getOptions: () => BusinessCreditPluginOptions;
     /** Licensed installs AND installs inside the 14-day evaluation get premium. */
     hasPremiumAccess: () => boolean;
+    /** The verified licence (null before `init()` / when none is set). */
+    getLicenceStatus: () => LicenceStatus | null;
+    /** The server-anchored evaluation window, when the install runs one. */
+    getEvalState: () => EvaluationState | null;
 }
 
 let runtime: BusinessCreditRuntime = {
     getOptions: () => ({ publicBaseUrl: 'http://localhost:3000' }),
     hasPremiumAccess: () => false,
+    getLicenceStatus: () => null,
+    getEvalState: () => null,
 };
 
 export function configureBusinessCredit(patch: Partial<BusinessCreditRuntime>): void {
@@ -61,6 +69,16 @@ export function hasPremium(): boolean {
 
 export function getPluginOptions(): BusinessCreditPluginOptions {
     return runtime.getOptions();
+}
+
+/** Package short id (npm name without the scope) — pref namespace, buy URL, digest id. */
+export const SHORT_ID = 'vendure-plugin-business-credit';
+export const BUY_URL = `https://elite.charity/licence/buy/${SHORT_ID}`;
+
+/** `paid` / `trial` / `free` exactly as `GET meta` reports it. */
+export function effectiveTier(): 'paid' | 'trial' | 'free' {
+    if (runtime.getLicenceStatus()?.valid) return 'paid';
+    return runtime.getEvalState()?.active ? 'trial' : 'free';
 }
 
 const lockedNoted = new Set<string>();
@@ -83,3 +101,23 @@ export const PREMIUM_FEATURES = [
     'invitations', 'auto_approval', 'members', 'payment_plans', 'loyalty',
 ] as const;
 export type PremiumFeature = (typeof PREMIUM_FEATURES)[number];
+
+const PREMIUM_FEATURE_LABELS: Record<PremiumFeature, string> = {
+    card_pay_links: 'Card pay links (Stripe) on invoices and top-ups',
+    dunning: 'Reminders and dunning emails',
+    late_fees: 'Automatic late fees',
+    auto_suspend: 'Auto-suspend on overdue',
+    statement_emails: 'Monthly statement emails',
+    exports: 'CSV exports',
+    storefront_applications: 'Credit applications from the storefront',
+    invitations: 'Credit invitations',
+    auto_approval: 'Auto-approval rules',
+    members: 'Multi-user company accounts',
+    payment_plans: 'Payment plans',
+    loyalty: 'Reward points programme',
+};
+
+/** Merchant-facing names of the first `n` premium features (banner, digest, widget). */
+export function premiumFeatureLabels(n = 5): string[] {
+    return PREMIUM_FEATURES.slice(0, n).map(f => PREMIUM_FEATURE_LABELS[f]);
+}
