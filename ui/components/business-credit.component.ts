@@ -182,8 +182,8 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                     <div class="banner-line" *ngIf="meta.recentStats?.length"><strong>So far:</strong> {{ recentStatsLine() }}</div>
                 </div>
                 <div class="actions eval-actions">
-                    <select [(ngModel)]="buyPlan" [disabled]="buying" class="plan-select"><option value="monthly">Monthly · 14-day free trial</option><option value="annual">Annual · 14-day free trial, 2 months free</option><option value="lifetime">Lifetime · one-off</option></select>
-                    <button class="gbtn gbtn-primary gbtn-sm" (click)="buyLicence()" [disabled]="buying">{{ buying ? 'Opening checkout…' : (buyPlan === 'lifetime' ? 'Buy lifetime →' : 'Start 14-day free trial →') }}</button>
+                    <select [(ngModel)]="buyPlan" [disabled]="buying" class="plan-select"><option value="monthly">Monthly</option><option value="annual">Annual · 2 months free</option><option value="lifetime">Lifetime · one-off</option></select>
+                    <button class="gbtn gbtn-primary gbtn-sm" (click)="buyLicence()" [disabled]="buying">{{ buying ? 'Opening checkout…' : (buyPlan === 'lifetime' ? 'Buy lifetime →' : (meta?.tier === 'trial' ? 'Subscribe — first charge when the evaluation ends →' : 'Subscribe →')) }}</button>
                     <span *ngIf="claim?.state === 'pending'" style="font-size:12.5px;font-weight:600">⏳ Waiting for checkout to finish — the licence installs itself. <a (click)="checkClaim(true)" style="cursor:pointer;text-decoration:underline">Check now</a></span>
                     <a href="https://huloglobal.com/vendure-plugins/business-credit/" target="_blank" class="gbtn gbtn-outline gbtn-sm">Details ↗</a>
                 </div>
@@ -195,7 +195,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
             <div class="update-banner major" *ngIf="meta.tier !== 'trial'">
                 <div>
                     <strong>🔓 Free tier</strong> — accounts, limits and the audit trail, the Pay-on-Account method, invoices, manual settlements with allocation, the ledger and statements stay active. Card pay links, reminders and dunning emails, late fees, auto-suspend, statement emails, CSV exports and storefront credit applications need a licence.
-                    Start your <strong>14-day free trial</strong> below (card required, nothing charged until day 15, cancel any time) or buy a lifetime licence.
+                    Subscribe below (monthly or annual, cancel any time) or buy a lifetime licence.
                     <div class="banner-line" *ngIf="meta.premiumFeatures?.length">Switch on with a licence: {{ meta.premiumFeatures.join(' · ') }}</div>
                     <div class="banner-line" *ngIf="meta.recentStats?.length"><strong>{{ meta.eval?.source === 'server' ? 'During your evaluation:' : 'So far:' }}</strong> {{ recentStatsLine() }}</div>
                 </div>
