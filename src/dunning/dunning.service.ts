@@ -107,6 +107,7 @@ interface InvoiceRow {
  *   invitation.created                            → invitation (to payload.email)
  *   invitation.accepted                           → invitation_accepted (to notifyEmail)
  *   member.added                                  → member_added (to payload.customerEmail)
+ *   member.invited                                → member_invited (to payload.customerEmail)
  *   plan.created                                  → plan_created (to the customer, schedule table)
  *   plan.requested                                → plan_requested (to notifyEmail)
  *   account.review_due (unless payload.emailed)   → review_due (to notifyEmail)
@@ -554,6 +555,9 @@ export class DunningService implements OnModuleInit {
             case 'member.added':
                 if (channelId) await this.notifyMemberAdded(channelId, accountId, payload);
                 return;
+            case 'member.invited':
+                if (channelId) await this.notifyMemberAdded(channelId, accountId, payload, 'member_invited');
+                return;
             case 'plan.created': {
                 const id = idFrom(payload, ['planId']) ?? (idFrom(payload, ['invoiceId']) ? await this.latestId(T.plan, 'invoiceId', idFrom(payload, ['invoiceId'])!) : null);
                 if (id) await this.notifyPlanCreated(id);
@@ -808,7 +812,7 @@ export class DunningService implements OnModuleInit {
     }
 
     /** Welcome note to a customer added to a company account (`member.added`). */
-    async notifyMemberAdded(channelId: number, accountId: number | null, payload: any): Promise<SendMailResult> {
+    async notifyMemberAdded(channelId: number, accountId: number | null, payload: any, kind: 'member_added' | 'member_invited' = 'member_added'): Promise<SendMailResult> {
         const to = payload?.customerEmail ? String(payload.customerEmail) : null;
         if (!to) return { ok: false, reason: 'no_recipient' };
         const cfg = await this.channelConfig(channelId);
@@ -822,7 +826,9 @@ export class DunningService implements OnModuleInit {
             customerName: String(payload?.customerName || 'there'),
             companyName: String(payload?.companyName || contact?.companyName || 'the company'),
             role, roleLine, accountUrl: `${base}${STOREFRONT_PATHS.account}`,
+            ownerName: String(payload?.ownerName || contact?.companyName || 'The account holder'),
         });
+        if (kind === 'member_invited') return this.deliver('member_invited', to, vars, cfg, channelId, { ctaUrl: vars.accountUrl, ctaLabel: 'Review the invitation' });
         return this.deliver('member_added', to, vars, cfg, channelId, { ctaUrl: vars.accountUrl, ctaLabel: 'View the account' });
     }
 
@@ -1259,6 +1265,8 @@ function ctaFor(kind: EmailKind, vars: EmailVars): { ctaUrl?: string; ctaLabel?:
             return { ctaUrl: vars.acceptUrl, ctaLabel: 'Accept invitation' };
         case 'member_added':
             return { ctaUrl: vars.accountUrl, ctaLabel: 'View the account' };
+        case 'member_invited':
+            return { ctaUrl: vars.accountUrl, ctaLabel: 'Review the invitation' };
         case 'plan_created':
             return { ctaUrl: vars.payUrl, ctaLabel: 'View invoice & plan' };
         case 'tier_changed':

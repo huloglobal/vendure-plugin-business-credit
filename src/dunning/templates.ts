@@ -136,6 +136,15 @@ export const DEFAULT_TEMPLATES: Record<EmailKind, EmailTemplate> = {
             '{{roleLine}}\n\n' +
             'You can see the account, its invoices and statements here:\n{{accountUrl}}' + SIGN_OFF,
     },
+    member_invited: {
+        subject: '{{ownerName}} invited you to the {{companyName}} credit account at {{businessName}}',
+        body:
+            'Hi {{customerName}},\n\n' +
+            '{{ownerName}} has asked to add you to the {{companyName}} trade credit account with {{businessName}} as a {{role}}.\n\n' +
+            '{{roleLine}}\n\n' +
+            'Nothing changes until you accept. Sign in and accept or decline the invitation here:\n{{accountUrl}}\n\n' +
+            'If you do not know this company, decline it or simply ignore this e-mail.' + SIGN_OFF,
+    },
     plan_created: {
         subject: 'Payment plan for invoice {{invoiceNumber}} from {{businessName}}',
         body:

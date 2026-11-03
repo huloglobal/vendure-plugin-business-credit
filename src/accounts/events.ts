@@ -28,6 +28,8 @@ import { T } from '../schema';
  *   invitation.created   — new or re-sent invitation; payload has `token` + `acceptUrl` (e-mail to the invitee)
  *   invitation.accepted  — the invitee has an account now (e-mail to `notifyEmail`)
  *   member.added / member.removed — multi-user account membership (e-mail the member)
+ *   member.invited       — the account holder asked a colleague to join (pending until they accept; e-mail the invitee)
+ *   member.declined      — the colleague declined (audit only)
  *   account.reviewed     — an admin completed a credit review
  *   account.review_due   — published by the dunning cron (module P) when `reviewAt` has passed
  *
@@ -62,6 +64,7 @@ export const PUBLISHED_EVENT_TYPES = new Set<string>([
     'invitation.accepted',
     'member.added',
     'member.removed',
+    'member.invited',
     'account.reviewed',
     'account.review_due',
 ]);

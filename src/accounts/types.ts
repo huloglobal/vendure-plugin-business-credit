@@ -356,12 +356,16 @@ export interface CustomerSearchRow {
 }
 
 // ── 0.3.0: members ──────────────────────────────────────────────────────
+export type MemberStatus = 'active' | 'pending';
+
 /** A row of `business_credit_member` joined with the customer it names. The owner is `account.customerId`, not a row. */
 export interface MemberRow {
     id: number;
     accountId: number;
     customerId: number;
     role: MemberRole;
+    /** `pending` — invited by the account holder, not yet accepted (no access); `active` — in force. */
+    status: MemberStatus;
     addedBy: string | null;
     createdAt: string;
     customerFirstName: string | null;
@@ -384,6 +388,17 @@ export interface AddMemberInput {
     email?: string | null;
     /** `buyer` (may order on account) or `viewer` (read-only). Defaults to `buyer`. */
     role?: MemberRole | string | null;
+}
+
+/** A pending company-account invitation as the invited customer sees it. */
+export interface MemberInvitation {
+    id: number;
+    accountId: number;
+    accountRef: string | null;
+    companyName: string | null;
+    role: MemberRole;
+    invitedBy: string | null;
+    createdAt: string;
 }
 
 // ── 0.3.0: invitations ──────────────────────────────────────────────────

@@ -52,6 +52,7 @@ const EMAIL_KINDS: Array<{ key: string; label: string; premium: boolean }> = [
     { key: 'invitation', label: 'Credit invitation', premium: true },
     { key: 'invitation_accepted', label: 'Invitation accepted (to you)', premium: true },
     { key: 'member_added', label: 'Team member added', premium: true },
+    { key: 'member_invited', label: 'Team member invited (pending)', premium: true },
     { key: 'plan_created', label: 'Payment plan created', premium: true },
     { key: 'plan_requested', label: 'Payment plan requested (to you)', premium: true },
     { key: 'review_due', label: 'Account review due (to you)', premium: false },

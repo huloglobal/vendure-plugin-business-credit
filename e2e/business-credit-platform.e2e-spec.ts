@@ -22,7 +22,7 @@ const DB = process.env.FP_E2E_DB_HOST
       }
     : null;
 
-const PORT = 3069;
+const PORT = Number(process.env.BC2_E2E_PORT || 3069);
 const BASE = `http://localhost:${PORT}`;
 const PASSWORD = 'bc-platform-pass-123';
 const OWNER_EMAIL = 'owner@platform-e2e.test';
@@ -483,12 +483,52 @@ run('@huloglobal/vendure-plugin-business-credit 0.3.0 platform (MariaDB)', () =>
 
         const buyer = await mine('POST', 'members', { email: BUYER_EMAIL, role: 'buyer' });
         expect(buyer.status).toBe(201);
-        expect(buyer.body.member).toEqual(expect.objectContaining({ role: 'buyer', email: BUYER_EMAIL, customerId: customerIds[BUYER_EMAIL] }));
+        // Added from the storefront = invited: pending until the colleague accepts, and
+        // nothing about them (name, customer id) is disclosed to the holder before that.
+        expect(buyer.body.member).toEqual(expect.objectContaining({ role: 'buyer', email: BUYER_EMAIL, status: 'pending', name: null }));
+        expect(buyer.body.member.customerId).toBeUndefined();
         buyerMemberId = buyer.body.member.id;
         const viewer = await mine('POST', 'members', { email: VIEWER_EMAIL, role: 'viewer' });
         expect(viewer.status).toBe(201);
         expect(viewer.body.member.role).toBe('viewer');
+        expect(viewer.body.member.status).toBe('pending');
         viewerMemberId = viewer.body.member.id;
+        const invitedMail = await waitFor(() => sent.slice(before).find(m => /invited you to the Platform Co credit account/.test(m.subject) && m.to === BUYER_EMAIL), 'member invitation');
+        expect(invitedMail.text).toContain(`${BASE}/account/credit`);
+
+        // Consent: a pending invitee does not act on the company account — no account, no pay on account.
+        await signIn(BUYER_EMAIL);
+        const pendingView = await mine('GET', 'account');
+        expect(pendingView.body.account).toBeNull();
+        expect(pendingView.body.memberInvitations).toEqual([expect.objectContaining({ id: buyerMemberId, role: 'buyer', companyName: 'Platform Co' })]);
+        await startOrder(variant12000, { arrange: false });
+        expect((await eligibility())?.isEligible).toBe(false);
+        await clearCart();
+        // Someone else cannot answer the invitation for them.
+        await signIn(VIEWER_EMAIL);
+        const wrongPerson = await mine('POST', `memberships/${buyerMemberId}/accept`);
+        expect(wrongPerson.status).toBe(404);
+        // A colleague can decline; the holder sees the row go.
+        await signIn(OWNER_EMAIL);
+        const declineMe = await mine('POST', 'members', { email: MANUAL_EMAIL, role: 'buyer' });
+        expect(declineMe.status).toBe(201);
+        await signIn(MANUAL_EMAIL);
+        const invites = await mine('GET', 'memberships');
+        expect(invites.body.items.map((i: any) => i.id)).toEqual([declineMe.body.member.id]);
+        const declined = await mine('POST', `memberships/${declineMe.body.member.id}/decline`);
+        expect(declined.status).toBe(200);
+        expect((await mine('GET', 'account')).body.account).toBeNull();
+        expect((await mine('GET', 'memberships')).body.items).toEqual([]);
+        // The two colleagues accept.
+        await signIn(BUYER_EMAIL);
+        const accepted = await mine('POST', `memberships/${buyerMemberId}/accept`);
+        expect(accepted.status).toBe(200);
+        expect(accepted.body.account.accountRef).toBe('BC-000001');
+        expect(accepted.body.role).toBe('buyer');
+        expect((await mine('POST', `memberships/${buyerMemberId}/accept`)).status).toBe(404);
+        await signIn(VIEWER_EMAIL);
+        expect((await mine('POST', `memberships/${viewerMemberId}/accept`)).status).toBe(200);
+        await signIn(OWNER_EMAIL);
 
         const dup = await mine('POST', 'members', { email: BUYER_EMAIL, role: 'buyer' });
         expect(dup.status).toBe(409);

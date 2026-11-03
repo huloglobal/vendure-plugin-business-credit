@@ -19,9 +19,10 @@ function publicAccount(a: AccountRow) {
     };
 }
 
-/** Members as the account holder sees them (no `addedBy`). */
+/** Members as the account holder sees them (no `addedBy`). A pending invitee is shown by the address the holder typed only. */
 function publicMember(m: MemberRow) {
-    return { id: m.id, customerId: m.customerId, role: m.role, name: m.customerName, email: m.customerEmail, createdAt: m.createdAt };
+    if (m.status === 'pending') return { id: m.id, role: m.role, status: m.status, name: null, email: m.customerEmail, createdAt: m.createdAt };
+    return { id: m.id, customerId: m.customerId, role: m.role, status: m.status, name: m.customerName, email: m.customerEmail, createdAt: m.createdAt };
 }
 
 async function respond(res: Response, fn: () => Promise<unknown>, okStatus = 200): Promise<void> {
@@ -49,8 +50,11 @@ async function respond(res: Response, fn: () => Promise<unknown>, okStatus = 200
  *   GET  application          → { application }   (latest, or null)
  *   POST application/withdraw → { application }
  *   GET  members              → { items, role, isOwner, canManage }      (owner or buyer; viewer → 403)
- *   POST members { email, role }                 (owner only; premium `members`; config `allowMemberManagement`)
+ *   POST members { email, role }                 (owner only; premium `members`; config `allowMemberManagement`) — invites: `pending` until accepted
  *   DELETE members/:memberId                     (owner only; same gates)
+ *   GET  memberships                             → { items }   (pending company-account invitations addressed to me)
+ *   POST memberships/:memberId/accept            → { member, account, role }
+ *   POST memberships/:memberId/decline           → { ok }
  *   POST invitations/accept { token }            → { invitation, account }   (creates the account from a pending invitation)
  */
 @Controller('business-credit/my')
@@ -110,7 +114,8 @@ export class ShopAccountsController {
             // they are a member of — is not offered a new application.
             const canApply = hasPremium() && cfg.allowStorefrontApplications && !pending && (!own || own.status === 'closed') && (!resolved || resolved.account.status === 'closed');
             const memberManagement = hasPremium() && cfg.allowMemberManagement;
-            if (!resolved) return { account: null, availability: null, role: null, isOwner: false, memberManagement, canApply, pendingApplication: pending };
+            const memberInvitations = await this.accounts.pendingMembershipsForCustomer(channelId, customerId);
+            if (!resolved) return { account: null, availability: null, role: null, isOwner: false, memberManagement, canApply, pendingApplication: pending, memberInvitations };
             const availability = this.accounts.availabilityFor(resolved.account);
             return {
                 account: publicAccount(resolved.account),
@@ -121,6 +126,7 @@ export class ShopAccountsController {
                 memberManagement,
                 canApply,
                 pendingApplication: pending,
+                memberInvitations,
             };
         });
     }
@@ -188,9 +194,10 @@ export class ShopAccountsController {
         if (!customer) return;
         await respond(res, async () => {
             const resolved = await this.requireOwnerManaging(ctx, Number(customer.id));
+            // The colleague has to accept before they can see or use the account.
             const member = await this.accounts.addMember(resolved.account.id, {
                 email: body?.email ? String(body.email) : null, role: (body?.role || 'buyer') as MemberRole,
-            }, `customer:${customer.emailAddress}`);
+            }, `customer:${customer.emailAddress}`, { invite: true });
             return { member: publicMember(member) };
         }, 201);
     }
@@ -203,6 +210,39 @@ export class ShopAccountsController {
             const resolved = await this.requireOwnerManaging(ctx, Number(customer.id));
             const member = await this.accounts.removeMember(resolved.account.id, Number(memberId), `customer:${customer.emailAddress}`);
             return { ok: true, member: publicMember(member) };
+        });
+    }
+
+    // ── Company-account invitations addressed to me ─────────────────────
+    @Get('memberships')
+    async memberships(@Ctx() ctx: RequestContext, @Res() res: Response) {
+        const customer = await this.customer(ctx, res);
+        if (!customer) return;
+        await respond(res, async () => ({ items: await this.accounts.pendingMembershipsForCustomer(Number(ctx.channelId), Number(customer.id)) }));
+    }
+
+    @Post('memberships/:memberId/accept')
+    async acceptMembership(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('memberId') memberId: string) {
+        const customer = await this.customer(ctx, res);
+        if (!customer) return;
+        await respond(res, async () => {
+            const { member, account } = await this.accounts.respondToMembership(Number(ctx.channelId), Number(customer.id), Number(memberId), true);
+            return {
+                member: member ? publicMember(member) : null,
+                account: account ? publicAccount(account) : null,
+                availability: account ? this.accounts.availabilityFor(account) : null,
+                role: member?.role ?? null,
+            };
+        });
+    }
+
+    @Post('memberships/:memberId/decline')
+    async declineMembership(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('memberId') memberId: string) {
+        const customer = await this.customer(ctx, res);
+        if (!customer) return;
+        await respond(res, async () => {
+            await this.accounts.respondToMembership(Number(ctx.channelId), Number(customer.id), Number(memberId), false);
+            return { ok: true };
         });
     }
 

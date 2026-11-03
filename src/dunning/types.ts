@@ -18,6 +18,7 @@ export const EMAIL_KINDS = [
     'invitation',
     'invitation_accepted',
     'member_added',
+    'member_invited',
     'plan_created',
     'plan_requested',
     'review_due',

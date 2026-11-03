@@ -22,7 +22,7 @@ import {
 import {
     AcceptInvitationInput, AccountRow, AddMemberInput, AdjustLimitInput, ApplicationRow, ApproveApplicationInput, Availability,
     BusinessCreditError, CreateAccountInput, CreateInvitationInput, CustomerSearchRow, Dashboard, EventRow, InvitationRow, InvoiceRow,
-    LimitChangeRow, ListAccountsParams, ListInvitationsParams, MemberRow, Paged, PublicInvitation, ResolvedAccount, SubmitApplicationInput,
+    LimitChangeRow, ListAccountsParams, ListInvitationsParams, MemberInvitation, MemberRow, Paged, PublicInvitation, ResolvedAccount, SubmitApplicationInput,
     UpdateAccountPatch,
 } from './types';
 
@@ -328,6 +328,7 @@ export class AccountsService implements OnModuleInit {
             accountId: Number(row.accountId),
             customerId: Number(row.customerId),
             role: String(row.role) as MemberRole,
+            status: String(row.status || 'active') === 'pending' ? 'pending' : 'active',
             addedBy: row.addedBy ?? null,
             createdAt: toIso(row.createdAt) || '',
             customerFirstName: row.customerFirstName ?? null,
@@ -1213,7 +1214,7 @@ export class AccountsService implements OnModuleInit {
         const rows: any[] = await this.db.query(
             `SELECT ${ACCOUNT_SELECT}, m.id AS memberId, m.role AS memberRole
              FROM ${T.member} m JOIN ${T.account} a ON a.id = m.accountId LEFT JOIN customer c ON c.id = a.customerId
-             WHERE m.customerId = ? AND a.channelId = ? ORDER BY m.createdAt ASC, m.id ASC LIMIT 1`,
+             WHERE m.customerId = ? AND a.channelId = ? AND m.status = 'active' ORDER BY m.createdAt ASC, m.id ASC LIMIT 1`,
             [Number(customerId), Number(channelId)],
         );
         if (rows?.length) {
@@ -1269,8 +1270,13 @@ export class AccountsService implements OnModuleInit {
      * 404 `no_customer` when they do not exist in the channel, 409
      * `is_owner` / `already_member` / `owns_account`. Publishes
      * `member.added` (module P e-mails the new member).
+     *
+     * With `invite: true` (the storefront path: the account holder adds a
+     * colleague) the row is `pending` and gives no access until that
+     * customer accepts it themselves (`respondToMembership`); `member.invited`
+     * is published instead and e-mails them the request.
      */
-    async addMember(accountId: number, input: AddMemberInput, actor: string | null): Promise<MemberRow> {
+    async addMember(accountId: number, input: AddMemberInput, actor: string | null, opts: { invite?: boolean } = {}): Promise<MemberRow> {
         const acc = await this.requireAccount(accountId);
         if (acc.status === 'closed') throw new BusinessCreditError(409, 'account_closed', 'A closed account cannot take members');
         const role = this.memberRoleFrom(input?.role);
@@ -1282,14 +1288,19 @@ export class AccountsService implements OnModuleInit {
             throw new BusinessCreditError(404, 'no_customer', 'No customer with that e-mail exists in this channel — ask them to register first');
         }
         if (customer.id === acc.customerId) throw new BusinessCreditError(409, 'is_owner', 'That customer is the account holder');
-        const existing = await this.db.query(`SELECT id, role FROM ${T.member} WHERE accountId = ? AND customerId = ?`, [acc.id, customer.id]);
-        if (existing?.length) throw new BusinessCreditError(409, 'already_member', 'That customer is already a member', { memberId: Number(existing[0].id), role: existing[0].role });
+        const existing = await this.db.query(`SELECT id, role, status FROM ${T.member} WHERE accountId = ? AND customerId = ?`, [acc.id, customer.id]);
+        if (existing?.length) {
+            throw new BusinessCreditError(409, 'already_member', 'That customer is already a member', {
+                memberId: Number(existing[0].id), role: existing[0].role, status: String(existing[0].status || 'active'),
+            });
+        }
         const owns = await this.getAccountForCustomer(acc.channelId, customer.id);
         if (owns && owns.status !== 'closed') throw new BusinessCreditError(409, 'owns_account', 'That customer holds their own credit account in this channel', { accountId: owns.id });
 
+        const status = opts.invite ? 'pending' : 'active';
         const res = await this.db.query(
-            `INSERT INTO ${T.member} (accountId, customerId, role, addedBy, createdAt) VALUES (?, ?, ?, ?, NOW(3))`,
-            [acc.id, customer.id, role, actor], { needInsertId: true },
+            `INSERT INTO ${T.member} (accountId, customerId, role, status, addedBy, createdAt) VALUES (?, ?, ?, ?, ?, NOW(3))`,
+            [acc.id, customer.id, role, status, actor], { needInsertId: true },
         );
         const memberId = Number(res.insertId);
         let storefrontUrl = '';
@@ -1298,14 +1309,74 @@ export class AccountsService implements OnModuleInit {
             storefrontUrl = `${await this.configService.resolveStorefrontBaseUrl(acc.channelId)}/account/credit`;
             businessName = (await this.configService.getConfig(acc.channelId)).businessName;
         } catch { /* optional */ }
-        await this.logEvent(acc.channelId, acc.id, 'member.added', {
+        await this.logEvent(acc.channelId, acc.id, opts.invite ? 'member.invited' : 'member.added', {
             memberId, accountId: acc.id, accountRef: acc.accountRef, companyName: acc.companyName, role,
             customerId: customer.id, customerEmail: customer.emailAddress, customerName: customerName(customer.firstName, customer.lastName),
             ownerName: acc.customerName, ownerEmail: acc.customerEmail, creditLimitMinor: acc.creditLimitMinor, currencyCode: acc.currencyCode,
             storefrontUrl, businessName,
         }, actor);
-        Logger.info(`Member ${customer.emailAddress} added to ${acc.accountRef || acc.id} as ${role}`, loggerCtx);
+        Logger.info(`Member ${customer.emailAddress} ${opts.invite ? 'invited to' : 'added to'} ${acc.accountRef || acc.id} as ${role}`, loggerCtx);
         return this.requireMember(acc.id, memberId);
+    }
+
+    /** Pending company-account invitations addressed to a customer in a channel. */
+    async pendingMembershipsForCustomer(channelId: number, customerId: number): Promise<MemberInvitation[]> {
+        const rows: any[] = await this.db.query(
+            `SELECT m.id, m.accountId, m.role, m.createdAt, a.accountRef, a.companyName, c.\`firstName\` AS ownerFirstName, c.\`lastName\` AS ownerLastName
+             FROM ${T.member} m JOIN ${T.account} a ON a.id = m.accountId LEFT JOIN customer c ON c.id = a.customerId
+             WHERE m.customerId = ? AND a.channelId = ? AND m.status = 'pending' AND a.status <> 'closed' ORDER BY m.createdAt ASC, m.id ASC`,
+            [Number(customerId), Number(channelId)],
+        );
+        return (rows ?? []).map(r => ({
+            id: Number(r.id), accountId: Number(r.accountId), accountRef: r.accountRef ?? null, companyName: r.companyName ?? null,
+            role: String(r.role) as MemberRole, invitedBy: customerName(r.ownerFirstName, r.ownerLastName) || null, createdAt: toIso(r.createdAt) || '',
+        }));
+    }
+
+    /**
+     * The invited customer accepts or declines a pending membership. Only
+     * that customer, in the account's channel, can answer it (404
+     * otherwise). Accepting is refused (409 `owns_account`) while they hold
+     * an open account of their own. Accept publishes `member.added`, decline
+     * removes the row and logs `member.declined`.
+     */
+    async respondToMembership(channelId: number, customerId: number, memberId: number, accept: boolean): Promise<{ member: MemberRow | null; account: AccountRow | null }> {
+        const rows: any[] = await this.db.query(
+            `SELECT m.id, m.accountId FROM ${T.member} m JOIN ${T.account} a ON a.id = m.accountId
+             WHERE m.id = ? AND m.customerId = ? AND a.channelId = ? AND m.status = 'pending'`,
+            [Number(memberId), Number(customerId), Number(channelId)],
+        );
+        if (!rows?.length) throw new BusinessCreditError(404, 'member_invitation_not_found', 'No pending invitation with that id for you');
+        const acc = await this.requireAccount(Number(rows[0].accountId));
+        const m = await this.requireMember(acc.id, Number(memberId));
+        if (!accept) {
+            await this.db.query(`DELETE FROM ${T.member} WHERE id = ? AND customerId = ? AND status = 'pending'`, [m.id, Number(customerId)]);
+            await this.logEvent(acc.channelId, acc.id, 'member.declined', {
+                memberId: m.id, accountId: acc.id, accountRef: acc.accountRef, customerId: m.customerId, customerEmail: m.customerEmail, role: m.role,
+            }, `customer:${m.customerEmail}`);
+            return { member: null, account: null };
+        }
+        if (acc.status === 'closed') throw new BusinessCreditError(409, 'account_closed', 'That account is closed');
+        const owns = await this.getAccountForCustomer(acc.channelId, Number(customerId));
+        if (owns && owns.status !== 'closed') throw new BusinessCreditError(409, 'owns_account', 'You hold your own credit account in this channel');
+        const res = await this.db.query(
+            `UPDATE ${T.member} SET status = 'active' WHERE id = ? AND customerId = ? AND status = 'pending'`, [m.id, Number(customerId)], { needAffected: true },
+        );
+        if (Number(res?.affectedRows ?? res?.rowCount ?? 1) === 0) throw new BusinessCreditError(404, 'member_invitation_not_found', 'No pending invitation with that id for you');
+        let storefrontUrl = '';
+        let businessName: string | null = null;
+        try {
+            storefrontUrl = `${await this.configService.resolveStorefrontBaseUrl(acc.channelId)}/account/credit`;
+            businessName = (await this.configService.getConfig(acc.channelId)).businessName;
+        } catch { /* optional */ }
+        await this.logEvent(acc.channelId, acc.id, 'member.added', {
+            memberId: m.id, accountId: acc.id, accountRef: acc.accountRef, companyName: acc.companyName, role: m.role,
+            customerId: m.customerId, customerEmail: m.customerEmail, customerName: m.customerName,
+            ownerName: acc.customerName, ownerEmail: acc.customerEmail, creditLimitMinor: acc.creditLimitMinor, currencyCode: acc.currencyCode,
+            storefrontUrl, businessName, accepted: true,
+        }, `customer:${m.customerEmail}`);
+        Logger.info(`Member ${m.customerEmail} accepted ${acc.accountRef || acc.id} as ${m.role}`, loggerCtx);
+        return { member: await this.requireMember(acc.id, m.id), account: await this.requireAccount(acc.id) };
     }
 
     async updateMemberRole(accountId: number, memberId: number, role: MemberRole | string, actor: string | null): Promise<MemberRow> {

@@ -2,7 +2,7 @@ import { adapterFor } from '@huloglobal/vendure-licence-sdk';
 import { Injectable, OnModuleInit } from '@nestjs/common';
 import { EventBus, Logger, TransactionalConnection } from '@vendure/core';
 
-import { AccountsService, BusinessCreditEvent, ConfigService, PUBLISHED_EVENT_TYPES } from '../accounts';
+import { AccountsService, BusinessCreditError, BusinessCreditEvent, ConfigService, PUBLISHED_EVENT_TYPES } from '../accounts';
 import { INVOICE_STATUSES, InvoiceStatus, LedgerKind, PLAN_STATUSES, PlanStatus, SETTLEMENT_METHODS, SETTLEMENT_STATUSES, SettlementMethod, T, ensureBusinessCreditSchema } from '../schema';
 import { getPluginOptions, hasPremium, noteLocked } from '../runtime';
 import { getStripeKeyForChannelId } from '../stripe-key';
@@ -349,6 +349,18 @@ export class SettlementsService implements OnModuleInit {
     }
 
     // ── Writes ──────────────────────────────────────────────────────
+    /** Money movements on one account run one at a time (cross-process lock, waits up to 30 s; then 409 `account_busy`). */
+    private async underAccountLock<R>(accountId: number, fn: () => Promise<R>): Promise<R> {
+        try {
+            return await this.accounts.withAccountLock(accountId, fn, 30);
+        } catch (e: any) {
+            if (e instanceof BusinessCreditError && e.code === 'account_busy') {
+                throw new SettlementsError('account_busy', 'Another payment on this account is being processed — please try again', 409);
+            }
+            throw e;
+        }
+    }
+
     private async insertLedger(row: {
         accountId: number; channelId: number; kind: LedgerKind; amountMinor: number; currencyCode: string;
         invoiceId?: number | null; settlementId?: number | null; orderId?: number | null; reference?: string | null; note?: string | null; actorName?: string | null;
@@ -410,6 +422,12 @@ export class SettlementsService implements OnModuleInit {
      * credit is left alone — call `applyCreditBalance` for that.
      */
     async recordSettlement(accountId: number, input: RecordSettlementInput, actor = 'admin'): Promise<RecordSettlementResult> {
+        // Same per-account lock as applyCreditBalance: the open balances the
+        // allocation is planned from cannot change underneath it.
+        return this.underAccountLock(accountId, () => this.recordSettlementLocked(accountId, input, actor));
+    }
+
+    private async recordSettlementLocked(accountId: number, input: RecordSettlementInput, actor: string): Promise<RecordSettlementResult> {
         const method = String(input?.method || '') as SettlementMethod;
         if (!(SETTLEMENT_METHODS as readonly string[]).includes(method)) {
             throw new SettlementsError('invalid_method', `Unknown settlement method "${input?.method}"`, 400, { methods: SETTLEMENT_METHODS });
@@ -489,8 +507,20 @@ export class SettlementsService implements OnModuleInit {
         return { settlement: await this.getSettlement(settlementId), duplicate: false, paidInvoiceIds };
     }
 
-    /** Move unallocated settlement money onto open invoices, oldest first. */
+    /**
+     * Move unallocated settlement money onto open invoices, oldest first.
+     *
+     * Runs under the per-account lock (the invoice.issued subscriber, a
+     * deposit, a top-up webhook, the daily pass and the admin button can all
+     * fire together), and each settlement's money is claimed with a
+     * conditional decrement before anything is booked, so the same held
+     * funds can never settle more than their amount.
+     */
     async applyCreditBalance(accountId: number, actor = 'system'): Promise<ApplyCreditResult> {
+        return this.underAccountLock(accountId, () => this.applyCreditBalanceLocked(accountId, actor));
+    }
+
+    private async applyCreditBalanceLocked(accountId: number, actor: string): Promise<ApplyCreditResult> {
         const result: ApplyCreditResult = { appliedMinor: 0, allocations: [] };
         const credits: any[] = await this.db.query(
             `SELECT * FROM ${T.settlement} WHERE accountId = ? AND status = 'completed' AND unallocatedMinor > 0 ORDER BY receivedAt ASC, id ASC`, [accountId],
@@ -503,6 +533,16 @@ export class SettlementsService implements OnModuleInit {
             const s = mapSettlementRow(raw);
             const alloc = allocateOldestFirst(s.unallocatedMinor, open);
             if (!alloc.allocations.length) break;
+            // Claim the money first: only a row that still holds it moves on.
+            const take = alloc.allocations.reduce((sum, a) => sum + a.amountMinor, 0);
+            const claim = await this.db.query(
+                `UPDATE ${T.settlement} SET unallocatedMinor = unallocatedMinor - ?, updatedAt = NOW(3) WHERE id = ? AND status = 'completed' AND unallocatedMinor >= ?`,
+                [take, s.id, take], { needAffected: true },
+            );
+            if (Number(claim?.affectedRows ?? claim?.rowCount ?? 1) === 0) {
+                Logger.warn(`Settlement #${s.id} no longer holds ${take}; skipped (applied elsewhere)`, loggerCtx);
+                continue;
+            }
             const byId = new Map(open.map(i => [i.id, i]));
             for (const a of alloc.allocations) {
                 const inv = byId.get(a.invoiceId)!;
@@ -529,8 +569,8 @@ export class SettlementsService implements OnModuleInit {
                 if (existing) existing.amountMinor += a.amountMinor; else merged.push({ invoiceId: a.invoiceId, amountMinor: a.amountMinor });
             }
             await this.db.query(
-                `UPDATE ${T.settlement} SET allocations = ?, unallocatedMinor = ?, updatedAt = NOW(3) WHERE id = ?`,
-                [JSON.stringify(merged), alloc.unallocatedMinor, s.id],
+                `UPDATE ${T.settlement} SET allocations = ?, updatedAt = NOW(3) WHERE id = ?`,
+                [JSON.stringify(merged), s.id],
             );
             await this.publish('settlement.credit_applied', account.channelId, accountId, {
                 settlementId: s.id, allocations: alloc.allocations, remainingUnallocatedMinor: alloc.unallocatedMinor,
@@ -633,6 +673,11 @@ export class SettlementsService implements OnModuleInit {
     async refundSettlement(settlementId: number, amountMinor: number, note: string | null | undefined, actor = 'admin'): Promise<SettlementRow> {
         const amount = Math.floor(num(amountMinor, NaN));
         if (!Number.isFinite(amount) || amount <= 0) throw new SettlementsError('invalid_amount', 'Refund must be a positive integer in minor units', 400);
+        const { accountId } = await this.getSettlement(settlementId);
+        return this.underAccountLock(accountId, () => this.refundSettlementLocked(settlementId, amount, note, actor));
+    }
+
+    private async refundSettlementLocked(settlementId: number, amount: number, note: string | null | undefined, actor: string): Promise<SettlementRow> {
         const s = await this.getSettlement(settlementId);
         if (s.status !== 'completed') throw new SettlementsError('settlement_not_refundable', `Settlement ${s.id} is ${s.status}`, 409);
         if (s.method === 'write_off') throw new SettlementsError('settlement_not_refundable', 'A write-off cannot be refunded', 409);

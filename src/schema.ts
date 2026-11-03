@@ -395,6 +395,8 @@ export async function ensureBusinessCreditSchema(db: DbAdapter): Promise<void> {
     await addIndexIfMissing(db, T.event, 'idx_bce_channel_created', '(channelId, createdAt)');
     await addIndexIfMissing(db, T.loyaltyTx, 'idx_bclt_channel_created', '(channelId, createdAt)');
     await addIndexIfMissing(db, T.settlement, 'uq_bcs_provider_ref', '(providerRef)', true);
+    // 0.4.2 — a member added from the storefront is `pending` until they accept
+    await addColumnIfMissing(db, T.member, 'status', "VARCHAR(16) NOT NULL DEFAULT 'active'");
     ensured = true;
 }
 

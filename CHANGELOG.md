@@ -5,6 +5,15 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and this project
 adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] - 2026-11-03
+
+### Security
+- **Held funds could settle several invoices at once.** `applyCreditBalance` (run by the `invoice.issued` subscriber, deposits, top-up webhooks, the daily pass and *Apply credit*) read each settlement's unallocated money and wrote it back afterwards with no lock, so concurrent passes applied the same funds repeatedly — six simultaneous passes turned 80.00 of held funds into 480.00 of invoice payments. It now runs under the per-account database lock and claims each settlement's money with a conditional decrement (`unallocatedMinor >= ?`) before booking anything. `recordSettlement` and `refundSettlement` take the same lock, so a payment or refund cannot interleave with an application on the same account. A lock held elsewhere for more than 30 s answers 409 `account_busy` (Stripe retries the webhook).
+- **Members were enrolled without their consent.** An account holder could add any registered customer of the channel by e-mail from the storefront; that customer was switched onto the holder's company account at once (losing their own storefront application path) and the response disclosed their name and customer id. A storefront addition is now an invitation: the member row is `pending`, gives no access and shows only the typed e-mail until that customer accepts it themselves (`POST my/memberships/:memberId/accept`, or `.../decline`; listed by `GET my/memberships` and in `GET my/account` as `memberInvitations`). New e-mail `member_invited`; `member_added` is sent on acceptance. Existing members stay active; admin additions are unchanged. **Storefronts that offer member management need an accept / decline control for invitees.**
+
+### Added
+- `business_credit_member.status` (`active` / `pending`, default `active`), added on boot. Events `member.invited` (published) and `member.declined` (audit only).
+
 ## [0.4.1] — 2026-10-28
 
 ### Changed

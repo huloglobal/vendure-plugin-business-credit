@@ -1131,5 +1131,34 @@ run('@huloglobal/vendure-plugin-business-credit (MariaDB)', () => {
         const again = await eligibility();
         expect(again?.isEligible).toBe(false);
         expect(again?.eligibilityMessage).toMatch(/exceeds your available credit of \S*80\.00/);
+        prepaidAccountId = prepaidId;
+    });
+
+    let prepaidAccountId: number;
+
+    it('held funds applied by concurrent passes settle each pound once (no double application)', async () => {
+        await clearCart();
+        const acc = (await admin('GET', `accounts/${prepaidAccountId}`)).body.account;
+        expect((await admin('GET', `accounts/${prepaidAccountId}/funds`)).body.fundsHeldMinor).toBe(8000);
+        // Two open invoices of 8000 each, inserted directly so no invoice.issued
+        // event applies the funds before the concurrent passes below do.
+        const ids: number[] = [];
+        for (const n of ['INV-RACE-1', 'INV-RACE-2']) {
+            const r = await raw().query(
+                `INSERT INTO business_credit_invoice (accountId, channelId, customerId, invoiceNumber, currencyCode, amountMinor, status, issuedAt, dueAt, createdAt, updatedAt)
+                 VALUES (?, ?, ?, ?, ?, 8000, 'open', NOW(3), DATE_ADD(NOW(3), INTERVAL 30 DAY), NOW(3), NOW(3))`,
+                [prepaidAccountId, acc.channelId, acc.customerId, n, currency],
+            );
+            ids.push(Number(r.insertId));
+        }
+        const passes = await Promise.all(Array.from({ length: 6 }, () => admin('POST', `accounts/${prepaidAccountId}/apply-credit`)));
+        for (const p of passes) expect([200, 201]).toContain(p.status);
+        const rows: any[] = await raw().query(`SELECT id, paidMinor, status FROM business_credit_invoice WHERE id IN (?, ?) ORDER BY id`, ids);
+        const paidTotal = rows.reduce((s, r) => s + Number(r.paidMinor), 0);
+        expect(paidTotal).toBe(8000);
+        expect(passes.reduce((s, p) => s + Number(p.body.appliedMinor || 0), 0)).toBe(8000);
+        expect((await admin('GET', `accounts/${prepaidAccountId}/funds`)).body.fundsHeldMinor).toBe(0);
+        const [led] = await raw().query(`SELECT COALESCE(SUM(amountMinor), 0) AS bal FROM business_credit_ledger WHERE accountId = ? AND kind = 'payment' AND invoiceId IN (?, ?)`, [prepaidAccountId, ...ids]);
+        expect(Number(led.bal)).toBe(-8000);
     });
 });

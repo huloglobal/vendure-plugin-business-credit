@@ -288,13 +288,19 @@ account raises the invoice on the company's account (the invoice's
   `bad_role`). Members get 403 on these routes; the per-channel switch
   *Allow member management* (`allowMemberManagement`) turns them off with
   403 `member_management_disabled`, and `GET my/account` reports it as
-  `memberManagement`. A new member is emailed `member_added`.
+  `memberManagement`. Adding from the storefront is an **invitation**: the
+  row is `pending` (shown to the holder with the e-mail only, no name) and
+  gives no access until the colleague, signed in, accepts it with
+  `POST /business-credit/my/memberships/:memberId/accept` (or `.../decline`);
+  `GET my/memberships` and `GET my/account` (`memberInvitations`) list what
+  is waiting for them. The invitee is emailed `member_invited`, and
+  `member_added` once they accept.
 - **Admin:** the *Members* card on the account page, or
   `GET /business-credit/accounts/:id/members`, `POST accounts/:id/members
   { email | customerId, role }`, `POST accounts/:id/members/:memberId
   { role }` and `DELETE accounts/:id/members/:memberId`. Admins are not
   bound by the channel switch.
-- Events `member.added`, `member.role_changed` and `member.removed` land in
+- Events `member.invited`, `member.added`, `member.declined`, `member.role_changed` and `member.removed` land in
   the account's audit log. Premium feature `members` (the storefront
   management routes answer 402 without a licence; admins can always manage).
 
@@ -627,6 +633,7 @@ Seventeen kinds, all plain text wrapped in a small branded HTML shell
 | `invitation` | To the invitee: business name, limit, terms, your message, the accept link and the expiry. Sent again on *Resend*. |
 | `invitation_accepted` | To the notify address: who accepted, on what terms. |
 | `member_added` | To the colleague added to a company account: which account, their role, a link to the account area. |
+| `member_invited` | To a colleague the account holder invited from the storefront: who asked, which account, the role, a link to accept or decline. |
 | `plan_created` | To the customer: the instalment schedule, your note, the invoice link. |
 | `plan_requested` | To the notify address: which invoice, how many instalments, the customer's message. |
 | `review_due` | To the notify address: the account whose review date has passed, its limit and availability. |
