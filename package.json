@@ -1,8 +1,8 @@
 {
   "name": "@huloglobal/vendure-plugin-business-credit",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "description": "Trade credit for Vendure B2B: credit applications, limits and net terms, Pay on Account at checkout, invoices, settlements, statements, reminders and late fees, prepaid funds, company accounts, payment plans and reward points.",
-  "license": "AGPL-3.0-or-later",
+  "license": "AGPL-3.0-only",
   "author": "Wayne Garrison <wayne@garrison.me.uk>",
   "homepage": "https://huloglobal.com/vendure-plugins/business-credit/",
   "bugs": {
