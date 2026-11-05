@@ -3,6 +3,7 @@ import { AdministratorService, Ctx, Logger, Permission, RequestContext } from '@
 import type { Request, Response } from 'express';
 
 import { ConfigService } from '../accounts';
+import { noStore } from '../no-store';
 import type { RequestWithRawBody } from '../raw-body.middleware';
 import { hasPremium } from '../runtime';
 import { SettlementsService } from './settlements.service';
@@ -321,6 +322,7 @@ export class SettlementsController {
 
     @Get('accounts/:id/statement.html')
     async statementHtml(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Query('from') from?: string, @Query('to') to?: string) {
+        noStore(res);
         if (denyUnlessAdmin(ctx, res, false)) return;
         try {
             const period = clampStatementPeriod({ from, to });
@@ -334,6 +336,7 @@ export class SettlementsController {
     // ── Export (premium) ────────────────────────────────────────────
     @Get('export/:kind.csv')
     async exportCsv(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('kind') kind: string, @Query() q: Record<string, any>) {
+        noStore(res);
         if (denyUnlessAdmin(ctx, res, false)) return;
         try {
             const csv = await this.settlements.exportCsv(kind as ExportKind, { ...this.invoiceFilters(q || {}), ...this.settlementFilters(q || {}), status: q?.status || undefined });

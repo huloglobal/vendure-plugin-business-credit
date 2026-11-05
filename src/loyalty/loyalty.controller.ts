@@ -2,6 +2,7 @@ import { Body, Controller, Get, Param, Post, Query, Res } from '@nestjs/common';
 import { AdministratorService, Ctx, CustomerService, Permission, RequestContext } from '@vendure/core';
 import type { Response } from 'express';
 
+import { noStore } from '../no-store';
 import { hasPremium } from '../runtime';
 import { LoyaltyTxKind } from '../schema';
 import { LoyaltyCron } from './loyalty.cron';
@@ -177,6 +178,7 @@ export class LoyaltyController {
 
     @Get('export.csv')
     async exportCsv(@Ctx() ctx: RequestContext, @Res() res: Response, @Query() q: Record<string, any>) {
+        noStore(res);
         if (denyUnlessAdmin(ctx, res, false)) return;
         try {
             const kind: LoyaltyExportKind = q?.kind === 'transactions' ? 'transactions' : 'accounts';

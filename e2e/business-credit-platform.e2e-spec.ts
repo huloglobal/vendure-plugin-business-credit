@@ -1242,6 +1242,7 @@ run('@huloglobal/vendure-plugin-business-credit 0.3.0 platform (MariaDB)', () =>
         const csvA = await admin('GET', 'loyalty/export.csv?kind=accounts');
         expect(csvA.status).toBe(200);
         expect(csvA.headers.get('content-type')).toMatch(/text\/csv/);
+        expect(csvA.headers.get('cache-control')).toBe('private, no-store');
         expect(csvA.text.split('\n')[0]).toMatch(/^id,channelId,customerId,customerName,customerEmail,balancePoints/);
         expect(csvA.text).toContain(LOYAL_EMAIL);
         const csvT = await admin('GET', `loyalty/export.csv?kind=transactions&customerId=${customerId}`);

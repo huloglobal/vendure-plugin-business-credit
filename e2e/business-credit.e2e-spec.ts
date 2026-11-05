@@ -734,6 +734,7 @@ run('@huloglobal/vendure-plugin-business-credit (MariaDB)', () => {
         expect(invoices.status).toBe(200);
         expect(invoices.headers.get('content-type')).toMatch(/text\/csv/);
         expect(invoices.headers.get('content-disposition')).toMatch(/business-credit-invoices-/);
+        expect(invoices.headers.get('cache-control')).toBe('private, no-store');
         const invLines = invoices.text.trim().split('\r\n');
         expect(invLines[0]).toMatch(/^id,invoiceNumber,accountId,/);
         expect(invLines.length).toBe(3);
@@ -755,6 +756,7 @@ run('@huloglobal/vendure-plugin-business-credit (MariaDB)', () => {
         expect(ledLines[ledLines.length - 1].endsWith(',-1000')).toBe(true); // running balance
         const noAccount = await admin('GET', 'export/ledger.csv');
         expect(noAccount.status).toBe(400);
+        expect(noAccount.headers.get('cache-control')).toBe('private, no-store');
     });
 
     it('statement lines balance to the ledger, for the admin and the customer', async () => {
@@ -783,6 +785,7 @@ run('@huloglobal/vendure-plugin-business-credit (MariaDB)', () => {
         const html = await admin('GET', `accounts/${accountId}/statement.html?from=${from}&to=${to}`);
         expect(html.status).toBe(200);
         expect(html.headers.get('content-type')).toMatch(/text\/html/);
+        expect(html.headers.get('cache-control')).toBe('private, no-store');
         expect(html.text).toMatch(/HULO Test Ltd/);
         expect(html.text).toMatch(/INV-000002/);
 

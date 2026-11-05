@@ -72,7 +72,7 @@ export class BusinessCreditService implements OnModuleInit, OnApplicationBootstr
         return adapterFor(this.connection.rawConnection);
     }
 
-    private licenceStore = new LicenceStore((sql, params) => this.db.query(sql, params));
+    private licenceStore = new LicenceStore((sql, params, opts) => this.db.query(sql, params, opts));
 
     /** Shared `hulo_plugin_prefs` rows for this plugin (digest settings, trial lead email). */
     readonly prefs = new PluginPrefs((sql, params, opts) => this.db.query(sql, params, opts), PLUGIN_ID);

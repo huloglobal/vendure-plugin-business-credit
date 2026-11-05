@@ -397,7 +397,7 @@ export class DunningService implements OnModuleInit {
                             const r: any = await this.db.query(
                                 `UPDATE ${T.account} SET status = 'suspended', holdReason = ?, suspendedAt = NOW(3), updatedAt = NOW(3)
                                  WHERE id = ? AND status = 'active'`,
-                                [reason.slice(0, 255), accountId],
+                                [reason.slice(0, 255), accountId], { needAffected: true },
                             );
                             if (r && typeof r.affectedRows === 'number' && r.affectedRows === 0) continue;
                             for (const inv of invoices) if (inv.accountId === accountId) inv.accountStatus = 'suspended';
@@ -728,7 +728,7 @@ export class DunningService implements OnModuleInit {
         );
         let n = 0;
         for (const r of rows ?? []) {
-            const res: any = await this.db.query(`UPDATE ${T.invitation} SET status = 'expired', updatedAt = NOW(3) WHERE id = ? AND status = 'pending'`, [r.id]);
+            const res: any = await this.db.query(`UPDATE ${T.invitation} SET status = 'expired', updatedAt = NOW(3) WHERE id = ? AND status = 'pending'`, [r.id], { needAffected: true });
             if (res && typeof res.affectedRows === 'number' && res.affectedRows === 0) continue;
             n++;
             await this.accounts.logEvent(Number(r.channelId), null, 'invitation.expired', {

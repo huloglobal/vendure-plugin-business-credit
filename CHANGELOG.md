@@ -5,6 +5,26 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and this project
 adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.4] — 2026-11-04
+
+### Security
+- **Admin downloads are no longer kept by CDNs.** The CSV exports (`GET /business-credit/export/:kind.csv`, `GET /business-credit/loyalty/export.csv`) and the printable statement (`GET /business-credit/accounts/:id/statement.html`) now send `Cache-Control: private, no-store`, on their refusals and errors too. They used to send no caching header, so a CDN that caches by file extension (Cloudflare caches `.csv` by default, even for a signed-in request) could store one admin's export and serve it to anyone who asked for the same URL. If your admin API is behind a CDN, purge any `/business-credit/` CSV files it may already hold.
+
+### Fixed
+- **PostgreSQL: the checks that stop double processing now hold.** With licence SDK 0.15.3 or older, every conditional `UPDATE` on Postgres reported 2 affected rows. The checks that stop two requests or two runs doing the same work at the same moment therefore always passed. On Postgres:
+  - two redemptions at the same moment could spend the same loyalty points, and one redemption could be given back twice;
+  - overlapping runs could allocate a settlement's money twice, book a period's late fee twice, or send the same statement twice;
+  - two invoices created at the same moment could get the same number.
+
+  The plugin now requires licence SDK `^0.15.4`, which reports the real count. The auto-suspend and invitation-expiry steps now ask for the count too, so overlapping dunning runs no longer send a second suspension e-mail. MySQL and MariaDB were not affected.
+- PostgreSQL: the first weekly report is no longer skipped (it used to start a week late; fixed in licence SDK 0.15.4).
+- **PostgreSQL: a licence key activated in the admin is now stored.** The plugin's licence store left out the conflict column that the Postgres upsert needs, so saving a key failed. Pasting a key into the admin applied it, answered with a server error and did not store it, so the plugin was unlicensed again after a restart. A key bought from the admin, which installs itself, was not stored either. MySQL and MariaDB were not affected.
+
+### Package metadata
+- `homepage` is now the product page, https://huloglobal.com/vendure-plugins/business-credit/. The `repository` and `bugs` links pointed at a private GitHub repository that visitors cannot open: `repository` is removed and `bugs` is support@huloglobal.com.
+- A shorter `description` that npm shows in full (npm cuts descriptions at 255 characters).
+- The npm package no longer includes the plugin's compiled unit tests.
+
 ## [0.4.3] — 2026-11-04
 
 ### Documentation

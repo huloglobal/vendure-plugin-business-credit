@@ -1,4 +1,4 @@
-<p align="center"><a href="https://huloglobal.com/vendure-plugins/business-credit/"><img src="https://huloglobal.com/vendure-plugins/logos/business-credit.svg" width="96" height="96" alt="HULO Business Credit logo"></a></p>
+<p align="center"><a href="https://huloglobal.com/vendure-plugins/business-credit/"><img src="https://huloglobal.com/vendure-plugins/logos/business-credit.svg?v=2" width="96" height="96" alt="HULO Business Credit logo"></a></p>
 
 # @huloglobal/vendure-plugin-business-credit
 
