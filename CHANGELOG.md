@@ -5,6 +5,60 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and this project
 adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] — 2026-11-13
+
+Parity with the WordPress editions (HULO Business Credit / Business Credit Pro): what is free on WordPress is
+free here too, the weekly report and the setup checklist move to the licensed tier, and the WordPress-only
+features are ported.
+
+### Changed — tiers
+- **Free now:** credit applications from the storefront (`POST /business-credit/my/apply`; the per-channel
+  switch still turns them off, and auto-approval rules stay licensed), and **paying one invoice online** — a
+  Stripe pay link for a single invoice from the admin or the storefront. A link covering several invoices at
+  once and card top-ups stay licensed (`card_pay_links`). `GET my/invoices` and `GET my/invoices/:id` report
+  `cardPayLinks: true` and a new `multiInvoicePayLinks`.
+- **Licensed now:** the **weekly e-mail report** and the **setup checklist** (`weekly_report`,
+  `setup_checklist`; also during the 14-day evaluation). On the free tier the report is not sent, and
+  `setup`, `digest/preview`, `digest/send-test` and `POST digest/settings` answer 402; `GET digest/settings`
+  still reads with `locked: true`. When a licence lapses both stop at the next hourly check; settings and
+  history are kept and apply again with a licence.
+- `PREMIUM_FEATURES` no longer lists `storefront_applications` and adds `weekly_report` and
+  `setup_checklist`; the order (and so the first five shown in the banner) is now automatic reminders, late
+  fees, auto-suspend, statement e-mails, payment plans.
+
+### Added
+- **Invoices raised by hand** (free): `POST /business-credit/accounts/:id/invoices` with typed lines
+  (`description`, `quantity`, `unitPriceMinor`), PO, terms, an internal note, `overrideLimit` and `sendEmail`;
+  *Raise invoice* on the account's Invoices pane. The invoice has no order (`orderId: null`, `source: 'manual'`,
+  `lines`), is decided under the per-account lock with the same rules as Pay on Account and joins the
+  account's exposure at once. The admin may override `over_limit`, `overdue_hold` and `po_required` (recorded
+  on `invoice.issued`), never a suspended, pending or closed account. Held funds are applied to it, and the
+  `invoice_issued` e-mail lists its lines. New column `business_credit_invoice.lineItems` (added on upgrade).
+- **One-click reminder** (free): `POST /business-credit/invoices/:id/remind` and *Remind* on every open
+  invoice e-mail a payment reminder now (before due / due today / overdue, or the next instalment of a plan)
+  without touching the automatic schedule; a second one within a minute is refused (409 `recently_reminded`).
+- **Points on invoices raised by hand** (licensed `loyalty`): earned once, when the invoice is paid in full,
+  on its amount less any points redeemed against it.
+- **Redeem points against an invoice** (licensed `loyalty`): `GET /business-credit/my/loyalty/invoices/:id`
+  (what may be spent) and `POST /business-credit/my/loyalty/redeem-invoice { invoiceId, points }` — the value
+  is booked as a `credit_note` settlement on the invoice; owners and buyers only. New column
+  `business_credit_loyalty_tx.invoiceId` (added on upgrade).
+- **Rate limits** (per server process): storefront applications 5 an hour per customer and 20 an hour per IP;
+  colleague invitations 5 an hour and 20 a day per account; the public invitation-token lookup 30 a minute per
+  IP; accepting an invitation 10 tries per 10 minutes. Over the limit: 429 `rate_limited` with `Retry-After`.
+
+### Fixed
+- The **review-due e-mail** to the merchant was sent on the free tier through the event path although the
+  daily pass treats it as licensed. It is now licensed throughout, as in the WordPress edition; the review
+  flag stays free.
+
+### Documentation
+- The README and the admin page now say that **company members added by an admin are free**; only the
+  account holder inviting colleagues from the storefront is licensed (`members`). The README states that
+  the plugin ships a storefront REST API, not storefront pages, and documents everything above. The
+  `invoice_issued` e-mail now opens with `{{invoiceIntro}}` (the order thank-you, or "We have raised the
+  invoice below" for an invoice raised by hand), lists `{{lineItems}}`, and says "Available credit now".
+
 ## [0.4.6] — 2026-11-13
 
 ### Security
