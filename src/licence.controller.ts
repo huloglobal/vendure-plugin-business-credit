@@ -1,14 +1,14 @@
 import { Body, Controller, Get, Post, Query, Res } from '@nestjs/common';
 import { Ctx, Permission, RequestContext } from '@vendure/core';
 import { Response } from 'express';
-import { describeLicence, evalInstanceId, performSelfUpdate, selfUpdateEnv } from '@huloglobal/vendure-licence-sdk';
+import { describeLicence, evalInstanceId, performSelfUpdate, selfUpdateEnv, isAdminApiSession } from '@huloglobal/vendure-licence-sdk';
 import { BusinessCreditPlugin, getOptions } from './plugin';
 import { BusinessCreditService } from './business-credit.service';
 import { BUY_URL, premiumFeatureLabels } from './runtime';
 
 function denyUnlessAdmin(ctx: RequestContext, res: Response, write: boolean): boolean {
     const needed = write ? [Permission.UpdateOrder] : [Permission.ReadOrder];
-    if (!ctx.userHasPermissions(needed)) {
+    if (!isAdminApiSession(ctx) || !ctx.userHasPermissions(needed)) {
         res.status(403).json({ error: 'forbidden' });
         return true;
     }
@@ -18,7 +18,7 @@ function denyUnlessAdmin(ctx: RequestContext, res: Response, write: boolean): bo
 /** The page's own permissions (what the nav item and the feature controllers use): reads ReadCustomer, settings writes UpdateCustomer. */
 function denyUnlessCustomerAdmin(ctx: RequestContext, res: Response, write: boolean): boolean {
     const needed = write ? [Permission.UpdateCustomer] : [Permission.ReadCustomer];
-    if (!ctx.userHasPermissions(needed)) {
+    if (!isAdminApiSession(ctx) || !ctx.userHasPermissions(needed)) {
         res.status(403).json({ error: 'forbidden' });
         return true;
     }

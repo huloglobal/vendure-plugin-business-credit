@@ -7,11 +7,12 @@ import { DunningCron } from './dunning.cron';
 import { DunningService } from './dunning.service';
 import { MailerService } from './mailer.service';
 import { EMAIL_KINDS, isEmailKind } from './types';
+import { isAdminApiSession } from '@huloglobal/vendure-licence-sdk';
 
 /** Customer-level permissions: reads need ReadCustomer, actions need UpdateCustomer. */
 function denyUnlessAdmin(ctx: RequestContext, res: Response, write: boolean): boolean {
     const needed = write ? [Permission.UpdateCustomer] : [Permission.ReadCustomer];
-    if (!ctx.userHasPermissions(needed)) {
+    if (!isAdminApiSession(ctx) || !ctx.userHasPermissions(needed)) {
         res.status(403).json({ error: 'forbidden' });
         return true;
     }

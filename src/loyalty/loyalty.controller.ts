@@ -9,11 +9,12 @@ import { LoyaltyCron } from './loyalty.cron';
 import { DEFAULT_TIERS, redeemValueMinor } from './loyalty-math';
 import { LoyaltyService } from './loyalty.service';
 import { LoyaltyError, LoyaltyExportKind, LoyaltyTxStatus } from './types';
+import { isAdminApiSession } from '@huloglobal/vendure-licence-sdk';
 
 /** Customer-level permissions: reads need ReadCustomer, actions UpdateCustomer. */
 function denyUnlessAdmin(ctx: RequestContext, res: Response, write: boolean): boolean {
     const needed = write ? [Permission.UpdateCustomer] : [Permission.ReadCustomer];
-    if (!ctx.userHasPermissions(needed)) {
+    if (!isAdminApiSession(ctx) || !ctx.userHasPermissions(needed)) {
         res.status(403).json({ error: 'forbidden' });
         return true;
     }

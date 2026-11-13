@@ -9,13 +9,14 @@ import { hasPremium } from '../runtime';
 import { SettlementsService } from './settlements.service';
 import { MAX_STATEMENT_DAYS, StatementsService, clampStatementPeriod } from './statements.service';
 import { ExportKind, InvoiceFilters, PlanFilters, SettlementFilters, SettlementsError } from './types';
+import { isAdminApiSession } from '@huloglobal/vendure-licence-sdk';
 
 const loggerCtx = 'BusinessCredit:Settlements';
 
 /** Customer-level permissions: reads need ReadCustomer, actions UpdateCustomer. */
 function denyUnlessAdmin(ctx: RequestContext, res: Response, write: boolean): boolean {
     const needed = write ? [Permission.UpdateCustomer] : [Permission.ReadCustomer];
-    if (!ctx.userHasPermissions(needed)) {
+    if (!isAdminApiSession(ctx) || !ctx.userHasPermissions(needed)) {
         res.status(403).json({ error: 'forbidden' });
         return true;
     }
