@@ -55,7 +55,7 @@ const EMAIL_KINDS: Array<{ key: string; label: string; premium: boolean }> = [
     { key: 'member_invited', label: 'Team member invited (pending)', premium: true },
     { key: 'plan_created', label: 'Payment plan created', premium: true },
     { key: 'plan_requested', label: 'Payment plan requested (to you)', premium: true },
-    { key: 'review_due', label: 'Account review due (to you)', premium: false },
+    { key: 'review_due', label: 'Account review due (to you)', premium: true },
     { key: 'tier_changed', label: 'Loyalty tier changed', premium: true },
 ];
 const INVITATION_STATUSES: Array<{ key: string; label: string }> = [
@@ -395,12 +395,13 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                             <div class="subsection-title">What is active</div>
                             <ul class="feature-list">
                                 <li><span class="status-dot on"></span> Accounts, limits with temporary increases, audit trail</li>
-                                <li><span class="status-dot on"></span> Pay-on-Account payment method + eligibility checker, invoices with net terms</li>
+                                <li><span class="status-dot on"></span> Pay-on-Account payment method + eligibility checker, invoices with net terms, invoices raised by hand with lines</li>
                                 <li><span class="status-dot on"></span> Manual settlements with automatic allocation, prepaid funds (deposits, withdrawals), ledger, statements</li>
-                                <li><span class="status-dot" [class.on]="!premiumLocked"></span> Card pay links via Stripe <span class="mini-chip" *ngIf="premiumLocked">licence required</span></li>
-                                <li><span class="status-dot" [class.on]="!premiumLocked"></span> Reminders and dunning emails, late fees, auto-suspend, statement emails <span class="mini-chip" *ngIf="premiumLocked">licence required</span></li>
-                                <li><span class="status-dot" [class.on]="!premiumLocked"></span> CSV exports, storefront credit applications <span class="mini-chip" *ngIf="premiumLocked">licence required</span></li>
-                                <li><span class="status-dot" [class.on]="!premiumLocked"></span> Invitations, auto-approval, multi-user accounts, payment plans, loyalty points <span class="mini-chip" *ngIf="premiumLocked">licence required</span></li>
+                                <li><span class="status-dot on"></span> Storefront credit applications, paying one invoice online by card, one-click reminders, company members added by an admin</li>
+                                <li><span class="status-dot" [class.on]="!premiumLocked"></span> Automatic reminders and dunning emails, late fees, auto-suspend, statement emails <span class="mini-chip" *ngIf="premiumLocked">licence required</span></li>
+                                <li><span class="status-dot" [class.on]="!premiumLocked"></span> Card pay links for several invoices, card top-ups, CSV exports <span class="mini-chip" *ngIf="premiumLocked">licence required</span></li>
+                                <li><span class="status-dot" [class.on]="!premiumLocked"></span> Invitations, auto-approval, storefront team management, payment plans, loyalty points (incl. against invoices) <span class="mini-chip" *ngIf="premiumLocked">licence required</span></li>
+                                <li><span class="status-dot" [class.on]="!premiumLocked"></span> Weekly e-mail report and set-up checklist <span class="mini-chip" *ngIf="premiumLocked">licence required</span></li>
                             </ul>
                         </div>
                     </div>
@@ -608,10 +609,10 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                                 <h3 class="step-title">Team <small>people who can use this account</small></h3>
                                 <div class="picker" style="margin:0">
                                     <button class="gbtn gbtn-outline gbtn-sm" (click)="loadMembers()" [disabled]="membersLoading">{{ membersLoading ? 'Loading…' : 'Refresh' }}</button>
-                                    <button class="gbtn gbtn-primary gbtn-sm" (click)="addMemberOpen = !addMemberOpen">{{ addMemberOpen ? 'Close' : 'Add member' }}<span class="lock" *ngIf="premiumLocked" title="Needs a licence">🔒</span></button>
+                                    <button class="gbtn gbtn-primary gbtn-sm" (click)="addMemberOpen = !addMemberOpen">{{ addMemberOpen ? 'Close' : 'Add member' }}</button>
                                 </div>
                             </div>
-                            <p class="hint">The account owner is the customer the account was opened for. Buyers place orders on account under the same limit and terms; viewers can see invoices and statements but cannot order. Members must already have a customer record in this channel.<span *ngIf="premiumLocked" class="warn-inline"> Multi-user accounts need a licence.</span><span *ngIf="cfg && !cfg.allowMemberManagement"> Owners cannot manage their own team from the storefront (Settings → Customer self-service).</span></p>
+                            <p class="hint">The account owner is the customer the account was opened for. Buyers place orders on account under the same limit and terms; viewers can see invoices and statements but cannot order. Members must already have a customer record in this channel. Adding members here is free<span *ngIf="premiumLocked" class="warn-inline">; letting account holders invite colleagues from the storefront needs a licence</span>.<span *ngIf="cfg && !cfg.allowMemberManagement"> Owners cannot manage their own team from the storefront (Settings → Customer self-service).</span></p>
 
                             <div class="inline-form" *ngIf="addMemberOpen">
                                 <h4 class="inline-form-title">Add a team member</h4>
@@ -669,7 +670,37 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                                 <div class="picker" style="margin:0">
                                     <button class="gbtn gbtn-outline gbtn-sm" (click)="exportCsv('invoices', { accountId: selectedId })" [disabled]="busyKey === 'export:invoices'">Export CSV<span class="lock" *ngIf="premiumLocked" title="Needs a licence">🔒</span></button>
                                     <button class="gbtn gbtn-outline gbtn-sm" (click)="loadAcctInvoices()" [disabled]="acctInvoicesLoading">{{ acctInvoicesLoading ? 'Loading…' : 'Refresh' }}</button>
+                                    <button class="gbtn gbtn-primary gbtn-sm" (click)="toggleRaiseInvoice()">{{ raiseOpen ? 'Close' : 'Raise invoice' }}</button>
                                 </div>
+                            </div>
+                            <div class="subsection" *ngIf="raiseOpen">
+                                <div class="subsection-title">Raise an invoice <small>lines you type, no order — it counts against the credit limit like an order on account</small></div>
+                                <table class="table">
+                                    <thead><tr><th>Description</th><th class="num-col">Quantity</th><th class="num-col">Unit price ({{ acct()?.currencyCode }}, incl. tax)</th><th class="num-col">Line total</th><th></th></tr></thead>
+                                    <tbody>
+                                        <tr *ngFor="let l of raiseForm.lines; let i = index">
+                                            <td><input class="form-input" [(ngModel)]="l.description" maxlength="190" placeholder="e.g. Consulting day"></td>
+                                            <td class="num-col"><input class="form-input" type="number" min="0" step="any" [(ngModel)]="l.quantity" style="max-width:7em"></td>
+                                            <td class="num-col"><input class="form-input" type="number" min="0" step="0.01" [(ngModel)]="l.unitPrice" style="max-width:9em"></td>
+                                            <td class="num-col">{{ fmt(raiseLineTotal(l), acct()?.currencyCode) }}</td>
+                                            <td><button class="gbtn gbtn-ghost gbtn-sm" (click)="removeRaiseLine(i)" [disabled]="raiseForm.lines.length <= 1">Remove</button></td>
+                                        </tr>
+                                        <tr><td><button class="gbtn gbtn-ghost gbtn-sm" (click)="addRaiseLine()">+ Add line</button></td><td></td><td class="num-col"><strong>Total</strong></td><td class="num-col"><strong>{{ fmt(raiseTotal(), acct()?.currencyCode) }}</strong></td><td></td></tr>
+                                    </tbody>
+                                </table>
+                                <div class="form-grid">
+                                    <div class="form-row"><label>Purchase order <small *ngIf="acct()?.requirePurchaseOrder">(required on this account)</small></label><input class="form-input" [(ngModel)]="raiseForm.purchaseOrder" maxlength="128"></div>
+                                    <div class="form-row"><label>Terms <small>(days, default {{ acct()?.termsDays }})</small></label><input class="form-input" type="number" min="0" max="365" [(ngModel)]="raiseForm.termsDays" [placeholder]="acct()?.termsDays"></div>
+                                    <div class="form-row"><label>Internal note <small>(not shown to the customer)</small></label><input class="form-input" [(ngModel)]="raiseForm.notes" maxlength="4000"></div>
+                                    <div class="form-row"><label>E-mail the invoice</label>
+                                        <span class="gb-switch-group"><button class="gb-switch" role="switch" [attr.aria-checked]="raiseForm.sendEmail" [class.on]="raiseForm.sendEmail" (click)="raiseForm.sendEmail = !raiseForm.sendEmail"><span class="gb-switch-knob"></span></button><span class="gb-switch-label">{{ raiseForm.sendEmail ? 'Send it to the customer' : 'Do not e-mail' }}</span></span>
+                                    </div>
+                                    <div class="form-row"><label>Over the limit / overdue / no PO</label>
+                                        <span class="gb-switch-group"><button class="gb-switch" role="switch" [attr.aria-checked]="raiseForm.overrideLimit" [class.on]="raiseForm.overrideLimit" (click)="raiseForm.overrideLimit = !raiseForm.overrideLimit"><span class="gb-switch-knob"></span></button><span class="gb-switch-label">{{ raiseForm.overrideLimit ? 'Raise it anyway (recorded in the audit trail)' : 'Refuse, as for an order' }}</span></span>
+                                    </div>
+                                </div>
+                                <p class="hint">Available credit now: <strong>{{ fmt(acct()?.availableMinor, acct()?.currencyCode) }}</strong>. A suspended or closed account cannot be invoiced. Held funds are applied to the new invoice straight away.</p>
+                                <div class="picker"><button class="gbtn gbtn-primary gbtn-sm" (click)="submitRaiseInvoice()" [disabled]="busyKey === 'invoice:raise' || raiseTotal() <= 0">{{ busyKey === 'invoice:raise' ? 'Raising…' : 'Raise invoice for ' + fmt(raiseTotal(), acct()?.currencyCode) }}</button></div>
                             </div>
                             <ng-container *ngTemplateOutlet="invoiceTable; context: { rows: acctInvoices, loading: acctInvoicesLoading, showAccount: false }"></ng-container>
                         </div>
@@ -906,7 +937,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                                 <button class="gbtn gbtn-outline gbtn-sm" (click)="loadApplications()" [disabled]="appsLoading">{{ appsLoading ? 'Loading…' : 'Refresh' }}</button>
                             </div>
                         </div>
-                        <p class="hint">Applications arrive from the storefront credit form<span *ngIf="premiumLocked" class="warn-inline"> (storefront applications need a licence — on the free tier create accounts directly from the Accounts tab)</span>. Approving one opens the account with the limit and terms you set here; the customer is emailed either way.</p>
+                        <p class="hint">Applications arrive from the storefront credit form (free; switch it off under Settings → Storefront credit applications)<span *ngIf="premiumLocked" class="warn-inline"> — auto-approval rules need a licence</span>. Approving one opens the account with the limit and terms you set here; the customer is emailed either way.</p>
 
                         <div class="inline-form" *ngIf="approveTarget">
                             <h4 class="inline-form-title">Approve — {{ approveTarget.companyName }} <span class="muted small">({{ approveTarget.email }})</span></h4>
@@ -1111,7 +1142,13 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                     <tr *ngFor="let inv of rows; trackBy: trackById">
                         <td class="mono">{{ inv.invoiceNumber }}<div class="small muted" *ngIf="inv.purchaseOrder">PO {{ inv.purchaseOrder }}</div></td>
                         <td *ngIf="showAccount"><a href="javascript:void(0)" (click)="openAccount(inv.accountId)">{{ inv.companyName || inv.accountRef || ('#' + inv.accountId) }}</a><div class="small muted" *ngIf="inv.emailAddress">{{ inv.emailAddress }}</div></td>
-                        <td><a *ngIf="inv.orderId" [routerLink]="['/orders', inv.orderId]">{{ inv.orderCode || inv.orderId }}</a><span *ngIf="!inv.orderId">{{ inv.orderCode || '—' }}</span></td>
+                        <td><a *ngIf="inv.orderId" [routerLink]="['/orders', inv.orderId]">{{ inv.orderCode || inv.orderId }}</a>
+                            <ng-container *ngIf="!inv.orderId">
+                                <span class="mini-chip" title="Raised by hand, no order">manual</span>
+                                <details *ngIf="inv.lines?.length" class="small"><summary>{{ inv.lines.length }} line{{ inv.lines.length === 1 ? '' : 's' }}</summary>
+                                    <div *ngFor="let l of inv.lines">{{ l.description }} — {{ l.quantity }} × {{ fmt(l.unitPriceMinor, inv.currencyCode) }} = {{ fmt(l.totalMinor, inv.currencyCode) }}</div>
+                                </details>
+                            </ng-container></td>
                         <td class="nowrap">{{ inv.issuedAt | date: 'd MMM y' }}</td>
                         <td class="nowrap" [class.exp-soon]="inv.status === 'overdue'">{{ inv.dueAt | date: 'd MMM y' }}<div class="small" *ngIf="num(inv.daysOverdue) > 0">{{ inv.daysOverdue }} days late</div></td>
                         <td><span class="level-pill" [ngClass]="statusClass(inv.status)">{{ invStatusLabel(inv.status) }}</span><div class="small muted" *ngIf="inv.payLinkRef">pay link sent</div></td>
@@ -1127,7 +1164,8 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                         <td class="num-col"><strong>{{ fmt(balanceOf(inv), inv.currencyCode) }}</strong></td>
                         <td>
                             <div class="case-actions" *ngIf="isOpenInvoice(inv)">
-                                <button class="gbtn gbtn-outline gbtn-sm" (click)="payLink(inv)" [disabled]="busyKey === 'paylink:' + inv.id" title="Create a Stripe Checkout link to send to the customer">{{ busyKey === 'paylink:' + inv.id ? 'Creating…' : 'Pay link' }}<span class="lock" *ngIf="premiumLocked">🔒</span></button>
+                                <button class="gbtn gbtn-outline gbtn-sm" (click)="payLink(inv)" [disabled]="busyKey === 'paylink:' + inv.id" title="Create a Stripe Checkout link to send to the customer">{{ busyKey === 'paylink:' + inv.id ? 'Creating…' : 'Pay link' }}</button>
+                                <button class="gbtn gbtn-ghost gbtn-sm" (click)="remind(inv)" [disabled]="!!busyKey" title="E-mail the customer a payment reminder for this invoice now">{{ busyKey === 'remind:' + inv.id ? 'Sending…' : 'Remind' }}</button>
                                 <button class="gbtn gbtn-ghost gbtn-sm" *ngIf="!planOf(inv)" (click)="startInvAction(inv, 'plan')" [disabled]="!!busyKey" title="Split the balance into instalments">Plan<span class="lock" *ngIf="premiumLocked">🔒</span></button>
                                 <button class="gbtn gbtn-ghost gbtn-sm" *ngIf="planOf(inv)" (click)="viewPlan(inv)" [disabled]="!!busyKey">View plan</button>
                                 <button class="gbtn gbtn-ghost gbtn-sm" (click)="startInvAction(inv, 'fee')" [disabled]="!!busyKey">Fee</button>
@@ -1278,7 +1316,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                         <div class="row-between">
                             <div>
                                 <h3 class="step-title">{{ loyaltyCfg?.programmeName || 'Loyalty points' }} <span class="level-pill" [ngClass]="loyaltyCfg?.enabled && !premiumLocked ? 'lvl-ok' : ''">{{ !loyaltyCfg ? '…' : (premiumLocked ? 'licence required' : (loyaltyCfg.enabled ? 'live' : 'off')) }}</span></h3>
-                                <p class="hint" style="margin-bottom:0">Customers earn points on settled orders and redeem them at checkout as a discount. Tiers multiply earning by lifetime points; unused points expire.<span *ngIf="premiumLocked" class="warn-inline"> The loyalty programme needs a licence — nothing is earned or redeemed until one is active.</span></p>
+                                <p class="hint" style="margin-bottom:0">Customers earn points on settled orders and on invoices you raise by hand once they are paid, and redeem them at checkout as a discount or against an open credit invoice (booked as a credit note on it). Tiers multiply earning by lifetime points; unused points expire.<span *ngIf="premiumLocked" class="warn-inline"> The loyalty programme needs a licence — nothing is earned or redeemed until one is active.</span></p>
                             </div>
                             <div class="picker" style="margin:0">
                                 <ng-container *ngIf="channels.length > 1">
@@ -1478,7 +1516,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
 
                             <div class="subsection-title">Applications and settlements</div>
                             <div class="form-grid">
-                                <div class="form-row"><label>Storefront credit applications <span class="lock" *ngIf="premiumLocked" title="Needs a licence">🔒</span></label>
+                                <div class="form-row"><label>Storefront credit applications</label>
                                     <span class="gb-switch-group">
                                         <button class="gb-switch" role="switch" [attr.aria-checked]="!!cfg.allowStorefrontApplications" [class.on]="!!cfg.allowStorefrontApplications" (click)="cfg.allowStorefrontApplications = !cfg.allowStorefrontApplications"><span class="gb-switch-knob"></span></button>
                                         <span class="gb-switch-label">{{ cfg.allowStorefrontApplications ? 'Customers can apply from the storefront' : 'Off — accounts are opened by admins' }}</span>
@@ -1608,14 +1646,15 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                                     <tr *ngFor="let r of reportRows()"><td class="kv-key">{{ r.key }}</td><td class="mono">{{ r.value }}</td></tr>
                                 </tbody>
                             </table>
-                            <p class="hint" style="margin-top:10px">The set-up checklist (payment method, terms, notification email, SMTP, Stripe webhook at <code class="mono">{{ webhookUrl() }}</code>, first account) lives on the <a href="javascript:void(0)" (click)="go('overview')">Overview</a>.</p>
+                            <p class="hint" style="margin-top:10px" *ngIf="!premiumLocked">The set-up checklist (payment method, terms, notification email, SMTP, Stripe webhook at <code class="mono">{{ webhookUrl() }}</code>, first account) lives on the <a href="javascript:void(0)" (click)="go('overview')">Overview</a>.</p>
                         </div>
                     </div>
                     <div class="card">
                         <div class="card-block">
-                            <h3 class="step-title">Weekly report <small>what Business Credit did for you, every Monday 08:00</small></h3>
+                            <h3 class="step-title">Weekly report <small>what Business Credit did for you, every Monday 08:00</small> <span class="lock" *ngIf="premiumLocked || digest?.locked" title="Needs a licence">🔒</span></h3>
                             <p class="hint">Applications, accounts, invoices, money collected, reminders and what came in on overdue invoices for the week, against the week before — with the next set-up steps. Needs SMTP.</p>
-                            <ng-container *ngIf="digest">
+                            <p class="hint warn-inline" *ngIf="premiumLocked || digest?.locked">The weekly report is part of the licensed tier: it is not sent on the free tier and stops when a licence lapses. Your recipient and settings are kept and apply again as soon as a licence is active.</p>
+                            <ng-container *ngIf="digest && !(premiumLocked || digest?.locked)">
                                 <div class="form-grid">
                                     <div class="form-row"><label>Send the report</label>
                                         <span class="gb-switch-group">
@@ -1647,14 +1686,16 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                             <thead><tr><th>Route</th><th>Who</th><th>Purpose</th></tr></thead>
                             <tbody>
                                 <tr><td class="mono small">POST /business-credit/stripe-webhook</td><td>Stripe</td><td>Signed webhook — records card settlements from pay links and funds top-ups</td></tr>
-                                <tr><td class="mono small">GET /business-credit/my/account · POST …/apply · GET …/application</td><td>Storefront</td><td>Customer's account, availability and credit application</td></tr>
-                                <tr><td class="mono small">GET /business-credit/my/invoices · POST …/invoices/pay-link · GET …/statement · GET …/ledger</td><td>Storefront</td><td>Customer's invoices, card payment, statements</td></tr>
+                                <tr><td class="mono small">GET /business-credit/my/account · POST …/apply · GET …/application</td><td>Storefront</td><td>Customer's account, availability and credit application (free; 5 applications an hour)</td></tr>
+                                <tr><td class="mono small">GET /business-credit/my/invoices · POST …/invoices/pay-link · GET …/statement · GET …/ledger</td><td>Storefront</td><td>Customer's invoices, card payment (one invoice free; several at once: licence), statements</td></tr>
                                 <tr><td class="mono small">POST /business-credit/my/top-up · GET …/settlements</td><td>Storefront</td><td>Card top-up of prepaid funds; payments and funds held</td></tr>
                                 <tr><td class="mono small">POST /business-credit/accounts/:id/deposit · …/withdraw · …/top-up-link · GET …/funds</td><td>Admin</td><td>Prepaid funds (Accounts → Funds)</td></tr>
-                                <tr><td class="mono small">GET /business-credit/invitations/:token · POST …/my/invitations/accept</td><td>Public / Storefront</td><td>Invitation details for the accept page; accepting opens the account (licence)</td></tr>
-                                <tr><td class="mono small">GET /business-credit/my/members · POST …/members · DELETE …/members/:id</td><td>Storefront</td><td>Account owner manages the team (licence)</td></tr>
+                                <tr><td class="mono small">GET /business-credit/invitations/:token · POST …/my/invitations/accept</td><td>Public / Storefront</td><td>Invitation details for the accept page (30 lookups a minute per IP); accepting opens the account (licence)</td></tr>
+                                <tr><td class="mono small">GET /business-credit/my/members · POST …/members · DELETE …/members/:id</td><td>Storefront</td><td>Account owner invites colleagues (licence; 5 an hour, 20 a day)</td></tr>
                                 <tr><td class="mono small">POST /business-credit/my/invoices/:id/plan/request</td><td>Storefront</td><td>Customer asks for a payment plan (licence)</td></tr>
                                 <tr><td class="mono small">GET /business-credit/my/loyalty · POST …/loyalty/redeem · …/unredeem · GET /business-credit/loyalty/preview</td><td>Storefront</td><td>Loyalty balance, redeem at checkout, earn preview (licence)</td></tr>
+                                <tr><td class="mono small">GET /business-credit/my/loyalty/invoices/:id · POST …/loyalty/redeem-invoice</td><td>Storefront</td><td>Spend points against an open invoice — booked as a credit note on it (licence)</td></tr>
+                                <tr><td class="mono small">POST /business-credit/accounts/:id/invoices · POST …/invoices/:id/remind</td><td>Admin</td><td>Raise an invoice with lines and no order; send a one-click reminder</td></tr>
                                 <tr><td class="mono small">GET /business-credit/accounts · /applications · /invoices · /settlements · /invitations · /plans · /loyalty/*</td><td>Admin</td><td>This page</td></tr>
                                 <tr><td class="mono small">GET /business-credit/export/invoices.csv · settlements.csv · ledger.csv</td><td>Admin</td><td>CSV exports (licence)</td></tr>
                             </tbody>
@@ -2018,6 +2059,9 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
     limitForm: any = { newLimit: '', kind: 'permanent', expiresAt: '', reason: '' };
     limitHistory: any[] = [];
     acctInvoices: any[] = [];
+    // Invoices raised by hand (0.5.0)
+    raiseOpen = false;
+    raiseForm: { lines: Array<{ description: string; quantity: any; unitPrice: any }>; purchaseOrder: string; termsDays: any; notes: string; sendEmail: boolean; overrideLimit: boolean } = BusinessCreditComponent.blankRaiseForm();
     acctInvoicesLoading = false;
     ledger: any[] = [];
     ledgerLoading = false;
@@ -2325,6 +2369,7 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
 
     /** Hidden once complete, or after "Hide" — unless an item that was done then is undone now. */
     setupVisible(): boolean {
+        if (this.premiumLocked) return false; // the checklist is part of the licensed tier (0.5.0)
         if (!this.setup || !this.setup.items.length || this.setup.complete) return false;
         let hidden: string | null = null;
         try { hidden = localStorage.getItem(BusinessCreditComponent.SETUP_HIDDEN_KEY); } catch { hidden = null; }
@@ -2999,6 +3044,51 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
                 this.invAction = null;
                 this.afterInvoiceChange();
             });
+        });
+    }
+
+    // ── Invoices raised by hand + one-click reminder (0.5.0, free) ───
+
+    static blankRaiseForm() {
+        return { lines: [{ description: '', quantity: 1, unitPrice: '' }], purchaseOrder: '', termsDays: '', notes: '', sendEmail: true, overrideLimit: false };
+    }
+
+    toggleRaiseInvoice() {
+        this.raiseOpen = !this.raiseOpen;
+        if (this.raiseOpen) this.raiseForm = BusinessCreditComponent.blankRaiseForm();
+    }
+
+    addRaiseLine() { this.raiseForm.lines.push({ description: '', quantity: 1, unitPrice: '' }); }
+    removeRaiseLine(i: number) { if (this.raiseForm.lines.length > 1) this.raiseForm.lines.splice(i, 1); }
+
+    raiseLineTotal(l: { quantity: any; unitPrice: any }): number {
+        const q = Number(l.quantity);
+        const unit = this.toMinor(l.unitPrice);
+        return Number.isFinite(q) && q > 0 && unit > 0 ? Math.round(Math.round(q * 1000) / 1000 * unit) : 0;
+    }
+
+    raiseTotal(): number { return this.raiseForm.lines.reduce((s, l) => s + this.raiseLineTotal(l), 0); }
+
+    submitRaiseInvoice() {
+        if (this.selectedId == null) return;
+        const lines = this.raiseForm.lines
+            .filter(l => (l.description || '').trim() || this.toMinor(l.unitPrice) > 0)
+            .map(l => ({ description: (l.description || '').trim(), quantity: Number(l.quantity), unitPriceMinor: this.toMinor(l.unitPrice) }));
+        const body: any = {
+            lines, purchaseOrder: (this.raiseForm.purchaseOrder || '').trim() || null, notes: (this.raiseForm.notes || '').trim() || null,
+            sendEmail: this.raiseForm.sendEmail, overrideLimit: this.raiseForm.overrideLimit,
+        };
+        if (this.raiseForm.termsDays !== '' && this.raiseForm.termsDays !== null && this.raiseForm.termsDays !== undefined) body.termsDays = Number(this.raiseForm.termsDays);
+        this.post(`${API}/accounts/${this.selectedId}/invoices`, body, 'invoice:raise', 'Invoice raised', r => {
+            this.raiseOpen = false;
+            this.raiseForm = BusinessCreditComponent.blankRaiseForm();
+            this.afterInvoiceChange();
+        });
+    }
+
+    remind(inv: any) {
+        this.post(`${API}/invoices/${inv.id}/remind`, {}, 'remind:' + inv.id, `Reminder for ${inv.invoiceNumber} sent`, r => {
+            this.afterInvoiceChange();
         });
     }
 
