@@ -397,6 +397,10 @@ export async function ensureBusinessCreditSchema(db: DbAdapter): Promise<void> {
     await addIndexIfMissing(db, T.settlement, 'uq_bcs_provider_ref', '(providerRef)', true);
     // 0.4.2 — a member added from the storefront is `pending` until they accept
     await addColumnIfMissing(db, T.member, 'status', "VARCHAR(16) NOT NULL DEFAULT 'active'");
+    // 0.5.0 — admin-raised invoices carry their lines; loyalty rows can point at an invoice
+    await addColumnIfMissing(db, T.invoice, 'lineItems', 'TEXT NULL');
+    await addColumnIfMissing(db, T.loyaltyTx, 'invoiceId', 'INT NULL');
+    await addIndexIfMissing(db, T.loyaltyTx, 'idx_bclt_invoice', '(invoiceId)');
     ensured = true;
 }
 

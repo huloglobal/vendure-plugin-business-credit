@@ -1,7 +1,8 @@
-import { Body, Controller, Get, Post, Query, Res } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Query, Res } from '@nestjs/common';
 import type { Response } from 'express';
-import { Ctx, Permission, RequestContext } from '@vendure/core';
+import { AdministratorService, Ctx, Permission, RequestContext } from '@vendure/core';
 
+import { BusinessCreditError } from '../accounts/types';
 import { hasPremium } from '../runtime';
 import { DunningCron } from './dunning.cron';
 import { DunningService } from './dunning.service';
@@ -32,6 +33,7 @@ function channelIdOf(raw: unknown, ctx: RequestContext): number {
  *   POST /business-credit/dunning/run       { now?, wait? } → start the daily pass: 202 { started } (poll status), or the report with wait: true
  *   GET  /business-credit/dunning/preview?kind=&channelId=  → rendered sample email
  *   POST /business-credit/dunning/test-email   { kind, to, channelId? }
+ *   POST /business-credit/invoices/:id/remind               → one-click reminder for one invoice (free; 409 when it cannot be sent)
  */
 @Controller('business-credit')
 export class DunningController {
@@ -39,7 +41,33 @@ export class DunningController {
         private service: DunningService,
         private cron: DunningCron,
         private mailer: MailerService,
+        private administratorService: AdministratorService,
     ) {}
+
+    private async actor(ctx: RequestContext): Promise<string> {
+        try {
+            if (!ctx.activeUserId) return 'admin';
+            const admin = await this.administratorService.findOneByUserId(ctx, ctx.activeUserId);
+            const name = admin ? [admin.firstName, admin.lastName].filter(Boolean).join(' ').trim() : '';
+            return name || admin?.emailAddress || 'admin';
+        } catch {
+            return 'admin';
+        }
+    }
+
+    /** One-click payment reminder for one invoice (free; the automatic schedule is premium `dunning`). */
+    @Post('invoices/:id/remind')
+    async remind(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        const invoiceId = Number(id);
+        if (!Number.isInteger(invoiceId) || invoiceId <= 0) return res.status(400).json({ error: 'bad_id' });
+        try {
+            return res.status(200).json(await this.service.sendManualReminder(invoiceId, await this.actor(ctx)));
+        } catch (e: any) {
+            if (e instanceof BusinessCreditError) return res.status(e.status).json(e.toJSON());
+            return res.status(500).json({ error: 'internal', message: e?.message || String(e) });
+        }
+    }
 
     @Get('dunning/status')
     async status(@Ctx() ctx: RequestContext, @Res() res: Response) {

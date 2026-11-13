@@ -91,30 +91,37 @@ export function noteLocked(feature: string): void {
 }
 
 /** Free features: accounts, limits + audit trail, Pay-on-Account handler +
- *  eligibility, invoices, manual settlements + allocation, ledger, statements
- *  (view). Premium: card pay links (Stripe), reminders + dunning emails,
- *  late fees, auto-suspend, statement emails, CSV exports, credit applications
- *  from the storefront, invitations, auto-approval rules, multi-user accounts
- *  (members), payment plans, the loyalty points programme. */
+ *  eligibility, invoices (order invoices and admin-raised invoices with
+ *  lines), manual settlements + allocation, ledger, statements (view),
+ *  storefront credit applications, a card pay link for ONE invoice (admin
+ *  or storefront), the one-click manual reminder, admin-added company
+ *  members. Premium: automatic reminders + dunning emails, late fees,
+ *  auto-suspend, statement emails, CSV exports, card pay links covering
+ *  several invoices and prepaid top-ups, invitations, auto-approval rules,
+ *  storefront team management (account holders inviting colleagues),
+ *  payment plans, the loyalty points programme (incl. redeeming points
+ *  against an invoice and points on admin-raised invoices), the weekly
+ *  e-mail report and the setup checklist. */
 export const PREMIUM_FEATURES = [
-    'card_pay_links', 'dunning', 'late_fees', 'auto_suspend', 'statement_emails', 'exports', 'storefront_applications',
-    'invitations', 'auto_approval', 'members', 'payment_plans', 'loyalty',
+    'dunning', 'late_fees', 'auto_suspend', 'statement_emails', 'payment_plans', 'card_pay_links', 'exports',
+    'invitations', 'auto_approval', 'members', 'loyalty', 'weekly_report', 'setup_checklist',
 ] as const;
 export type PremiumFeature = (typeof PREMIUM_FEATURES)[number];
 
 const PREMIUM_FEATURE_LABELS: Record<PremiumFeature, string> = {
-    card_pay_links: 'Card pay links (Stripe) on invoices and top-ups',
-    dunning: 'Reminders and dunning emails',
+    dunning: 'Automatic reminders and dunning emails',
     late_fees: 'Automatic late fees',
     auto_suspend: 'Auto-suspend on overdue',
     statement_emails: 'Monthly statement emails',
+    payment_plans: 'Payment plans',
+    card_pay_links: 'Card pay links for several invoices at once and prepaid top-ups',
     exports: 'CSV exports',
-    storefront_applications: 'Credit applications from the storefront',
     invitations: 'Credit invitations',
     auto_approval: 'Auto-approval rules',
-    members: 'Multi-user company accounts',
-    payment_plans: 'Payment plans',
-    loyalty: 'Reward points programme',
+    members: 'Storefront team management (account holders invite colleagues)',
+    loyalty: 'Reward points programme (incl. points against invoices)',
+    weekly_report: 'Weekly e-mail report',
+    setup_checklist: 'Setup checklist',
 };
 
 /** Merchant-facing names of the first `n` premium features (banner, digest, widget). */

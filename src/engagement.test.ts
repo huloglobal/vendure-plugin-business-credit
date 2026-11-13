@@ -34,8 +34,18 @@ describe('premium features + tier', () => {
     it('humanises the first five PREMIUM_FEATURES', () => {
         const labels = premiumFeatureLabels(5);
         expect(labels).toHaveLength(5);
-        expect(PREMIUM_FEATURES.slice(0, 5)).toEqual(['card_pay_links', 'dunning', 'late_fees', 'auto_suspend', 'statement_emails']);
+        expect(PREMIUM_FEATURES.slice(0, 5)).toEqual(['dunning', 'late_fees', 'auto_suspend', 'statement_emails', 'payment_plans']);
         for (const l of labels) expect(l).not.toMatch(/_/);
+    });
+
+    it('0.5.0 tiers: storefront applications are free; weekly report and setup checklist are premium', () => {
+        const list = PREMIUM_FEATURES as readonly string[];
+        expect(list).not.toContain('storefront_applications');
+        expect(list).toContain('weekly_report');
+        expect(list).toContain('setup_checklist');
+        expect(list).toContain('loyalty');
+        // Admin-added company members are free; only storefront team management is licensed.
+        expect(premiumFeatureLabels(PREMIUM_FEATURES.length).join(' | ')).toMatch(/Storefront team management/);
     });
 
     it('effectiveTier follows the licence, then the evaluation window', () => {

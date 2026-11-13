@@ -7,7 +7,7 @@ import {
 
 import { ConfigService } from './accounts/config.service';
 import { MailerService } from './dunning/mailer.service';
-import { effectiveTier, getPluginOptions, getRuntime, premiumFeatureLabels, SHORT_ID } from './runtime';
+import { effectiveTier, getPluginOptions, getRuntime, hasPremium, premiumFeatureLabels, SHORT_ID } from './runtime';
 import { ensureBusinessCreditSchema, T } from './schema';
 import { toSqlDateTime } from './settlements/settlements.service';
 import { findMethodsByHandler } from './stripe-key';
@@ -80,6 +80,8 @@ export class BusinessCreditService implements OnModuleInit, OnApplicationBootstr
     private purchaseClaim: PurchaseClaimClient | null = null;
 
     private digest: WeeklyDigest | null = null;
+    private digestTimer: NodeJS.Timeout | null = null;
+    private digestKick: NodeJS.Timeout | null = null;
 
     async onModuleInit() {
         try { await ensureBusinessCreditSchema(this.db); } catch { /* the dunning service logs schema failures */ }
@@ -88,11 +90,38 @@ export class BusinessCreditService implements OnModuleInit, OnApplicationBootstr
 
     onApplicationBootstrap() {
         const o = getPluginOptions();
-        if (o.crons?.enabled === true || this.processContext.isWorker) this.weeklyDigest().start();
+        if (o.crons?.enabled === true || this.processContext.isWorker) this.startDigestSchedule();
     }
 
     onModuleDestroy() {
+        if (this.digestTimer) clearInterval(this.digestTimer);
+        if (this.digestKick) clearTimeout(this.digestKick);
+        this.digestTimer = null;
+        this.digestKick = null;
         this.digest?.stop();
+    }
+
+    /**
+     * The weekly report is premium (0.5.0): this process's own hourly
+     * scheduler calls the SDK digest's `tick()` only while a licence or the
+     * evaluation is active, so a lapsed licence stops the e-mail on the next
+     * tick and a renewed one resumes it (the settings and send history are
+     * kept). The SDK's built-in timer is not used.
+     */
+    private startDigestSchedule(): void {
+        if (this.digestTimer) return;
+        const tick = () => { void this.gatedDigestTick(); };
+        this.digestKick = setTimeout(tick, 90_000);
+        if (typeof this.digestKick.unref === 'function') this.digestKick.unref();
+        this.digestTimer = setInterval(tick, 60 * 60_000);
+        if (typeof this.digestTimer.unref === 'function') this.digestTimer.unref();
+    }
+
+    /** One scheduler pass: sends the weekly report when it is due AND premium is active. Returns whether it sent. */
+    async gatedDigestTick(now: Date = new Date()): Promise<boolean> {
+        if (!hasPremium()) return false;
+        try { return await this.weeklyDigest().tick(now); }
+        catch (e: any) { Logger.warn(`weekly report tick failed: ${e?.message || e}`, loggerCtx); return false; }
     }
 
     /** Hooks are supplied by the controller so this file never imports the plugin class. */

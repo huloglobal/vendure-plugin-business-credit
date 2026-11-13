@@ -7,6 +7,7 @@ import { INVOICE_STATUSES, InvoiceStatus, LedgerKind, PLAN_STATUSES, PlanStatus,
 import { getPluginOptions, hasPremium, noteLocked } from '../runtime';
 import { getStripeKeyForChannelId } from '../stripe-key';
 import { StripeSignatureError, verifyStripeSignature } from '../stripe-signature';
+import { parseInvoiceLines } from '../accounts/credit-math';
 import { daysOverdue } from './aging';
 import { AllocationError, allocateExplicit, allocateOldestFirst, reverseProportionally } from './allocation';
 import {
@@ -88,6 +89,8 @@ export function mapInvoiceRow(r: any, now: Date = new Date()): InvoiceRow {
         remindersSent: parseJson<number[]>(r.remindersSent, []),
         lastReminderAt: toIso(r.lastReminderAt), lastFeeAppliedAt: toIso(r.lastFeeAppliedAt),
         payLinkRef: r.payLinkRef ?? null, notes: r.notes ?? null,
+        source: r.orderId === null || r.orderId === undefined ? 'manual' : 'order',
+        lines: parseInvoiceLines(r.lineItems),
         createdAt: toIso(r.createdAt) || '', updatedAt: toIso(r.updatedAt) || '',
         ...(r.companyName !== undefined ? { companyName: r.companyName ?? null } : {}),
         ...(r.emailAddress !== undefined ? { customerName: customerName || null, customerEmail: r.emailAddress ?? null } : {}),
@@ -733,11 +736,16 @@ export class SettlementsService implements OnModuleInit {
         throw new SettlementsError('licence_required', `${feature} needs a licence`, 402, { feature });
     }
 
-    /** Create a Stripe Checkout Session collecting the open balance of the given invoices (one account). */
+    /**
+     * Create a Stripe Checkout Session collecting the open balance of the
+     * given invoices (one account). Paying ONE invoice online is free
+     * (0.5.0); a link covering several invoices at once is premium
+     * `card_pay_links`.
+     */
     async createPayLink(invoiceIds: number[], opts: { successUrl: string; cancelUrl: string; accountId?: number; actor?: string }): Promise<PayLinkResult> {
-        this.premiumOr402('card_pay_links');
         const ids = [...new Set((invoiceIds || []).map(n => Math.floor(num(n, NaN))).filter(n => Number.isInteger(n) && n > 0))];
         if (!ids.length) throw new SettlementsError('no_invoices', 'invoiceIds is empty', 400);
+        if (ids.length > 1) this.premiumOr402('card_pay_links');
         if (!opts?.successUrl || !opts?.cancelUrl) throw new SettlementsError('missing_urls', 'successUrl and cancelUrl are required', 400);
         const rows: any[] = await this.db.query(`SELECT * FROM ${T.invoice} WHERE id IN (${placeholders(ids.length)}) ORDER BY dueAt ASC, id ASC`, ids);
         const invoices = (rows || []).map(r => mapInvoiceRow(r));

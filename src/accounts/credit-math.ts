@@ -249,3 +249,78 @@ export function parseReminderSchedule(raw: unknown): number[] {
     const nums = arr.map(v => Math.trunc(Number(v))).filter(n => Number.isFinite(n) && Math.abs(n) <= 365);
     return Array.from(new Set(nums)).sort((a, b) => a - b);
 }
+
+// ── Invoice lines (admin-raised invoices with no order) ──────────────
+
+export interface InvoiceLine {
+    description: string;
+    quantity: number;
+    /** Unit price in minor units, tax included (what the customer pays per unit). */
+    unitPriceMinor: number;
+    /** `round(quantity × unitPriceMinor)`. */
+    totalMinor: number;
+}
+
+export class InvoiceLineError extends Error {
+    constructor(public code: 'invalid_line' | 'no_lines' | 'too_many_lines' | 'invalid_total', message: string, public line?: number) {
+        super(message);
+    }
+}
+
+export const MAX_INVOICE_LINES = 100;
+const MAX_LINE_MINOR = 1_000_000_000_00; // 1bn in major units: anything bigger is a typo
+
+/**
+ * Lines typed by the merchant → normalised lines with totals and the
+ * invoice total (minor units). A line with neither a description nor a
+ * price is skipped (an empty row of the form); anything else must have a
+ * description, a positive quantity (up to 3 decimals) and a non-negative
+ * whole-number unit price. A mistyped quantity is refused, never read as 1.
+ * Accepts `qty`/`unit` as aliases (the WordPress edition's field names).
+ */
+export function normaliseInvoiceLines(raw: unknown): { lines: InvoiceLine[]; totalMinor: number } {
+    const list = Array.isArray(raw) ? raw : [];
+    const lines: InvoiceLine[] = [];
+    let total = 0;
+    list.forEach((l: any, i: number) => {
+        const description = String(l?.description ?? '').replace(/\s+/g, ' ').trim().slice(0, 190);
+        const unitRaw = l?.unitPriceMinor ?? l?.unit;
+        const qtyRaw = l?.quantity ?? l?.qty;
+        const blankUnit = unitRaw === undefined || unitRaw === null || unitRaw === '';
+        if (!description && (blankUnit || Number(unitRaw) === 0)) return;
+        const quantity = qtyRaw === undefined || qtyRaw === null || qtyRaw === '' ? 1 : Number(qtyRaw);
+        const unit = blankUnit ? NaN : Number(unitRaw);
+        if (!description || !Number.isFinite(quantity) || quantity <= 0 || quantity > 1_000_000
+            || !Number.isFinite(unit) || !Number.isInteger(unit) || unit < 0 || unit > MAX_LINE_MINOR) {
+            throw new InvoiceLineError('invalid_line', `Line ${i + 1}: every invoice line needs a description, a positive quantity and a whole-number price in minor units`, i + 1);
+        }
+        const q = Math.round(quantity * 1000) / 1000;
+        const lineTotal = Math.round(q * unit);
+        if (lineTotal > MAX_LINE_MINOR) throw new InvoiceLineError('invalid_line', `Line ${i + 1}: the line total is too large`, i + 1);
+        lines.push({ description, quantity: q, unitPriceMinor: unit, totalMinor: lineTotal });
+        total += lineTotal;
+    });
+    if (!lines.length) throw new InvoiceLineError('no_lines', 'Add at least one invoice line');
+    if (lines.length > MAX_INVOICE_LINES) throw new InvoiceLineError('too_many_lines', `An invoice can have at most ${MAX_INVOICE_LINES} lines`);
+    if (total <= 0) throw new InvoiceLineError('invalid_total', 'The invoice total must be positive');
+    return { lines, totalMinor: total };
+}
+
+/** Stored `lineItems` JSON → lines (null when the invoice has none, e.g. an order invoice). */
+export function parseInvoiceLines(raw: unknown): InvoiceLine[] | null {
+    if (raw === null || raw === undefined || raw === '') return null;
+    let v: unknown = raw;
+    if (typeof raw === 'string') {
+        try { v = JSON.parse(raw); } catch { return null; }
+    }
+    if (!Array.isArray(v) || !v.length) return null;
+    return v.map((l: any) => ({
+        description: String(l?.description ?? ''),
+        quantity: Number(l?.quantity) || 0,
+        unitPriceMinor: Math.round(Number(l?.unitPriceMinor) || 0),
+        totalMinor: Math.round(Number(l?.totalMinor) || 0),
+    }));
+}
+
+/** Reasons an admin may override when raising an invoice by hand (never suspended / closed / currency). */
+export const OVERRIDABLE_CREDIT_REASONS = ['over_limit', 'overdue_hold', 'po_required'] as const;

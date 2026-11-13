@@ -80,6 +80,8 @@ export interface LoyaltyTxRow {
     points: number;
     orderId: number | null;
     orderCode: string | null;
+    /** The credit invoice the row belongs to (points redeemed against it, or earned on an admin-raised invoice). */
+    invoiceId: number | null;
     surchargeId: number | null;
     /** Order total for `earn`, discount value for `redeem`/`release`. */
     valueMinor: number | null;
@@ -206,3 +208,15 @@ export interface RedeemCheckInput {
 export type RedeemCheck =
     | { ok: true; valueMinor: number; maxPoints: number }
     | { ok: false; reason: RedeemRejectReason; message: string; maxPoints: number };
+
+/** `POST /business-credit/my/loyalty/redeem-invoice` result. */
+export interface InvoiceRedeemResult {
+    ok: true;
+    invoiceId: number;
+    invoiceNumber: string;
+    pointsRedeemed: number;
+    valueMinor: number;
+    settlementId: number;
+    balanceMinor: number;
+    balancePoints: number;
+}

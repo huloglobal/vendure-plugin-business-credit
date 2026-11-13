@@ -1,3 +1,4 @@
+import type { InvoiceLine } from './credit-math';
 import { AccountStatus, ApplicationStatus, InvitationStatus, InvoiceStatus, MemberRole } from '../schema';
 import { BUY_URL } from '../runtime';
 
@@ -216,10 +217,28 @@ export interface InvoiceRow {
     lastFeeAppliedAt: string | null;
     payLinkRef: string | null;
     notes: string | null;
+    /** `order` (raised by Pay on Account) or `manual` (raised by an admin, no order). */
+    source: 'order' | 'manual';
+    /** Lines of an admin-raised invoice (null for order invoices). */
+    lines: InvoiceLine[] | null;
     /** Whole days past `dueAt` (0 when not yet due). */
     daysOverdue: number;
     createdAt: string;
     updatedAt: string;
+}
+
+/** `POST /business-credit/accounts/:id/invoices` — an invoice raised by hand, with lines and no order. */
+export interface RaiseInvoiceInput {
+    lines: Array<{ description?: string; quantity?: number | string; unitPriceMinor?: number | string }>;
+    purchaseOrder?: string | null;
+    /** Payment terms for this invoice (default: the account's terms). */
+    termsDays?: number | null;
+    /** Internal note (not shown to the customer). */
+    notes?: string | null;
+    /** Raise it even when the account is over its limit, has overdue invoices or needs a PO (never when suspended or closed). */
+    overrideLimit?: boolean;
+    /** E-mail the invoice to the customer (default true). */
+    sendEmail?: boolean;
 }
 
 export interface EventRow {

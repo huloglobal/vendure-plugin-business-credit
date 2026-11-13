@@ -11,4 +11,5 @@ export * from './settlements';
 export * from './dunning';
 export * from './loyalty';
 export { verifyStripeSignature, buildStripeSignatureHeader, StripeSignatureError } from './stripe-signature';
+export { RateLimiter, rateLimiter, RATE_LIMITS } from './rate-limit';
 export { businessCreditRawBodyMiddlewareRegistration, STRIPE_WEBHOOK_ROUTE } from './raw-body.middleware';

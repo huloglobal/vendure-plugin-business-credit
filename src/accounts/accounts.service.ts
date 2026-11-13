@@ -11,8 +11,8 @@ import {
 import { hasPremium, noteLocked } from '../runtime';
 import { ConfigService } from './config.service';
 import {
-    computeAvailability, daysPastDue, effectiveLimit, invoiceBalance, invoiceDueDate, InvoiceLike, isInvoiceOverdue,
-    OPEN_INVOICE_STATUSES, summariseInvoices,
+    computeAvailability, daysPastDue, decideCredit, effectiveLimit, invoiceBalance, invoiceDueDate, InvoiceLike, InvoiceLineError, isInvoiceOverdue,
+    normaliseInvoiceLines, OPEN_INVOICE_STATUSES, OVERRIDABLE_CREDIT_REASONS, parseInvoiceLines, summariseInvoices,
 } from './credit-math';
 import { BusinessCreditEvent, EventRowInput, PUBLISHED_EVENT_TYPES, writeEventRow, writeEventRows } from './events';
 import {
@@ -22,8 +22,8 @@ import {
 import {
     AcceptInvitationInput, AccountRow, AddMemberInput, AdjustLimitInput, ApplicationRow, ApproveApplicationInput, Availability,
     BusinessCreditError, CreateAccountInput, CreateInvitationInput, CustomerSearchRow, Dashboard, EventRow, InvitationRow, InvoiceRow,
-    LimitChangeRow, ListAccountsParams, ListInvitationsParams, MemberInvitation, MemberRow, Paged, PublicInvitation, ResolvedAccount, SubmitApplicationInput,
-    UpdateAccountPatch,
+    LimitChangeRow, ListAccountsParams, ListInvitationsParams, MemberInvitation, MemberRow, Paged, PublicInvitation, RaiseInvoiceInput, ResolvedAccount,
+    SubmitApplicationInput, UpdateAccountPatch,
 } from './types';
 
 const loggerCtx = 'BusinessCredit';
@@ -195,6 +195,8 @@ export class AccountsService implements OnModuleInit {
             lastFeeAppliedAt: toIso(row.lastFeeAppliedAt),
             payLinkRef: row.payLinkRef ?? null,
             notes: row.notes ?? null,
+            source: (row.orderId === null || row.orderId === undefined ? 'manual' : 'order') as 'manual' | 'order',
+            lines: parseInvoiceLines(row.lineItems),
             createdAt: toIso(row.createdAt) || '',
             updatedAt: toIso(row.updatedAt) || '',
         };
@@ -715,8 +717,9 @@ export class AccountsService implements OnModuleInit {
 
     /**
      * Storefront (or admin-created) application. Storefront submissions are
-     * a premium feature and can be switched off per channel; admins can
-     * always create one on a customer's behalf (`byAdmin`).
+     * free (0.5.0) and can be switched off per channel; admins can always
+     * create one on a customer's behalf (`byAdmin`). Auto-approval of a
+     * storefront application stays premium (`auto_approval`).
      */
     async submitApplication(
         channelId: number, input: SubmitApplicationInput,
@@ -726,10 +729,6 @@ export class AccountsService implements OnModuleInit {
         if (!chId) throw new BusinessCreditError(400, 'bad_channel', 'channelId is required');
         const cfg = await this.configService.getConfig(chId);
         if (!opts.byAdmin) {
-            if (!hasPremium()) {
-                noteLocked('storefront_applications');
-                throw new BusinessCreditError(402, 'licence_required', 'Storefront credit applications need a licence', { feature: 'storefront_applications' });
-            }
             if (!cfg.allowStorefrontApplications) {
                 throw new BusinessCreditError(403, 'applications_disabled', 'Credit applications are not open in this channel');
             }
@@ -965,6 +964,78 @@ export class AccountsService implements OnModuleInit {
         }, opts.actor ?? 'system');
         Logger.info(`Invoice ${invoiceNumber} issued for order ${order.code} on account ${acc.accountRef || acc.id} (${amount} ${currency}, due ${dueAt.toISOString().slice(0, 10)})`, loggerCtx);
         return (await this.getInvoice(invoiceId)) as InvoiceRow;
+    }
+
+    /**
+     * Raise an invoice by hand: lines typed by the admin, no order (0.5.0,
+     * free). Decided under the same per-account lock as Pay on Account, so
+     * the invoice counts against the limit exactly like an order invoice:
+     * its balance joins the account's exposure the moment it is inserted.
+     * `overrideLimit` lets the admin raise it anyway when the only problems
+     * are the limit, overdue invoices or a missing PO — never on a
+     * suspended, pending or closed account. Held funds are applied to it by
+     * the `invoice.issued` subscriber; the customer is e-mailed unless
+     * `sendEmail === false`.
+     */
+    async raiseInvoice(accountId: number, input: RaiseInvoiceInput, actor: string | null): Promise<{ invoice: InvoiceRow; overridden: string | null }> {
+        let normalised: { lines: ReturnType<typeof normaliseInvoiceLines>['lines']; totalMinor: number };
+        try {
+            normalised = normaliseInvoiceLines(input?.lines);
+        } catch (e: any) {
+            if (e instanceof InvoiceLineError) throw new BusinessCreditError(400, e.code, e.message, e.line ? { line: e.line } : undefined);
+            throw e;
+        }
+        const po = strOrNull(input?.purchaseOrder, 128);
+        const notes = strOrNull(input?.notes, 4000);
+        const amount = normalised.totalMinor;
+        const acc0 = await this.requireAccount(accountId);
+        const outcome = await this.withAccountLock(acc0.id, async () => {
+            const acc = await this.requireAccount(acc0.id);
+            const cfg = await this.configService.getConfig(acc.channelId);
+            const decision = decideCredit(this.availabilityFor(acc), amount, {
+                requirePo: acc.requirePurchaseOrder, poProvided: !!po,
+            });
+            let overridden: string | null = null;
+            if (!decision.ok) {
+                const overridable = (OVERRIDABLE_CREDIT_REASONS as readonly string[]).includes(String(decision.reason));
+                if (!(input?.overrideLimit === true && overridable)) {
+                    throw new BusinessCreditError(overridable ? 402 : 409, String(decision.reason || 'declined'), decision.message || 'The invoice cannot be raised on this account', {
+                        overridable, availableMinor: acc.availableMinor, exposureMinor: acc.exposureMinor, amountMinor: amount,
+                    });
+                }
+                overridden = String(decision.reason);
+            }
+            const terms = input?.termsDays === undefined || input?.termsDays === null || (input.termsDays as any) === ''
+                ? acc.termsDays : intIn(input.termsDays, 0, 365, acc.termsDays);
+            const issuedAt = new Date();
+            const dueAt = invoiceDueDate(issuedAt, terms);
+            const invoiceNumber = await this.configService.nextInvoiceNumber(acc.channelId);
+            const res = await this.db.query(
+                `INSERT INTO ${T.invoice} (accountId, channelId, customerId, orderId, orderCode, invoiceNumber, currencyCode, amountMinor, paidMinor, lateFeeMinor,
+                    status, issuedAt, dueAt, purchaseOrder, remindersSent, notes, lineItems, createdAt, updatedAt)
+                 VALUES (?, ?, ?, NULL, NULL, ?, ?, ?, 0, 0, 'open', ?, ?, ?, '[]', ?, ?, NOW(3), NOW(3))`,
+                [acc.id, acc.channelId, acc.customerId, invoiceNumber, acc.currencyCode, amount,
+                 toSqlDateTime(issuedAt), toSqlDateTime(dueAt), po, notes, JSON.stringify(normalised.lines)],
+                { needInsertId: true },
+            );
+            const invoiceId = Number(res.insertId);
+            await this.db.query(
+                `INSERT INTO ${T.ledger} (accountId, channelId, kind, amountMinor, currencyCode, invoiceId, orderId, reference, note, actorName, createdAt)
+                 VALUES (?, ?, 'charge', ?, ?, ?, NULL, ?, ?, ?, NOW(3))`,
+                [acc.id, acc.channelId, amount, acc.currencyCode, invoiceId, invoiceNumber,
+                 `Invoice raised${po ? ` · PO ${po}` : ''}`.slice(0, 500), actor ?? 'admin'],
+            );
+            return { acc, cfg, invoiceId, invoiceNumber, issuedAt, dueAt, terms, overridden };
+        });
+        const { acc, cfg, invoiceId, invoiceNumber, issuedAt, dueAt, terms, overridden } = outcome;
+        await this.logEvent(acc.channelId, acc.id, 'invoice.issued', {
+            invoiceId, invoiceNumber, orderId: null, orderCode: null, source: 'manual', amountMinor: amount, currencyCode: acc.currencyCode,
+            issuedAt: issuedAt.toISOString(), dueAt: dueAt.toISOString(), termsDays: terms, purchaseOrder: po, lineCount: normalised.lines.length,
+            customerEmail: acc.customerEmail, billingEmail: acc.billingEmail, customerName: acc.customerName, companyName: acc.companyName,
+            accountRef: acc.accountRef, remittanceText: cfg.remittanceText, overridden, sendEmail: input?.sendEmail !== false,
+        }, actor ?? 'admin');
+        Logger.info(`Invoice ${invoiceNumber} raised by hand on account ${acc.accountRef || acc.id} (${amount} ${acc.currencyCode}, due ${dueAt.toISOString().slice(0, 10)}${overridden ? `, override: ${overridden}` : ''})`, loggerCtx);
+        return { invoice: (await this.getInvoice(invoiceId)) as InvoiceRow, overridden };
     }
 
     /**

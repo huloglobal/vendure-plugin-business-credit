@@ -1,3 +1,4 @@
+import type { InvoiceLine } from '../accounts/credit-math';
 import type { InvoiceStatus, LedgerKind, PlanStatus, SettlementMethod, SettlementStatus } from '../schema';
 
 /** Row of `business_credit_invoice` with the derived `balanceMinor` / `daysOverdue`. */
@@ -27,6 +28,10 @@ export interface InvoiceRow {
     lastFeeAppliedAt: string | null;
     payLinkRef: string | null;
     notes: string | null;
+    /** `order` (raised by Pay on Account) or `manual` (raised by an admin, no order). */
+    source: 'order' | 'manual';
+    /** Lines of an admin-raised invoice (null for order invoices). */
+    lines: InvoiceLine[] | null;
     createdAt: string;
     updatedAt: string;
     /** Joined from the account / customer for listings. */

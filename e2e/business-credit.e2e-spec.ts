@@ -402,7 +402,7 @@ run('@huloglobal/vendure-plugin-business-credit (MariaDB)', () => {
         const issued = await mail(/Invoice INV-000001 from HULO Test Ltd/);
         expect(issued.to).toBe(CUSTOMER_EMAIL);
         expect(issued.text).toMatch(/PO-1001/);
-        expect(issued.text).toMatch(/Available credit after this order: \S*380\.00/);
+        expect(issued.text).toMatch(/Available credit now: \S*380\.00/);
     });
 
     it('an order over the available credit is refused with the limit in the message', async () => {

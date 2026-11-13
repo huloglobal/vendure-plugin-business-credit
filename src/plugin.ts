@@ -44,6 +44,7 @@ export function getOptions(): BusinessCreditPluginOptions { return cachedOptions
  * Trade credit for Vendure B2B:
  *   • credit applications from the storefront, approved into accounts with a
  *     limit, net terms and an audit trail of every limit change
+ *   • invoices raised by hand (lines, no order) that count against the limit
  *   • a `business-credit` Pay-on-Account payment handler + eligibility checker
  *     that raises an invoice with a due date the moment the order is placed
  *   • settlements by bank transfer, card (Stripe pay links + webhook), direct
@@ -203,8 +204,9 @@ export class BusinessCreditPlugin {
             // eslint-disable-next-line no-console
             console.warn(
                 `[${PKG_NAME}] ${status.message}` +
-                ` — Running in FREE tier after the 14-day evaluation: accounts, limits with audit trail, Pay-on-Account, invoices, manual settlements, ledger and statements stay on;` +
-                ` card pay links, reminders and dunning, late fees, auto-suspend, statement emails, exports and storefront applications need a licence. Buy at https://elite.charity/licence/buy/${PLUGIN_ID}`,
+                ` — Running in FREE tier after the 14-day evaluation: accounts, limits with audit trail, Pay-on-Account, invoices (incl. invoices raised by hand), manual settlements, ledger, statements,` +
+                ` storefront applications, one-invoice card payment and one-click reminders stay on;` +
+                ` automatic reminders and dunning, late fees, auto-suspend, statement emails, multi-invoice pay links and top-ups, exports, payment plans, loyalty, the weekly report and the setup checklist need a licence. Buy at https://elite.charity/licence/buy/${PLUGIN_ID}`,
             );
         }
         if (!BusinessCreditPlugin.heartbeat) {

@@ -89,12 +89,13 @@ export const DEFAULT_TEMPLATES: Record<EmailKind, EmailTemplate> = {
         subject: 'Invoice {{invoiceNumber}} from {{businessName}} — due {{dueDate}}',
         body:
             'Hi {{customerName}},\n\n' +
-            'Thank you for your order{{orderRef}}. It has been charged to your credit account.\n\n' +
+            '{{invoiceIntro}}\n\n' +
+            '{{lineItems}}\n\n' +
             'Invoice number: {{invoiceNumber}}\n' +
             'Amount: {{amount}}\n' +
             'Due date: {{dueDate}}\n' +
             '{{purchaseOrderLine}}\n' +
-            'Available credit after this order: {{availableCredit}} (limit {{creditLimit}})\n\n' +
+            'Available credit now: {{availableCredit}} (limit {{creditLimit}})\n\n' +
             'View and pay online:\n{{payUrl}}\n\n' +
             '{{remittanceText}}' + SIGN_OFF,
     },
@@ -207,6 +208,8 @@ export function sampleVars(config: Pick<DunningConfig, 'businessName' | 'remitta
         termsDays: '30',
         note: '',
         orderRef: ' EE-1042',
+        invoiceIntro: 'Thank you for your order EE-1042. It has been charged to your credit account.',
+        lineItems: '',
         purchaseOrderLine: 'Purchase order: PO-77812',
         reference: ' (ref BACS-9921)',
         allocationLines: 'Allocated to INV-000123: £1,234.56',

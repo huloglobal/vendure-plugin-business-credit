@@ -370,4 +370,49 @@ run('PostgreSQL corpus (every raw SQL statement of the plugin, translated by the
         }
         expect(failures, failures.join('\n')).toEqual([]);
     }, 120_000);
+
+    it('0.5.0: admin-raised invoice (no order, lines) — insert, exposure, manual-reminder claim, loyalty on the invoice', async () => {
+        await client.query('BEGIN');
+        try {
+            const lines = JSON.stringify([{ description: 'Consulting day', quantity: 2, unitPriceMinor: 45000, totalMinor: 90000 }]);
+            const ins = await db.query(
+                `INSERT INTO ${T.invoice} (accountId, channelId, customerId, orderId, orderCode, invoiceNumber, currencyCode, amountMinor, paidMinor, lateFeeMinor,
+                    status, issuedAt, dueAt, purchaseOrder, remindersSent, notes, lineItems, createdAt, updatedAt)
+                 VALUES (?, ?, ?, NULL, NULL, ?, ?, ?, 0, 0, 'open', ?, ?, ?, '[]', ?, ?, NOW(3), NOW(3))`,
+                [1, 1, 1, 'INV-PG-M1', 'GBP', 90000, '2026-11-13 10:00:00.000', '2026-12-13 10:00:00.000', 'PO-1', null, lines],
+                { needInsertId: true },
+            );
+            const id = Number(ins.insertId);
+            expect(id).toBeGreaterThan(0);
+            const [row] = await db.query(`SELECT orderId, lineItems FROM ${T.invoice} WHERE id = ?`, [id]);
+            expect(row.orderId).toBeNull();
+            expect(JSON.parse(row.lineItems)[0].totalMinor).toBe(90000);
+            // Exposure (the dunning availability sum) counts the order invoice and the manual one alike.
+            const [exp] = await db.query(
+                `SELECT COALESCE(SUM(i.amountMinor + i.lateFeeMinor - i.paidMinor), 0) AS exposure FROM ${T.invoice} i WHERE i.accountId = ? AND i.status IN ('open','part_paid','overdue')`, [1],
+            );
+            expect(Number(exp.exposure)).toBe(5000 + 90000);
+            // The manual-reminder claim is a compare-and-set: the first wins, a second inside the cooldown does not.
+            const claim = (at: string, cutoff: string) => db.query(
+                `UPDATE ${T.invoice} SET lastReminderAt = ?, updatedAt = NOW(3) WHERE id = ? AND (lastReminderAt IS NULL OR lastReminderAt < ?)`,
+                [at, id, cutoff], { needAffected: true },
+            );
+            const first: any = await claim('2026-11-13 10:00:00.000', '2026-11-13 09:59:00.000');
+            const second: any = await claim('2026-11-13 10:00:30.000', '2026-11-13 09:59:30.000');
+            expect(Number(first.affectedRows ?? first.rowCount)).toBe(1);
+            expect(Number(second.affectedRows ?? second.rowCount)).toBe(0);
+            // Loyalty rows can point at the invoice; the earn de-dup and the redeemed-value sum read them back.
+            await db.query(
+                `INSERT INTO ${T.loyaltyTx} (loyaltyAccountId, channelId, customerId, kind, points, orderId, orderCode, invoiceId, surchargeId, valueMinor, status, note, expiresAt, actorName, createdAt)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(3))`,
+                [1, 1, 2, 'redeem', -50, null, null, id, null, 500, 'final', 'Invoice INV-PG-M1', null, 'customer:2'],
+            );
+            const [sum] = await db.query(`SELECT COALESCE(SUM(valueMinor), 0) AS v FROM ${T.loyaltyTx} WHERE invoiceId = ? AND kind = 'redeem' AND status = 'final'`, [id]);
+            expect(Number(sum.v)).toBe(500);
+            const none = await db.query(`SELECT id FROM ${T.loyaltyTx} WHERE invoiceId = ? AND kind = 'earn' LIMIT 1`, [id]);
+            expect(none.length).toBe(0);
+        } finally {
+            await client.query('ROLLBACK');
+        }
+    });
 });

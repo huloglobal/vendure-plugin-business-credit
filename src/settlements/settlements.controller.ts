@@ -51,7 +51,7 @@ function bool(v: unknown): boolean {
  *   POST invoices/:id/write-off  { note? }
  *   POST invoices/:id/void       { note? }
  *   POST invoices/:id/fee        { amountMinor, note? }
- *   POST invoices/:id/pay-link   { successUrl, cancelUrl, invoiceIds? }   (premium)
+ *   POST invoices/:id/pay-link   { successUrl, cancelUrl, invoiceIds? }   (one invoice: free; with more invoiceIds: premium `card_pay_links`)
  *   GET  invoices/:id/plan                                                → { plan | null }
  *   POST invoices/:id/plan       { instalments: n | [{dueAt, amountMinor}], startAt?, intervalDays?, note? }   (premium `payment_plans`)
  *   POST invoices/:id/plan/cancel { note? }

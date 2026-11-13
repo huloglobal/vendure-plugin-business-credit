@@ -4,6 +4,7 @@ import gql from 'graphql-tag';
 import { initialData } from '../../../e2e-shared/initial-data';
 import { BusinessCreditPlugin } from '../src/plugin';
 import { configureBusinessCredit } from '../src/runtime';
+import { rateLimiter } from '../src/rate-limit';
 import { MailerService } from '../src/dunning';
 
 /**
@@ -530,6 +531,9 @@ run('@huloglobal/vendure-plugin-business-credit 0.3.0 platform (MariaDB)', () =>
         expect((await mine('POST', `memberships/${viewerMemberId}/accept`)).status).toBe(200);
         await signIn(OWNER_EMAIL);
 
+        // 0.5.0: colleague invitations are limited to 5 an hour per account; the refusal cases below are
+        // separate attempts, so start them with a fresh window (the limit itself is tested in the parity suite).
+        rateLimiter.reset();
         const dup = await mine('POST', 'members', { email: BUYER_EMAIL, role: 'buyer' });
         expect(dup.status).toBe(409);
         expect(dup.body.error).toBe('already_member');

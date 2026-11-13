@@ -1,5 +1,5 @@
 import { adapterFor } from '@huloglobal/vendure-licence-sdk';
-import { Injectable, OnModuleInit } from '@nestjs/common';
+import { forwardRef, Inject, Injectable, OnModuleInit } from '@nestjs/common';
 import {
     ActiveOrderService, EventBus, ID, Logger, Order, OrderPlacedEvent, OrderService, OrderStateTransitionEvent, RequestContext,
     RequestContextService, TransactionalConnection,
@@ -8,12 +8,13 @@ import {
 import { BusinessCreditEvent, writeEventRow } from '../accounts/events';
 import { hasPremium, noteLocked } from '../runtime';
 import { LOYALTY_TX_KINDS, LoyaltyTxKind, T, ensureBusinessCreditSchema } from '../schema';
+import { SettlementsService } from '../settlements/settlements.service';
 import {
     DEFAULT_TIERS, LOYALTY_SURCHARGE_SKU, earnPoints, expirablePoints, expiresAtFor, maxRedeemablePoints, nextTier, normaliseTiers,
     redeemValueMinor, resolveTier, tierMultiplier, validateRedeem,
 } from './loyalty-math';
 import {
-    EarnResult, LoyaltyAccountFilters, LoyaltyAccountRow, LoyaltyConfig, LoyaltyConfigPatch, LoyaltyDisabled, LoyaltyError,
+    EarnResult, InvoiceRedeemResult, LoyaltyAccountFilters, LoyaltyAccountRow, LoyaltyConfig, LoyaltyConfigPatch, LoyaltyDisabled, LoyaltyError,
     LoyaltyExpiryReport, LoyaltyExportKind, LoyaltyPaged, LoyaltyStats, LoyaltySummary, LoyaltySweepReport, LoyaltyTxFilters,
     LoyaltyTxRow, LoyaltyTxStatus, RedeemResult, UnredeemResult,
 } from './types';
@@ -90,6 +91,7 @@ export function mapLoyaltyTxRow(r: any): LoyaltyTxRow {
         kind: String(r.kind) as LoyaltyTxKind, points: Math.trunc(num(r.points)),
         orderId: r.orderId === null || r.orderId === undefined ? null : num(r.orderId),
         orderCode: r.orderCode ?? null,
+        invoiceId: r.invoiceId === null || r.invoiceId === undefined ? null : num(r.invoiceId),
         surchargeId: r.surchargeId === null || r.surchargeId === undefined ? null : num(r.surchargeId),
         valueMinor: r.valueMinor === null || r.valueMinor === undefined ? null : num(r.valueMinor),
         status: String(r.status || 'final') as LoyaltyTxStatus,
@@ -100,7 +102,7 @@ export function mapLoyaltyTxRow(r: any): LoyaltyTxRow {
 
 interface TxInsert {
     loyaltyAccountId: number; channelId: number; customerId: number; kind: LoyaltyTxKind; points: number;
-    orderId?: number | null; orderCode?: string | null; surchargeId?: number | null; valueMinor?: number | null;
+    orderId?: number | null; orderCode?: string | null; invoiceId?: number | null; surchargeId?: number | null; valueMinor?: number | null;
     status?: LoyaltyTxStatus; note?: string | null; expiresAt?: Date | null; actorName?: string | null;
 }
 
@@ -138,6 +140,8 @@ export class LoyaltyService implements OnModuleInit {
         private orderService: OrderService,
         private activeOrderService: ActiveOrderService,
         private requestContextService: RequestContextService,
+        // forwardRef: the module graph imports this file while the settlements module is still loading.
+        @Inject(forwardRef(() => SettlementsService)) private settlements: SettlementsService,
     ) {}
 
     private get db() {
@@ -158,6 +162,14 @@ export class LoyaltyService implements OnModuleInit {
             this.eventBus.ofType(OrderPlacedEvent).subscribe((event) => {
                 this.onOrderPlaced(event).catch((e: any) =>
                     Logger.error(`loyalty handling of placed order ${event?.order?.code} failed: ${e?.message || e}`, loggerCtx));
+            });
+            // Admin-raised invoices (no order) earn when they are paid in full (0.5.0, premium).
+            this.eventBus.ofType(BusinessCreditEvent).subscribe((event: any) => {
+                if (event?.type !== 'invoice.paid') return;
+                const invoiceId = Number(event?.payload?.invoiceId);
+                if (!Number.isInteger(invoiceId) || invoiceId <= 0) return;
+                this.earnForInvoice(invoiceId).catch((e: any) =>
+                    Logger.error(`loyalty earning on invoice ${invoiceId} failed: ${e?.message || e}`, loggerCtx));
             });
         } catch (e: any) {
             Logger.error(`loyalty event subscription failed: ${e?.message || e}`, loggerCtx);
@@ -955,6 +967,137 @@ export class LoyaltyService implements OnModuleInit {
         });
     }
 
+    // ── Invoices (0.5.0, premium `loyalty`) ─────────────────────────
+    /**
+     * Points for an admin-raised invoice (no order) once it is paid in full.
+     * Order invoices earn through the order events instead, so this never
+     * double-counts. Once per invoice (the earn row carries `invoiceId`);
+     * the basis is the invoice amount less any points redeemed against it,
+     * so points never earn points.
+     */
+    async earnForInvoice(invoiceId: number): Promise<EarnResult> {
+        if (!hasPremium()) return { earned: false, points: 0, reason: 'licence_required' };
+        const [inv] = await this.db.query(
+            `SELECT id, channelId, customerId, orderId, invoiceNumber, amountMinor, status FROM ${T.invoice} WHERE id = ?`, [Number(invoiceId)],
+        );
+        if (!inv) return { earned: false, points: 0, reason: 'invoice_not_found' };
+        if (inv.orderId !== null && inv.orderId !== undefined) return { earned: false, points: 0, reason: 'order_invoice' };
+        if (String(inv.status) !== 'paid') return { earned: false, points: 0, reason: 'not_paid' };
+        const channelId = num(inv.channelId);
+        const cfg = await this.getConfig(channelId);
+        if (!cfg.enabled) return { earned: false, points: 0, reason: 'disabled' };
+        const key = -Math.abs(num(inv.id)); // in-flight set shared with orders: negative ids for invoices
+        if (this.inFlight.has(key)) return { earned: false, points: 0, reason: 'in_flight' };
+        this.inFlight.add(key);
+        try {
+            const [already] = await this.db.query(`SELECT id FROM ${T.loyaltyTx} WHERE invoiceId = ? AND kind = 'earn' LIMIT 1`, [num(inv.id)]);
+            if (already) return { earned: false, points: 0, reason: 'already_earned' };
+            const [redeemed] = await this.db.query(
+                `SELECT COALESCE(SUM(valueMinor), 0) AS v FROM ${T.loyaltyTx} WHERE invoiceId = ? AND kind = 'redeem' AND status = 'final'`, [num(inv.id)],
+            );
+            const basis = Math.max(0, num(inv.amountMinor) - num(redeemed?.v));
+            const customerId = num(inv.customerId);
+            const account = await this.getOrCreate(channelId, customerId, cfg);
+            const multiplier = tierMultiplier(account.lifetimePoints, cfg.tiers);
+            const points = earnPoints(basis, cfg.earnPointsPer100Minor, multiplier);
+            if (points <= 0) return { earned: false, points: 0, reason: 'zero' };
+            await this.insertTx({
+                loyaltyAccountId: account.id, channelId, customerId, kind: 'earn', points, invoiceId: num(inv.id), valueMinor: basis, status: 'final',
+                note: `Invoice ${inv.invoiceNumber}` + (multiplier !== 1 ? ` (${account.tier || 'tier'} ×${multiplier})` : ''),
+                expiresAt: expiresAtFor(new Date(), cfg.expiryMonths), actorName: 'system',
+            });
+            await this.applyDelta(account.id, points, points);
+            await this.recomputeTier(channelId, account.id, cfg);
+            Logger.verbose(`Loyalty: ${points} points earned on invoice ${inv.invoiceNumber} (customer ${customerId})`, loggerCtx);
+            return { earned: true, points };
+        } finally {
+            this.inFlight.delete(key);
+        }
+    }
+
+    /** Open balance of an invoice IF it belongs to this account and channel (null otherwise). */
+    async invoiceBalanceFor(invoiceId: number, accountId: number, channelId: number): Promise<number | null> {
+        if (!Number.isInteger(invoiceId) || invoiceId <= 0) return null;
+        const [r] = await this.db.query(
+            `SELECT amountMinor, paidMinor, lateFeeMinor, status FROM ${T.invoice} WHERE id = ? AND accountId = ? AND channelId = ?`,
+            [invoiceId, Number(accountId), Number(channelId)],
+        );
+        if (!r) return null;
+        if (!['open', 'part_paid', 'overdue'].includes(String(r.status))) return 0;
+        return Math.max(0, num(r.amountMinor) + num(r.lateFeeMinor) - num(r.paidMinor));
+    }
+
+    /** Most points this customer may spend on an invoice balance right now (0 when the programme is off). */
+    async maxRedeemableOnInvoice(channelId: number, customerId: number, balanceMinor: number): Promise<number> {
+        return this.maxRedeemable(channelId, customerId, balanceMinor);
+    }
+
+    /**
+     * Spend points against an open credit invoice (WordPress Pro parity).
+     * The points are debited first (compare-and-set on the live balance),
+     * then booked as a `credit_note` settlement allocated to that invoice;
+     * if the settlement cannot be recorded the points are given back. The
+     * caller has already checked that the customer may use the account the
+     * invoice belongs to (owner or buyer). The `maxRedeemPercent` cap
+     * applies to the invoice balance.
+     */
+    async redeemOnInvoice(channelId: number, customerId: number, invoiceId: number, points: number, opts: { accountId: number; actor?: string }): Promise<InvoiceRedeemResult> {
+        this.requirePremium();
+        const chId = Number(channelId);
+        const cfg = await this.getConfig(chId);
+        if (!cfg.enabled) throw new LoyaltyError(409, 'loyalty_disabled', 'The loyalty programme is not enabled', { enabled: false });
+        const wanted = Number(points);
+        if (!Number.isInteger(wanted) || wanted <= 0) throw new LoyaltyError(400, 'invalid_points', 'points must be a positive whole number');
+        let detail;
+        try {
+            detail = await this.settlements.getInvoice(Number(invoiceId));
+        } catch {
+            throw new LoyaltyError(404, 'invoice_not_found', 'Invoice not found');
+        }
+        const inv = detail.invoice;
+        if (inv.accountId !== Number(opts.accountId) || inv.channelId !== chId) throw new LoyaltyError(404, 'invoice_not_found', 'Invoice not found');
+        if (!['open', 'part_paid', 'overdue'].includes(inv.status) || inv.balanceMinor <= 0) {
+            throw new LoyaltyError(409, 'invoice_not_open', `Invoice ${inv.invoiceNumber} has nothing to pay`);
+        }
+        const account = await this.getOrCreate(chId, Number(customerId), cfg);
+        const check = validateRedeem({
+            points: wanted, balancePoints: account.balancePoints, minRedeemPoints: cfg.minRedeemPoints, maxRedeemPercent: cfg.maxRedeemPercent,
+            valueMinorPerPoint: cfg.redeemValueMinorPerPoint, subTotalWithTax: inv.balanceMinor,
+        });
+        if (!check.ok) throw new LoyaltyError(400, check.reason, check.message.replace(/of the order|on this order/g, m => (m === 'of the order' ? 'of the invoice balance' : 'on this invoice')), { maxPoints: check.maxPoints, balancePoints: account.balancePoints });
+        const value = Math.min(check.valueMinor, inv.balanceMinor);
+        if (!(await this.debitIfAvailable(account.id, wanted))) {
+            const [live] = await this.db.query(`SELECT balancePoints FROM ${T.loyaltyAccount} WHERE id = ?`, [account.id]);
+            throw new LoyaltyError(409, 'insufficient_points', 'Your points balance has changed — please try again', { balancePoints: num(live?.balancePoints) });
+        }
+        const actor = opts.actor || `customer:${customerId}`;
+        let settlementId = 0;
+        try {
+            const r = await this.settlements.recordSettlement(inv.accountId, {
+                method: 'credit_note', amountMinor: value, reference: cfg.programmeName.slice(0, 190),
+                allocations: [{ invoiceId: inv.id, amountMinor: value }],
+                note: `${wanted} ${cfg.programmeName} redeemed`,
+            }, actor);
+            settlementId = r.settlement.id;
+        } catch (e: any) {
+            await this.applyDelta(account.id, wanted, 0).catch(() => undefined);
+            const code = e?.code ? String(e.code) : 'redeem_failed';
+            throw new LoyaltyError(Number(e?.status) >= 400 && Number(e?.status) < 500 ? Number(e.status) : 409, code, e?.message || 'The points could not be applied to the invoice');
+        }
+        await this.insertTx({
+            loyaltyAccountId: account.id, channelId: chId, customerId: account.customerId, kind: 'redeem', points: -wanted, invoiceId: inv.id,
+            valueMinor: value, status: 'final', note: `Invoice ${inv.invoiceNumber}`, actorName: actor,
+        });
+        await this.audit(chId, 'loyalty.redeemed_on_invoice', { invoiceId: inv.id, invoiceNumber: inv.invoiceNumber, points: wanted, valueMinor: value, settlementId, customerId: account.customerId }, actor);
+        Logger.verbose(`Loyalty: ${wanted} points (${value} minor) redeemed against invoice ${inv.invoiceNumber}`, loggerCtx);
+        const after = await this.settlements.getInvoice(inv.id).catch(() => null);
+        const [live] = await this.db.query(`SELECT balancePoints FROM ${T.loyaltyAccount} WHERE id = ?`, [account.id]);
+        return {
+            ok: true, invoiceId: inv.id, invoiceNumber: inv.invoiceNumber, pointsRedeemed: wanted, valueMinor: value, settlementId,
+            balanceMinor: after?.invoice.balanceMinor ?? Math.max(0, inv.balanceMinor - value), balancePoints: num(live?.balancePoints),
+        };
+    }
+
     // ── Internals ───────────────────────────────────────────────────
     private async hasTx(orderId: number, kind: LoyaltyTxKind): Promise<boolean> {
         const [r] = await this.db.query(`SELECT id FROM ${T.loyaltyTx} WHERE orderId = ? AND kind = ? LIMIT 1`, [orderId, kind]);
@@ -963,11 +1106,11 @@ export class LoyaltyService implements OnModuleInit {
 
     private async insertTx(t: TxInsert): Promise<number> {
         const res = await this.db.query(
-            `INSERT INTO ${T.loyaltyTx} (loyaltyAccountId, channelId, customerId, kind, points, orderId, orderCode, surchargeId, valueMinor, status, note, expiresAt, actorName, createdAt)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(3))`,
+            `INSERT INTO ${T.loyaltyTx} (loyaltyAccountId, channelId, customerId, kind, points, orderId, orderCode, invoiceId, surchargeId, valueMinor, status, note, expiresAt, actorName, createdAt)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(3))`,
             [
                 t.loyaltyAccountId, t.channelId, t.customerId, t.kind, Math.trunc(t.points),
-                t.orderId ?? null, t.orderCode ? String(t.orderCode).slice(0, 64) : null, t.surchargeId ?? null, t.valueMinor ?? null,
+                t.orderId ?? null, t.orderCode ? String(t.orderCode).slice(0, 64) : null, t.invoiceId ?? null, t.surchargeId ?? null, t.valueMinor ?? null,
                 t.status || 'final', t.note ? String(t.note).slice(0, 500) : null, t.expiresAt ? toSqlDateTime(t.expiresAt) : null,
                 t.actorName ? String(t.actorName).slice(0, 191) : null,
             ],

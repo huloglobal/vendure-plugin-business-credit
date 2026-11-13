@@ -25,7 +25,7 @@ function publicPlan(p: PlanRow) {
  *   GET  invoices?status=open|part_paid|paid|overdue|written_off|void|open_any&page&pageSize
  *   GET  invoices/:id        (+ `plan` when the invoice has a payment plan)
  *   POST invoices/:id/plan/request { instalments, message? }   (premium `payment_plans`; config `allowCustomerPlanRequests`)
- *   POST invoices/pay-link   { invoiceIds, successUrl, cancelUrl }   (premium `card_pay_links`)
+ *   POST invoices/pay-link   { invoiceIds, successUrl, cancelUrl }   (one invoice: free; several at once: premium `card_pay_links`)
  *   GET  statement?from&to   (+ `format=html` for the rendered page)
  *   GET  ledger?page&pageSize
  */
@@ -69,7 +69,8 @@ export class ShopSettlementsController {
                 accountId: who.accountId, status: (status || undefined) as InvoiceStatus | 'open_any' | undefined,
                 page: Number(page) || 1, pageSize: Math.min(200, Number(pageSize) || 50),
             });
-            return res.json({ ...r, cardPayLinks: hasPremium() });
+            // One invoice can always be paid online; several at once in one link need a licence.
+            return res.json({ ...r, cardPayLinks: true, multiInvoicePayLinks: hasPremium() });
         } catch (e) { sendError(res, e); }
     }
 
@@ -111,10 +112,6 @@ export class ShopSettlementsController {
     async payLink(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body?: { invoiceIds?: number[]; successUrl?: string; cancelUrl?: string }) {
         const who = await this.resolveAccount(ctx, res);
         if (!who) return;
-        if (!hasPremium()) {
-            noteLocked('card_pay_links');
-            return res.status(402).json({ error: 'licence_required', feature: 'card_pay_links' });
-        }
         if (!who.accountId) return res.status(404).json({ error: 'no_account' });
         if (who.role === 'viewer') return res.status(403).json({ error: 'forbidden', message: 'Viewers cannot pay invoices' });
         try {
@@ -139,7 +136,7 @@ export class ShopSettlementsController {
             const settlements = detail.settlements.map(({ actorName, note, providerRef, ...s }) => s);
             const ledger = detail.ledger.map(({ actorName, ...l }) => l);
             const plan = detail.plan && (detail.plan.status === 'active' || detail.plan.status === 'completed') ? publicPlan(detail.plan) : null;
-            return res.json({ invoice, ledger, settlements, plan, cardPayLinks: hasPremium(), planRequests: hasPremium() });
+            return res.json({ invoice, ledger, settlements, plan, cardPayLinks: true, multiInvoicePayLinks: hasPremium(), planRequests: hasPremium() });
         } catch (e) { sendError(res, e); }
     }
 

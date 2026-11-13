@@ -17,9 +17,10 @@ export { businessCreditEligibilityChecker, BUSINESS_CREDIT_ELIGIBILITY_CHECKER_C
 export { BusinessCreditEvent, PUBLISHED_EVENT_TYPES, writeEventRow } from './events';
 export {
     computeAvailability, decideCredit, summariseInvoices, effectiveLimit, invoiceBalance, isInvoiceOverdue, daysPastDue,
-    invoiceDueDate, formatInvoiceNumber, parseReminderSchedule,
+    invoiceDueDate, formatInvoiceNumber, parseReminderSchedule, normaliseInvoiceLines, parseInvoiceLines, InvoiceLineError, MAX_INVOICE_LINES,
+    OVERRIDABLE_CREDIT_REASONS,
 } from './credit-math';
-export type { InvoiceLike, InvoiceSummary, AvailabilityInput, DecideCreditOptions } from './credit-math';
+export type { InvoiceLike, InvoiceSummary, AvailabilityInput, DecideCreditOptions, InvoiceLine } from './credit-math';
 export {
     evaluateAutoApproval, autoApprovalLimit, generateInvitationToken, isInvitationTokenShape, invitationExpiry, effectiveInvitationStatus,
     canAcceptInvitation, emailsMatch, maskEmail, buildAcceptUrl, addMonths, initialReviewAt, nextReviewAt, isReviewDue,
@@ -31,7 +32,7 @@ export { BusinessCreditError } from './types';
 export type {
     ChannelConfig, ChannelConfigPatch, AccountRow, Availability, CreditDecision, CreditDecisionReason, LimitChangeRow, ApplicationRow,
     EventRow, ListAccountsParams, CreateAccountInput, UpdateAccountPatch, AdjustLimitInput, SubmitApplicationInput, ApproveApplicationInput,
-    Dashboard, CustomerSearchRow,
+    Dashboard, CustomerSearchRow, RaiseInvoiceInput,
     MemberRow, ResolvedAccount, AddMemberInput, InvitationRow, PublicInvitation, CreateInvitationInput, AcceptInvitationInput, ListInvitationsParams,
     InvoiceRow as AccountInvoiceRow, Paged as AccountsPaged, AgingBuckets as CreditAgingBuckets,
 } from './types';

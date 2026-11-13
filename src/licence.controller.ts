@@ -4,7 +4,15 @@ import { Response } from 'express';
 import { describeLicence, evalInstanceId, performSelfUpdate, selfUpdateEnv, isAdminApiSession } from '@huloglobal/vendure-licence-sdk';
 import { BusinessCreditPlugin, getOptions } from './plugin';
 import { BusinessCreditService } from './business-credit.service';
-import { BUY_URL, premiumFeatureLabels } from './runtime';
+import { BUY_URL, hasPremium, noteLocked, premiumFeatureLabels } from './runtime';
+
+/** 402 for the premium engagement pieces (weekly report, setup checklist) on the free tier. */
+function denyUnlessPremium(res: Response, feature: 'weekly_report' | 'setup_checklist'): boolean {
+    if (hasPremium()) return false;
+    noteLocked(feature);
+    res.status(402).json({ error: 'licence_required', feature, buyUrl: BUY_URL, message: feature === 'weekly_report' ? 'The weekly e-mail report needs a licence' : 'The setup checklist needs a licence' });
+    return true;
+}
 
 function denyUnlessAdmin(ctx: RequestContext, res: Response, write: boolean): boolean {
     const needed = write ? [Permission.UpdateOrder] : [Permission.ReadOrder];
@@ -66,6 +74,7 @@ export class BusinessCreditLicenceController {
     @Get('setup')
     async setup(@Ctx() ctx: RequestContext, @Res() res: Response) {
         if (denyUnlessCustomerAdmin(ctx, res, false)) return;
+        if (denyUnlessPremium(res, 'setup_checklist')) return;
         try { return res.json(await this.service.setup()); }
         catch (e: any) { return res.status(500).json({ error: 'internal', message: String(e?.message || e) }); }
     }
@@ -80,12 +89,14 @@ export class BusinessCreditLicenceController {
     @Get('digest/settings')
     async digestSettings(@Ctx() ctx: RequestContext, @Res() res: Response) {
         if (denyUnlessCustomerAdmin(ctx, res, false)) return;
-        return res.json(await this.service.digestSettings());
+        // Readable on the free tier (so the admin sees what a licence switches back on), marked locked.
+        return res.json({ ...(await this.service.digestSettings()), premium: hasPremium(), locked: !hasPremium() });
     }
 
     @Post('digest/settings')
     async digestUpdate(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
         if (denyUnlessCustomerAdmin(ctx, res, true)) return;
+        if (denyUnlessPremium(res, 'weekly_report')) return;
         const patch: { enabled?: boolean; recipient?: string | null } = {};
         if (typeof body?.enabled === 'boolean') patch.enabled = body.enabled;
         if (body && 'recipient' in body) patch.recipient = body.recipient == null ? null : String(body.recipient);
@@ -96,6 +107,7 @@ export class BusinessCreditLicenceController {
     @Post('digest/send-test')
     async digestSendTest(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
         if (denyUnlessCustomerAdmin(ctx, res, true)) return;
+        if (denyUnlessPremium(res, 'weekly_report')) return;
         const to = String(body?.to || '').trim();
         if (to && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(to)) return res.status(400).json({ error: 'bad-request', message: 'Enter a valid email address' });
         const r = await this.service.weeklyDigest().sendNow(to || null);
@@ -106,6 +118,7 @@ export class BusinessCreditLicenceController {
     @Get('digest/preview')
     async digestPreview(@Ctx() ctx: RequestContext, @Res() res: Response) {
         if (denyUnlessCustomerAdmin(ctx, res, false)) return;
+        if (denyUnlessPremium(res, 'weekly_report')) return;
         const mail = await this.service.previewDigest();
         res.setHeader('content-type', 'text/html; charset=utf-8');
         res.setHeader('cache-control', 'no-store');

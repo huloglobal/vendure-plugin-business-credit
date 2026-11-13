@@ -2,7 +2,8 @@ import { adapterFor, DbAdapter } from '@huloglobal/vendure-licence-sdk';
 import { Injectable, OnModuleInit } from '@nestjs/common';
 import { EventBus, Logger, TransactionalConnection } from '@vendure/core';
 
-import { AccountsService, BusinessCreditEvent, ConfigService } from '../accounts';
+import { AccountsService, BusinessCreditError, BusinessCreditEvent, ConfigService } from '../accounts';
+import { InvoiceLine, parseInvoiceLines } from '../accounts/credit-math';
 import {
     Instalment, PlanRow, SettlementsService, StatementsService, describeSchedule, instalmentDaysOverdue, markOverdueInstalments, nextUnpaidInstalment,
 } from '../settlements';
@@ -30,6 +31,18 @@ export const STOREFRONT_PATHS = {
     acceptInvitation: (token: string) => `/account/credit/accept?token=${encodeURIComponent(token)}`,
     loyalty: '/account/rewards',
 };
+
+/** Lines of an admin-raised invoice as plain text for the e-mail ('' for order invoices). */
+export function formatInvoiceLines(lines: InvoiceLine[] | null | undefined, currency: string): string {
+    if (!lines?.length) return '';
+    return lines.map(l => {
+        const qty = Number.isInteger(l.quantity) ? String(l.quantity) : String(l.quantity);
+        return `${l.description} — ${qty} × ${formatMinor(l.unitPriceMinor, currency)} = ${formatMinor(l.totalMinor, currency)}`;
+    }).join('\n');
+}
+
+/** A manual reminder for the same invoice within this window is refused (double click, two admins). */
+export const MANUAL_REMINDER_COOLDOWN_MS = 60_000;
 
 /** How long a flagged review stays quiet before `account.review_due` fires again. */
 export const REVIEW_DUE_REPEAT_DAYS = 30;
@@ -83,6 +96,9 @@ interface InvoiceRow {
     remindersSent: unknown;
     lastFeeAppliedAt: Date | null;
     orderCode: string | null;
+    /** Lines of an admin-raised invoice (null for order invoices). */
+    lines: InvoiceLine[] | null;
+    lastReminderAt: Date | null;
     purchaseOrder: string | null;
     accountStatus: string;
     accountGraceDays: number;
@@ -530,6 +546,7 @@ export class DunningService implements OnModuleInit {
                 return;
             }
             case 'invoice.issued': {
+                if (payload?.sendEmail === false) return; // an admin-raised invoice the admin chose not to e-mail
                 const id = idFrom(payload, ['invoiceId', 'id']) ?? (accountId ? await this.latestId(T.invoice, 'accountId', accountId) : null);
                 if (id) await this.notifyInvoiceIssued(id);
                 return;
@@ -568,7 +585,9 @@ export class DunningService implements OnModuleInit {
                 return;
             case 'account.review_due':
                 // runDaily emails directly and marks the payload; anything else (a host firing it) gets the notice here.
-                if (payload?.emailed === true || !accountId) return;
+                // The review-due e-mail is premium (as in the WordPress edition): on the free tier the
+                // daily pass only flags the account (the event + `reviewDue`), it never e-mails.
+                if (payload?.emailed === true || !accountId || !hasPremium()) return;
                 await this.sendReviewDueEmail(accountId);
                 return;
             case 'loyalty.tier_changed':
@@ -576,6 +595,65 @@ export class DunningService implements OnModuleInit {
                 return;
             default:
                 return;
+        }
+    }
+
+    /**
+     * One-click reminder for one invoice, sent by an admin from the invoice
+     * row (0.5.0, FREE — the automatic schedule stays premium). The kind
+     * follows the due date (before / due today / overdue); an invoice under
+     * a payment plan reminds about its next unpaid instalment. The
+     * schedule's `remindersSent` days are left alone, so the automatic run
+     * still sends its own reminders. Refused (409) when the invoice has
+     * nothing to pay, the account is closed, SMTP is not configured, there
+     * is no address, or a reminder went out in the last minute.
+     */
+    async sendManualReminder(invoiceId: number, actor: string, now: Date = new Date()): Promise<{ ok: true; kind: EmailKind; to: string; invoiceId: number; invoiceNumber: string; amountMinor: number }> {
+        const inv = await this.loadInvoice(Number(invoiceId));
+        if (!inv) throw new BusinessCreditError(404, 'invoice_not_found', `Invoice ${invoiceId} not found`);
+        if (!['open', 'part_paid', 'overdue'].includes(inv.status) || balanceOf(inv) <= 0) {
+            throw new BusinessCreditError(409, 'invoice_not_open', `Invoice ${inv.invoiceNumber} has nothing to pay`);
+        }
+        if (inv.accountStatus === 'closed') throw new BusinessCreditError(409, 'account_closed', 'The account is closed');
+        if (!this.mailer.isConfigured()) throw new BusinessCreditError(409, 'smtp_not_configured', 'SMTP is not configured, so no reminder can be sent');
+        const contact = await this.loadContact(inv.accountId);
+        if (!contact?.email) throw new BusinessCreditError(409, 'no_recipient', 'There is no e-mail address on the account or the customer');
+        // Claim the send (compare-and-set on lastReminderAt) so a double click or two admins send one e-mail.
+        const prev = inv.lastReminderAt;
+        const cutoff = new Date(now.getTime() - MANUAL_REMINDER_COOLDOWN_MS);
+        const claim: any = await this.db.query(
+            `UPDATE ${T.invoice} SET lastReminderAt = ?, updatedAt = NOW(3) WHERE id = ? AND (lastReminderAt IS NULL OR lastReminderAt < ?)`,
+            [toSqlDateTime(now), inv.id, toSqlDateTime(cutoff)], { needAffected: true },
+        );
+        if (Number(claim?.affectedRows ?? claim?.rowCount ?? 0) < 1) {
+            throw new BusinessCreditError(409, 'recently_reminded', 'A reminder for this invoice was sent less than a minute ago');
+        }
+        try {
+            const cfg = await this.channelConfig(inv.channelId);
+            let planned: { plan: PlanRow; instalment: Instalment } | undefined;
+            try {
+                const plan = await this.settlements.getPlanForInvoice(inv.id);
+                const instalment = plan && plan.status === 'active' ? nextUnpaidInstalment(plan.instalments) : null;
+                if (plan && instalment) planned = { plan, instalment };
+            } catch { /* no plan */ }
+            const dueAt = planned ? toDate(planned.instalment.dueAt) || inv.dueAt : inv.dueAt;
+            const days = daysSinceDue(dueAt, now);
+            const kind = reminderKindForDay(days);
+            const vars = await this.invoiceVars(inv, contact, cfg, now, planned);
+            const sent = await this.deliver(kind, contact.email, vars, cfg, inv.channelId, { ctaUrl: vars.payUrl, ctaLabel: 'View & pay invoice' });
+            if (!sent.ok) throw new BusinessCreditError(502, 'send_failed', `The reminder could not be sent: ${sent.reason || 'unknown error'}`);
+            const amountMinor = planned ? planned.instalment.amountMinor - planned.instalment.paidMinor : balanceOf(inv);
+            await this.accounts.logEvent(inv.channelId, inv.accountId, 'reminder.sent', {
+                invoiceId: inv.id, invoiceNumber: inv.invoiceNumber, kind, manual: true, to: contact.email,
+                daysOverdue: Math.max(0, days), balanceMinor: balanceOf(inv),
+                ...(planned ? { planId: planned.plan.id, instalment: planned.instalment.n } : {}),
+            }, actor);
+            Logger.info(`Manual ${kind} for ${inv.invoiceNumber} sent to ${contact.email} by ${actor}`, loggerCtx);
+            return { ok: true, kind, to: contact.email, invoiceId: inv.id, invoiceNumber: inv.invoiceNumber, amountMinor };
+        } catch (e) {
+            // Give the slot back so the admin can retry straight away.
+            await this.db.query(`UPDATE ${T.invoice} SET lastReminderAt = ? WHERE id = ?`, [prev ? toSqlDateTime(prev) : null, inv.id]).catch(() => undefined);
+            throw e;
         }
     }
 
@@ -981,6 +1059,10 @@ export class DunningService implements OnModuleInit {
             instalmentLine,
             payUrl: `${base}${STOREFRONT_PATHS.invoice(inv.id)}`,
             orderRef: inv.orderCode ? ` ${inv.orderCode}` : '',
+            invoiceIntro: inv.orderCode
+                ? `Thank you for your order ${inv.orderCode}. It has been charged to your credit account.`
+                : 'We have raised the invoice below on your credit account.',
+            lineItems: formatInvoiceLines(inv.lines, currency),
             purchaseOrderLine: inv.purchaseOrder ? `Purchase order: ${inv.purchaseOrder}` : '',
         }, sums);
     }
@@ -1083,7 +1165,7 @@ export class DunningService implements OnModuleInit {
     private async invoiceRows(where: string, params: any[]): Promise<InvoiceRow[]> {
         const rows: any[] = await this.db.query(
             `SELECT i.id, i.accountId, i.channelId, i.customerId, i.invoiceNumber, i.currencyCode, i.amountMinor, i.paidMinor, i.lateFeeMinor,
-                    i.status, i.issuedAt, i.dueAt, i.remindersSent, i.lastFeeAppliedAt, i.orderCode, i.purchaseOrder,
+                    i.status, i.issuedAt, i.dueAt, i.remindersSent, i.lastFeeAppliedAt, i.orderCode, i.purchaseOrder, i.lineItems, i.lastReminderAt,
                     a.status AS accountStatus, a.graceDays AS accountGraceDays
              FROM ${T.invoice} i
              JOIN ${T.account} a ON a.id = i.accountId
@@ -1101,6 +1183,7 @@ export class DunningService implements OnModuleInit {
                 amountMinor: Number(r.amountMinor) || 0, paidMinor: Number(r.paidMinor) || 0, lateFeeMinor: Number(r.lateFeeMinor) || 0,
                 status: String(r.status), issuedAt: toDate(r.issuedAt), dueAt, remindersSent: r.remindersSent,
                 lastFeeAppliedAt: toDate(r.lastFeeAppliedAt), orderCode: r.orderCode ?? null, purchaseOrder: r.purchaseOrder ?? null,
+                lines: parseInvoiceLines(r.lineItems), lastReminderAt: toDate(r.lastReminderAt),
                 accountStatus: String(r.accountStatus), accountGraceDays: Number(r.accountGraceDays) || 0,
             });
         }

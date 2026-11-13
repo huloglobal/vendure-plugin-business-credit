@@ -4,6 +4,7 @@ import { AdministratorService, Ctx, Permission, RequestContext } from '@vendure/
 
 import { AccountStatus, ApplicationStatus, InvitationStatus } from '../schema';
 import { hasPremium } from '../runtime';
+import { clientIp, rateLimiter, RATE_LIMITS } from '../rate-limit';
 import { LoyaltyService } from '../loyalty/loyalty.service';
 import { AccountsService } from './accounts.service';
 import { ConfigService } from './config.service';
@@ -52,6 +53,8 @@ function bool(v: unknown): boolean {
  *   POST accounts/:id/limit  { newLimitMinor, kind, expiresAt?, reason? }
  *   GET  accounts/:id/limit-history   GET accounts/:id/events?limit
  *   POST accounts/:id/review { note? }            (credit review done → reviewAt moves on one cycle)
+ *   POST accounts/:id/invoices { lines: [{description, quantity, unitPriceMinor}], purchaseOrder?, termsDays?, notes?, overrideLimit?, sendEmail? }
+ *                                     → 201 { invoice, overridden }   (free: an invoice raised by hand, no order; counts against the limit)
  *   GET  accounts/:id/members         POST accounts/:id/members { email|customerId, role }
  *   POST accounts/:id/members/:memberId { role }  DELETE accounts/:id/members/:memberId
  *   GET  applications?channelId&status&page&pageSize
@@ -176,6 +179,20 @@ export class AccountsController {
         if (denyUnlessAdmin(ctx, res, true)) return;
         const actor = await this.actor(ctx);
         await respond(res, async () => ({ account: await this.accounts.markReviewed(Number(id), body?.note ?? null, actor) }));
+    }
+
+    // ── Invoices raised by hand (0.5.0, free) ───────────────────────────
+    @Post('accounts/:id/invoices')
+    async raiseInvoice(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        await respond(res, async () => this.accounts.raiseInvoice(Number(id), {
+            lines: Array.isArray(body?.lines) ? body.lines : [],
+            purchaseOrder: body?.purchaseOrder ?? null,
+            termsDays: body?.termsDays === undefined || body?.termsDays === null || body?.termsDays === '' ? null : Number(body.termsDays),
+            notes: body?.notes ?? null,
+            overrideLimit: bool(body?.overrideLimit),
+            sendEmail: body?.sendEmail === undefined ? true : bool(body.sendEmail),
+        }, await this.actor(ctx)), 201);
     }
 
     // ── Members ─────────────────────────────────────────────────────────
@@ -343,7 +360,14 @@ export class AccountsController {
 
     /** PUBLIC (no session needed): what the storefront accept page shows before the invitee signs in. Unknown token → 404. */
     @Get('invitations/:token')
-    async invitationByToken(@Res() res: Response, @Param('token') token: string) {
+    async invitationByToken(@Req() req: Request, @Res() res: Response, @Param('token') token: string) {
+        // Token guessing: 30 lookups a minute per client IP, 600 a minute for the whole process.
+        const limited = rateLimiter.hitAll([[RATE_LIMITS.tokenLookupPerIp, clientIp(req)], [RATE_LIMITS.tokenLookupGlobal, 'all']]);
+        if (!limited.ok) {
+            res.setHeader('Retry-After', String(limited.retryAfterSeconds));
+            res.status(429).json({ error: 'rate_limited', message: 'Too many requests — please try again shortly', retryAfterSeconds: limited.retryAfterSeconds });
+            return;
+        }
         await respond(res, async () => {
             const invitation = await this.accounts.getInvitationByToken(String(token || ''));
             if (!invitation) throw new BusinessCreditError(404, 'invitation_not_found', 'Invitation not found');
