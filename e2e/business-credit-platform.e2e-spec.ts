@@ -1037,6 +1037,9 @@ run('@huloglobal/vendure-plugin-business-credit 0.3.0 platform (MariaDB)', () =>
         const before = sent.length;
         await signIn(LOYAL_EMAIL);
         loyalOrder1 = await cardOrder(variant12000);
+        // The earn and the tier recompute are separate writes: wait for the tier e-mail (sent after the
+        // recompute) before reading the summary, or a read in between sees 120 points at Bronze.
+        await mailAfter(before, /You are now Silver in HULO Rewards/);
         const summary = await waitFor(async () => {
             const r = await mine('GET', 'loyalty');
             return r.body.balancePoints > 0 ? r.body : null;

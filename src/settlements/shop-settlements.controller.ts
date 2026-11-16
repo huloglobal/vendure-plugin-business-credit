@@ -9,7 +9,26 @@ import { sendError } from './settlements.controller';
 import { SettlementsService } from './settlements.service';
 import { MAX_STATEMENT_DAYS, StatementsService, clampStatementPeriod } from './statements.service';
 import { InvoiceStatus } from '../schema';
-import type { PlanRow } from './types';
+import { SettlementsError, type PlanRow } from './types';
+import { RATE_LIMITS, rateLimiter } from '../rate-limit';
+
+function limited(r: { ok: true } | { ok: false; retryAfterSeconds: number }, message: string): void {
+    if (!r.ok) throw new SettlementsError('rate_limited', message, 429, { retryAfterSeconds: r.retryAfterSeconds });
+}
+
+/**
+ * A return URL sent by the storefront: empty → the default, otherwise an
+ * absolute http(s) URL (anything else is refused rather than handed to Stripe).
+ */
+export function storefrontReturnUrl(value: unknown, fallback: string): string {
+    const v = String(value ?? '').trim();
+    if (!v) return fallback;
+    try {
+        const u = new URL(v);
+        if (u.protocol === 'https:' || u.protocol === 'http:') return v;
+    } catch { /* refused below */ }
+    throw new SettlementsError('invalid_url', 'successUrl and cancelUrl must be absolute http(s) URLs', 400);
+}
 
 /** The customer-visible slice of a plan (no internal note / actor). */
 function publicPlan(p: PlanRow) {
@@ -24,8 +43,9 @@ function publicPlan(p: PlanRow) {
  *
  *   GET  invoices?status=open|part_paid|paid|overdue|written_off|void|open_any&page&pageSize
  *   GET  invoices/:id        (+ `plan` when the invoice has a payment plan)
- *   POST invoices/:id/plan/request { instalments, message? }   (premium `payment_plans`; config `allowCustomerPlanRequests`)
- *   POST invoices/pay-link   { invoiceIds, successUrl, cancelUrl }   (one invoice: free; several at once: premium `card_pay_links`)
+ *   POST invoices/:id/plan/request { instalments, message? }   (premium `payment_plans`; config `allowCustomerPlanRequests`; 5 an hour per account)
+ *   POST invoices/pay-link   { invoiceIds, successUrl?, cancelUrl? }   (one invoice: free; several at once: premium `card_pay_links`;
+ *                            return URLs default to the storefront's /account/credit; 20 links / top-ups per 10 minutes per customer)
  *   GET  statement?from&to   (+ `format=html` for the rendered page)
  *   GET  ledger?page&pageSize
  */
@@ -59,6 +79,10 @@ export class ShopSettlementsController {
         return { accountId: resolved?.account.id ?? null, customerId, role: resolved?.role ?? null };
     }
 
+    private async storefrontBase(channelId: number): Promise<string> {
+        try { return String((await this.config.resolveStorefrontBaseUrl(channelId)) || '').replace(/\/+$/, ''); } catch { return ''; }
+    }
+
     @Get('invoices')
     async invoices(@Ctx() ctx: RequestContext, @Res() res: Response, @Query('status') status?: string, @Query('page') page?: string, @Query('pageSize') pageSize?: string) {
         const who = await this.resolveAccount(ctx, res);
@@ -87,9 +111,11 @@ export class ShopSettlementsController {
         if (!who.accountId) return res.status(404).json({ error: 'no_account' });
         if (who.role === 'viewer') return res.status(403).json({ error: 'forbidden', message: 'Viewers cannot add funds' });
         try {
-            const base = await this.config.resolveStorefrontBaseUrl(Number(ctx.channelId));
+            limited(rateLimiter.hit(RATE_LIMITS.payLinkPerCustomer, who.customerId), 'Too many payment links — please try again in a few minutes');
+            const base = await this.storefrontBase(Number(ctx.channelId));
             const link = await this.settlements.createTopUpLink(who.accountId, Number(body?.amountMinor), {
-                successUrl: String(body?.successUrl || `${base}/account/credit?topup=success`), cancelUrl: String(body?.cancelUrl || `${base}/account/credit?topup=cancelled`), actor: 'customer',
+                successUrl: storefrontReturnUrl(body?.successUrl, `${base}/account/credit?topup=success`),
+                cancelUrl: storefrontReturnUrl(body?.cancelUrl, `${base}/account/credit?topup=cancelled`), actor: 'customer',
             });
             return res.json({ ok: true, ...link });
         } catch (e) { sendError(res, e); }
@@ -115,9 +141,13 @@ export class ShopSettlementsController {
         if (!who.accountId) return res.status(404).json({ error: 'no_account' });
         if (who.role === 'viewer') return res.status(403).json({ error: 'forbidden', message: 'Viewers cannot pay invoices' });
         try {
+            limited(rateLimiter.hit(RATE_LIMITS.payLinkPerCustomer, who.customerId), 'Too many payment links — please try again in a few minutes');
             const ids = (Array.isArray(body?.invoiceIds) ? body!.invoiceIds! : []).map(Number);
+            // Without return URLs the customer comes back to their credit account page (it used to be a 400).
+            const base = await this.storefrontBase(Number(ctx.channelId));
             const link = await this.settlements.createPayLink(ids, {
-                successUrl: String(body?.successUrl || ''), cancelUrl: String(body?.cancelUrl || ''), accountId: who.accountId, actor: 'customer',
+                successUrl: storefrontReturnUrl(body?.successUrl, `${base}/account/credit?paid=1&session={CHECKOUT_SESSION_ID}`),
+                cancelUrl: storefrontReturnUrl(body?.cancelUrl, `${base}/account/credit?cancelled=1`), accountId: who.accountId, actor: 'customer',
             });
             return res.json({ ok: true, ...link });
         } catch (e) { sendError(res, e); }
@@ -152,6 +182,7 @@ export class ShopSettlementsController {
         if (!who.accountId) return res.status(404).json({ error: 'no_account' });
         if (who.role === 'viewer') return res.status(403).json({ error: 'forbidden', message: 'Viewers cannot request payment plans' });
         try {
+            limited(rateLimiter.hit(RATE_LIMITS.planRequestPerAccount, who.accountId), 'Too many payment plan requests — please try again later');
             const requested = await this.settlements.requestPlan(Number(id), { instalments: Number(body?.instalments), message: body?.message ?? null }, who.customerId, { accountId: who.accountId });
             return res.status(202).json(requested);
         } catch (e) { sendError(res, e); }

@@ -6,7 +6,9 @@
  * so with N server processes a client gets at most N× the limit. That is
  * enough to stop a script hammering one route (the purpose here); the
  * numbers are the WordPress edition's (5 applications an hour, 5 colleague
- * invitations an hour / 20 a day per account, 30 token lookups a minute).
+ * invitations an hour / 20 a day per account, 30 token lookups a minute),
+ * plus 20 storefront pay links / top-ups per 10 minutes per customer and 5
+ * payment-plan requests an hour per account.
  */
 export interface RateLimitRule {
     /** Bucket prefix, e.g. `apply`. */
@@ -23,6 +25,10 @@ export const RATE_LIMITS = {
     tokenLookupPerIp: { name: 'token:ip', limit: 30, windowMs: 60_000 },
     tokenLookupGlobal: { name: 'token:all', limit: 600, windowMs: 60_000 },
     invitationAcceptPerCustomer: { name: 'accept:c', limit: 10, windowMs: 600_000 },
+    /** Storefront card pay links and top-ups: each one creates a Stripe Checkout Session. */
+    payLinkPerCustomer: { name: 'paylink:c', limit: 20, windowMs: 600_000 },
+    /** Storefront payment-plan requests: each one e-mails the merchant. */
+    planRequestPerAccount: { name: 'plan:a', limit: 5, windowMs: 3_600_000 },
 } as const satisfies Record<string, RateLimitRule>;
 
 interface Bucket { count: number; resetAt: number }

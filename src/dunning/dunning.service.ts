@@ -15,7 +15,8 @@ import {
     daysSinceDue, isOverdue, isStatementDay, lastMonthPeriod, lateFeeForPeriod, parseSchedule, parseSentDays,
     pickReminder, reminderDaysDue, reminderKindForDay, StatementPeriod, toDate,
 } from './schedule';
-import { renderHtml, renderKind, sampleVars } from './templates';
+import { emailBranding } from './email-layout';
+import { MERCHANT_KINDS, renderHeading, renderHtml, renderKind, sampleVars } from './templates';
 import { DunningConfig, DunningReport, EmailKind, EmailVars, RenderedEmail, SendMailResult } from './types';
 
 const loggerCtx = 'BusinessCredit';
@@ -330,7 +331,7 @@ export class DunningService implements OnModuleInit {
                             const kind = reminderKindForDay(c.day);
                             const vars = await this.invoiceVars(c.inv, contact, cfg, now, c.plan && c.instalment ? { plan: c.plan, instalment: c.instalment } : undefined, sums);
                             const sent = await this.deliver(kind, contact.email, vars, cfg, contact.channelId, {
-                                ctaUrl: vars.payUrl, ctaLabel: 'View & pay invoice',
+                                ctaUrl: vars.payUrl, ctaLabel: 'View and pay invoice',
                             });
                             if (!sent.ok) { fail(`reminder ${c.inv.invoiceNumber}`, new Error(sent.reason)); continue; }
                             const instalmentDue = c.instalment ? toDate(c.instalment.dueAt) || c.inv.dueAt : c.inv.dueAt;
@@ -640,7 +641,7 @@ export class DunningService implements OnModuleInit {
             const days = daysSinceDue(dueAt, now);
             const kind = reminderKindForDay(days);
             const vars = await this.invoiceVars(inv, contact, cfg, now, planned);
-            const sent = await this.deliver(kind, contact.email, vars, cfg, inv.channelId, { ctaUrl: vars.payUrl, ctaLabel: 'View & pay invoice' });
+            const sent = await this.deliver(kind, contact.email, vars, cfg, inv.channelId, { ctaUrl: vars.payUrl, ctaLabel: 'View and pay invoice' });
             if (!sent.ok) throw new BusinessCreditError(502, 'send_failed', `The reminder could not be sent: ${sent.reason || 'unknown error'}`);
             const amountMinor = planned ? planned.instalment.amountMinor - planned.instalment.paidMinor : balanceOf(inv);
             await this.accounts.logEvent(inv.channelId, inv.accountId, 'reminder.sent', {
@@ -683,7 +684,8 @@ export class DunningService implements OnModuleInit {
             const summary = lines.join('\n');
             await this.mailer.send({
                 to: cfg.notifyEmail, subject: `New credit application: ${app.companyName || app.email}`,
-                text: summary, html: renderHtml(summary, cfg), replyTo: app.email, fromName: cfg.businessName, channelId: app.channelId,
+                text: summary, html: renderHtml(summary, cfg, { heading: `New credit application: ${app.companyName || app.email}`, compact: true }),
+                replyTo: app.email, fromName: cfg.businessName, channelId: app.channelId,
             });
         }
         return result;
@@ -716,7 +718,7 @@ export class DunningService implements OnModuleInit {
         if (!contact?.email) return { ok: false, reason: 'no_recipient' };
         const cfg = await this.channelConfig(inv.channelId);
         const vars = await this.invoiceVars(inv, contact, cfg, new Date());
-        return this.deliver('invoice_issued', contact.email, vars, cfg, inv.channelId, { ctaUrl: vars.payUrl, ctaLabel: 'View & pay invoice' });
+        return this.deliver('invoice_issued', contact.email, vars, cfg, inv.channelId, { ctaUrl: vars.payUrl, ctaLabel: 'View and pay invoice' });
     }
 
     /** "Payment received" for real settlements (not credit notes / write-offs). */
@@ -758,7 +760,7 @@ export class DunningService implements OnModuleInit {
         if (!contact?.email) return { ok: false, reason: 'no_recipient' };
         const config = cfg ?? await this.channelConfig(contact.channelId);
         const vars = await this.accountVars(contact, config, { reason: reason || contact.holdReason || 'Overdue invoices' }, sums);
-        return this.deliver('suspended', contact.email, vars, config, contact.channelId, { ctaUrl: vars.statementUrl, ctaLabel: 'View & pay invoices' });
+        return this.deliver('suspended', contact.email, vars, config, contact.channelId, { ctaUrl: vars.statementUrl, ctaLabel: 'View and pay invoices' });
     }
 
     /** Email one account's statement for a period (premium `statement_emails`). `now` is the run's clock (aging, generatedAt). */
@@ -781,11 +783,11 @@ export class DunningService implements OnModuleInit {
         let statementText = '';
         let statementHtml = '';
         try { statementText = String(this.statements.renderStatementText(statement, raw) ?? ''); } catch { /* text fallback below */ }
-        try { statementHtml = String(this.statements.renderStatementHtml(statement, raw) ?? ''); } catch { /* html optional */ }
+        try { statementHtml = String(this.statements.renderStatementEmailHtml(statement, emailBranding(config).accentColor) ?? ''); } catch { /* html optional */ }
         const result = await this.mailer.send({
             to: contact.email, subject,
-            text: statementText ? `${text}\n\n${statementText}` : text,
-            html: renderHtml(text, config, { ctaUrl: vars.statementUrl, ctaLabel: 'View statement online', extraHtml: bodyFragment(statementHtml) }),
+            text: withSupport(statementText ? `${text}\n\n${statementText}` : text, config),
+            html: renderHtml(text, config, { ctaUrl: vars.statementUrl, ctaLabel: 'View statement online', extraHtml: statementHtml, heading: renderHeading('statement', vars) }),
             replyTo: config.replyTo, fromName: config.businessName, channelId: contact.channelId,
         });
         if (result.ok) {
@@ -970,8 +972,7 @@ export class DunningService implements OnModuleInit {
         const base = await this.storefrontBase(channelId);
         const vars = sampleVars(cfg, base);
         const { subject, text } = renderKind(kind, vars);
-        const cta = ctaFor(kind, vars);
-        return { kind, subject, text, html: renderHtml(text, cfg, cta) };
+        return { kind, subject, text: MERCHANT_KINDS.has(kind) ? text : withSupport(text, cfg), html: renderHtml(text, cfg, htmlOptions(kind, vars, ctaFor(kind, vars))) };
     }
 
     async sendTest(kind: EmailKind, to: string, channelId: number): Promise<SendMailResult> {
@@ -991,7 +992,7 @@ export class DunningService implements OnModuleInit {
         if (!to) return { ok: false, reason: 'no_recipient' };
         const { subject, text } = renderKind(kind, vars);
         return this.mailer.send({
-            to, subject, text, html: renderHtml(text, cfg, opts),
+            to, subject, text: MERCHANT_KINDS.has(kind) ? text : withSupport(text, cfg), html: renderHtml(text, cfg, htmlOptions(kind, vars, opts)),
             replyTo: cfg.replyTo, fromName: cfg.businessName, channelId,
         });
     }
@@ -1324,10 +1325,17 @@ function stripUndefined<T extends object>(o: T): Partial<T> {
 }
 
 /** The inner markup of a full HTML document (or the string as-is). */
-function bodyFragment(html: string): string {
-    if (!html) return '';
-    const m = /<body[^>]*>([\s\S]*?)<\/body>/i.exec(html);
-    return m ? m[1] : html.replace(/<!doctype[^>]*>/i, '').replace(/<\/?html[^>]*>/gi, '').replace(/<head[\s\S]*?<\/head>/i, '');
+/** Heading, layout variant and notice for one kind's HTML version. */
+function htmlOptions(kind: EmailKind, vars: EmailVars, cta: { ctaUrl?: string | null; ctaLabel?: string | null }) {
+    const overdue = kind === 'reminder_overdue' && vars.daysOverdue
+        ? `${vars.invoiceNumber ? `Invoice ${vars.invoiceNumber}` : 'This invoice'} is ${vars.daysOverdue} days overdue.` : null;
+    return { ...cta, heading: renderHeading(kind, vars), compact: MERCHANT_KINDS.has(kind), warning: overdue };
+}
+
+/** The support address (plugin `email.supportEmail`, else the channel's reply-to) under the text version's sign-off. */
+function withSupport(text: string, cfg: DunningConfig): string {
+    const support = emailBranding(cfg).supportEmail;
+    return support && !text.includes(support) ? `${text}\n${support}` : text;
 }
 
 function ctaFor(kind: EmailKind, vars: EmailVars): { ctaUrl?: string; ctaLabel?: string } {
@@ -1336,9 +1344,9 @@ function ctaFor(kind: EmailKind, vars: EmailVars): { ctaUrl?: string; ctaLabel?:
         case 'reminder_due':
         case 'reminder_overdue':
         case 'invoice_issued':
-            return { ctaUrl: vars.payUrl, ctaLabel: 'View & pay invoice' };
+            return { ctaUrl: vars.payUrl, ctaLabel: 'View and pay invoice' };
         case 'suspended':
-            return { ctaUrl: vars.statementUrl, ctaLabel: 'View & pay invoices' };
+            return { ctaUrl: vars.statementUrl, ctaLabel: 'View and pay invoices' };
         case 'statement':
         case 'settlement_received':
             return { ctaUrl: vars.statementUrl, ctaLabel: 'View statement' };

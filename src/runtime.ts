@@ -1,5 +1,7 @@
 import type { EvaluationState, LicenceStatus } from '@huloglobal/vendure-licence-sdk';
 
+import type { BusinessCreditEmailOptions } from './dunning/email-layout';
+
 /**
  * Runtime shared by every module of the plugin.
  *
@@ -34,6 +36,10 @@ export interface BusinessCreditPluginOptions {
      *  settlements). A per-channel `BUSINESS_CREDIT_STRIPE_WEBHOOK_SECRET_<CHANNELCODE>`
      *  env var overrides it. */
     stripeWebhookSecret?: string;
+    /** How the customer e-mails look: accent colour (default `#155dfc`), logo URL and width,
+     *  support address under the sign-off. The business name, reply-to and footer are per
+     *  channel (Settings). */
+    email?: BusinessCreditEmailOptions;
     /** Run the daily dunning / statements crons on this process. Default: worker only. */
     crons?: { enabled?: boolean; dailyAt?: string };
 }

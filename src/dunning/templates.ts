@@ -1,9 +1,11 @@
 /**
  * Default email copy per kind and the `{{var}}` renderer. Copy is plain text
- * with blank-line paragraphs; `renderHtml` wraps the rendered text in a
- * mail-client-safe branded shell (business name header, footer).
+ * with blank-line paragraphs; `renderHtml` puts the rendered text into the
+ * shared mail-client-safe layout (see email-layout.ts). The plain text is
+ * also sent as the text/plain alternative.
  */
 
+import { bodyBlocks, emailBranding, escapeHtml, renderLayout, warningBox } from './email-layout';
 import { DunningConfig, EmailKind, EmailTemplate, EmailVars } from './types';
 
 const SIGN_OFF = '\n\nKind regards,\n{{businessName}}';
@@ -17,7 +19,7 @@ export const DEFAULT_TEMPLATES: Record<EmailKind, EmailTemplate> = {
             '{{instalmentLine}}\n\n' +
             'You can view and pay it here:\n{{payUrl}}\n\n' +
             '{{remittanceText}}\n\n' +
-            'If you have already arranged payment, thank you — please ignore this email.' + SIGN_OFF,
+            'If you have already arranged payment, thank you — please ignore this e-mail.' + SIGN_OFF,
     },
     reminder_due: {
         subject: 'Invoice {{invoiceNumber}} from {{businessName}} is due today',
@@ -27,7 +29,7 @@ export const DEFAULT_TEMPLATES: Record<EmailKind, EmailTemplate> = {
             '{{instalmentLine}}\n\n' +
             'You can view and pay it here:\n{{payUrl}}\n\n' +
             '{{remittanceText}}\n\n' +
-            'If payment is already on its way, thank you — please ignore this email.' + SIGN_OFF,
+            'If payment is already on its way, thank you — please ignore this e-mail.' + SIGN_OFF,
     },
     reminder_overdue: {
         subject: 'Overdue: invoice {{invoiceNumber}} from {{businessName}} ({{daysOverdue}} days)',
@@ -37,7 +39,7 @@ export const DEFAULT_TEMPLATES: Record<EmailKind, EmailTemplate> = {
             '{{instalmentLine}}\n\n' +
             'Please settle it as soon as possible to keep your credit account in good standing:\n{{payUrl}}\n\n' +
             '{{remittanceText}}\n\n' +
-            'If you believe this is a mistake, or payment has already been made, please reply to this email so we can update our records.' + SIGN_OFF,
+            'If you believe this is a mistake, or payment has already been made, please reply to this e-mail so we can update our records.' + SIGN_OFF,
     },
     suspended: {
         subject: 'Your credit account with {{businessName}} has been suspended',
@@ -47,7 +49,7 @@ export const DEFAULT_TEMPLATES: Record<EmailKind, EmailTemplate> = {
             'Reason: {{reason}}\n\n' +
             'Orders on account cannot be placed until the overdue balance is settled. You can see your open invoices and pay online here:\n{{statementUrl}}\n\n' +
             '{{remittanceText}}\n\n' +
-            'Once payment has been received we will reactivate the account. Please reply to this email if you would like to discuss it.' + SIGN_OFF,
+            'Once payment has been received we will reactivate the account. Please reply to this e-mail if you would like to discuss it.' + SIGN_OFF,
     },
     statement: {
         subject: 'Your statement of account from {{businessName}} — {{period}}',
@@ -65,7 +67,7 @@ export const DEFAULT_TEMPLATES: Record<EmailKind, EmailTemplate> = {
             'Hi {{customerName}},\n\n' +
             'Thank you for applying for a credit account with {{businessName}}. We have received your application and will review it shortly.\n\n' +
             'Requested credit limit: {{creditLimit}}\n\n' +
-            'We will email you as soon as a decision has been made. Please reply to this email if you have any questions in the meantime.' + SIGN_OFF,
+            'We will e-mail you as soon as a decision has been made. Please reply to this e-mail if you have any questions in the meantime.' + SIGN_OFF,
     },
     application_approved: {
         subject: 'Your credit account with {{businessName}} has been approved',
@@ -83,7 +85,7 @@ export const DEFAULT_TEMPLATES: Record<EmailKind, EmailTemplate> = {
             'Hi {{customerName}},\n\n' +
             'Thank you for applying for a credit account with {{businessName}}. Unfortunately we are unable to offer a credit account at this time.\n\n' +
             '{{note}}\n\n' +
-            'You are of course welcome to keep ordering with our other payment methods, and to apply again in the future. Please reply to this email if you would like to discuss this.' + SIGN_OFF,
+            'You are of course welcome to keep ordering with our other payment methods, and to apply again in the future. Please reply to this e-mail if you would like to discuss this.' + SIGN_OFF,
     },
     invoice_issued: {
         subject: 'Invoice {{invoiceNumber}} from {{businessName}} — due {{dueDate}}',
@@ -117,8 +119,8 @@ export const DEFAULT_TEMPLATES: Record<EmailKind, EmailTemplate> = {
             'Credit limit: {{creditLimit}}\n' +
             'Payment terms: {{termsDays}} days\n\n' +
             '{{message}}\n\n' +
-            'Accept the invitation here (sign in or create an account with this email address first):\n{{acceptUrl}}\n\n' +
-            'The invitation expires on {{expiresAt}}. If you were not expecting it you can simply ignore this email.' + SIGN_OFF,
+            'Accept the invitation here (sign in or create an account with this e-mail address first):\n{{acceptUrl}}\n\n' +
+            'The invitation expires on {{expiresAt}}. If you were not expecting it you can simply ignore this e-mail.' + SIGN_OFF,
     },
     invitation_accepted: {
         subject: 'Credit account invitation accepted: {{companyName}}',
@@ -251,54 +253,79 @@ export function renderKind(kind: EmailKind, vars: Partial<EmailVars>, overrides?
     return { subject, text };
 }
 
-export function escapeHtml(s: unknown): string {
-    return String(s ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
+export { escapeHtml } from './email-layout';
+
+/** Short heading shown above the body in the HTML version (rendered with the same vars). */
+export const HEADINGS: Record<EmailKind, string> = {
+    reminder_before: 'Invoice {{invoiceNumber}} is due on {{dueDate}}',
+    reminder_due: 'Invoice {{invoiceNumber}} is due today',
+    reminder_overdue: 'Invoice {{invoiceNumber}} is overdue',
+    suspended: 'Your credit account is on hold',
+    statement: 'Your statement for {{period}}',
+    application_received: 'We have received your application',
+    application_approved: 'Your credit account is approved',
+    application_rejected: 'About your credit account application',
+    invoice_issued: 'Invoice {{invoiceNumber}}',
+    settlement_received: 'Payment received, thank you',
+    invitation: 'You are invited to open a credit account',
+    invitation_accepted: 'Invitation accepted: {{companyName}}',
+    member_added: 'You have been added to {{companyName}}',
+    member_invited: 'Invitation to the {{companyName}} account',
+    plan_created: 'Your payment plan for invoice {{invoiceNumber}}',
+    plan_requested: 'Payment plan requested: {{invoiceNumber}}',
+    review_due: 'Credit account review due: {{companyName}}',
+    tier_changed: 'You have reached {{tier}}',
+};
+
+/** Kinds sent to the merchant (the notify address) rather than a customer: compact layout. */
+export const MERCHANT_KINDS: ReadonlySet<EmailKind> = new Set<EmailKind>(['invitation_accepted', 'plan_requested', 'review_due']);
+
+export function renderHeading(kind: EmailKind, vars: Partial<EmailVars>): string {
+    return renderTemplate(HEADINGS[kind] || '', vars).replace(/\s+/g, ' ').trim();
 }
 
-/** Bare URLs in the text become links in the HTML version. */
-function linkify(escaped: string): string {
-    return escaped.replace(/(https?:\/\/[^\s<]+)/g, (m) => `<a href="${m}" style="color:#1d4ed8">${m}</a>`);
+export interface RenderHtmlOptions {
+    ctaUrl?: string | null;
+    ctaLabel?: string | null;
+    /** Trusted HTML placed after the button (the statement table). */
+    extraHtml?: string | null;
+    heading?: string | null;
+    /** Merchant notice: compact layout, no support line. */
+    compact?: boolean;
+    /** Amber notice shown above the body (plain text). */
+    warning?: string | null;
 }
 
 /**
- * Simple branded HTML shell around an already-rendered plain-text body:
- * business name header, paragraphs, optional call-to-action button and the
- * configured footer.
+ * The HTML version of an already-rendered plain-text body, in the shared
+ * e-mail layout (logo or business name, accent bar, heading, body, button,
+ * sign-off, footer). The text itself is unchanged; a trailing "Kind regards"
+ * paragraph is moved below the button.
  */
 export function renderHtml(
     bodyText: string,
-    config: Pick<DunningConfig, 'businessName' | 'emailFooter'>,
-    opts: { ctaUrl?: string | null; ctaLabel?: string | null; extraHtml?: string | null } = {},
+    config: Pick<DunningConfig, 'businessName' | 'emailFooter'> & { replyTo?: string | null; remittanceText?: string | null },
+    opts: RenderHtmlOptions = {},
 ): string {
-    const accent = '#1d4ed8';
-    const paragraphs = tidyText(bodyText)
-        .split(/\n{2,}/)
-        .map(p => `<p style="margin:0 0 14px;line-height:1.6">${linkify(escapeHtml(p)).replace(/\n/g, '<br>')}</p>`)
-        .join('');
-    const cta = opts.ctaUrl
-        ? `<table role="presentation" cellpadding="0" cellspacing="0" style="margin:18px 0"><tr><td style="border-radius:8px;background:${accent}">
-      <a href="${escapeHtml(opts.ctaUrl)}" style="display:inline-block;padding:13px 26px;color:#ffffff;text-decoration:none;font-weight:bold">${escapeHtml(opts.ctaLabel || 'View & pay online')} →</a>
-    </td></tr></table>`
-        : '';
-    const name = config.businessName || '';
-    return `<!doctype html><html><body style="margin:0;background:#f4f6fb;font-family:Arial,Helvetica,sans-serif;color:#1f2937">
-<div style="max-width:600px;margin:24px auto;background:#ffffff;border-radius:10px;overflow:hidden;border:1px solid #e5e7eb">
-  <div style="background:${accent};padding:18px 28px">
-    <span style="color:#ffffff;font-size:18px;font-weight:bold">${escapeHtml(name || 'Credit account')}</span>
-  </div>
-  <div style="padding:26px 28px">
-    ${paragraphs}
-    ${cta}
-    ${opts.extraHtml || ''}
-  </div>
-  <div style="border-top:1px solid #e5e7eb;background:#f8fafc;padding:16px 28px;font-size:11.5px;color:#94a3b8;line-height:1.7">
-    ${name ? `<strong style="color:#64748b">${escapeHtml(name)}</strong>` : ''}
-    ${config.emailFooter ? `<br>${escapeHtml(config.emailFooter).replace(/\n/g, '<br>')}` : ''}
-  </div>
-</div>
-</body></html>`;
+    const branding = emailBranding(config);
+    const paragraphs = tidyText(bodyText).split(/\n{2,}/);
+    let signOff = '';
+    const last = paragraphs[paragraphs.length - 1] || '';
+    if (paragraphs.length > 1 && /^kind regards,?/i.test(last)) {
+        signOff = last;
+        paragraphs.pop();
+    }
+    const warning = opts.warning ? warningBox(escapeHtml(opts.warning)) : '';
+    const content = warning + bodyBlocks(paragraphs.join('\n\n'), branding.accentColor, { remittanceText: config.remittanceText });
+    const closing = signOff ? bodyBlocks(signOff, branding.accentColor) : '';
+    return renderLayout({
+        branding,
+        heading: opts.heading || null,
+        preheader: opts.heading || null,
+        contentHtml: content,
+        cta: opts.ctaUrl ? { url: opts.ctaUrl, label: opts.ctaLabel || 'View and pay online' } : null,
+        afterHtml: (opts.extraHtml || '') + closing,
+        compact: !!opts.compact,
+        showSupport: !opts.compact,
+    });
 }

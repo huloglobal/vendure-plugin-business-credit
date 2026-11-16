@@ -7,6 +7,7 @@ import { configureBusinessCredit } from '../src/runtime';
 import { MailerService } from '../src/dunning';
 import { BusinessCreditService } from '../src/business-credit.service';
 import { LoyaltyService } from '../src/loyalty/loyalty.service';
+import { rateLimiter } from '../src/rate-limit';
 
 /**
  * 0.5.0 parity wave (WordPress → Vendure): invoices raised by hand, the
@@ -217,6 +218,12 @@ run('@huloglobal/vendure-plugin-business-credit 0.5.0 parity (MariaDB)', () => {
         expect(r.body).toMatchObject({ ok: true, kind: 'reminder_before', to: OWNER_EMAIL, invoiceId: manual1.id, amountMinor: 35000 });
         const mail = await mailAfter(before, /is due on/);
         expect(mail.text).toContain(manual1.invoiceNumber);
+        // 0.6.0 layout: heading, accent bar, info box, button; the text part is sent too.
+        expect(mail.html).toContain(`Invoice ${manual1.invoiceNumber} is due on`);
+        expect(mail.html).toContain('border-bottom:3px solid #155dfc');
+        expect(mail.html).toContain('>View and pay invoice</a>');
+        expect(mail.html).not.toMatch(/<style/i);
+        expect(mail.text).not.toMatch(/<[a-z]/i);
         const again = await admin('POST', `invoices/${manual1.id}/remind`);
         expect(again.status).toBe(409);
         expect(again.body.error).toBe('recently_reminded');
@@ -258,6 +265,23 @@ run('@huloglobal/vendure-plugin-business-credit 0.5.0 parity (MariaDB)', () => {
         expect(shopOne.body.error).toBe('stripe_not_configured');
         const shopMany = await mine('POST', 'invoices/pay-link', { invoiceIds: [manual1.id, second.body.invoice.id], successUrl: `${BASE}/ok`, cancelUrl: `${BASE}/no` });
         expect(shopMany.status).toBe(402);
+
+        // 0.6.0: return URLs are optional (default: the storefront's credit page); non-http(s) URLs are refused.
+        const noUrls = await mine('POST', 'invoices/pay-link', { invoiceIds: [manual1.id] });
+        expect(noUrls.status).toBe(409);
+        expect(noUrls.body.error).toBe('stripe_not_configured');
+        const badUrl = await mine('POST', 'invoices/pay-link', { invoiceIds: [manual1.id], successUrl: 'javascript:alert(1)' });
+        expect(badUrl.status).toBe(400);
+        expect(badUrl.body.error).toBe('invalid_url');
+        // 20 pay links / top-ups per 10 minutes per customer.
+        let limited: any = null;
+        for (let i = 0; i < 25 && !limited; i++) {
+            const r = await mine('POST', 'invoices/pay-link', { invoiceIds: [manual1.id] });
+            if (r.status === 429) limited = r;
+        }
+        expect(limited?.body.error).toBe('rate_limited');
+        expect(limited?.body.retryAfterSeconds).toBeGreaterThan(0);
+        rateLimiter.reset();
 
         // Viewers cannot pay.
         await signIn(VIEWER_EMAIL);

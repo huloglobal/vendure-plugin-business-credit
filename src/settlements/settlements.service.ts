@@ -61,9 +61,12 @@ function placeholders(n: number): string {
     return Array.from({ length: n }, () => '?').join(', ');
 }
 
-function csvEscape(v: unknown): string {
+export function csvEscape(v: unknown): string {
     if (v === null || v === undefined) return '';
-    const s = typeof v === 'object' ? JSON.stringify(v) : String(v);
+    let s = typeof v === 'object' ? JSON.stringify(v) : String(v);
+    // Text a spreadsheet would run as a formula (customer-entered company names,
+    // purchase orders, references) gets a leading apostrophe; numbers stay numbers.
+    if (typeof v !== 'number' && typeof v !== 'bigint' && /^[=+\-@\t\r]/.test(s)) s = `'${s}`;
     return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 

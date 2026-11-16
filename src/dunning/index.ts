@@ -9,7 +9,9 @@ export type { DunningLastRun } from './dunning.cron';
 export { MailerService } from './mailer.service';
 export type { MailSender } from './mailer.service';
 export { DunningController } from './dunning.controller';
-export { DEFAULT_TEMPLATES, renderHtml, renderKind, renderTemplate, sampleVars } from './templates';
+export { DEFAULT_TEMPLATES, HEADINGS, MERCHANT_KINDS, renderHeading, renderHtml, renderKind, renderTemplate, sampleVars } from './templates';
+export { DEFAULT_ACCENT, emailBranding, renderLayout, safeAccent, safeHttpUrl } from './email-layout';
+export type { BusinessCreditEmailOptions, EmailBranding } from './email-layout';
 export {
     cronExpressionForDailyAt, daysSinceDue, isOverdue, isStatementDay, lastMonthPeriod, lateFeeForPeriod, monthPeriod,
     parseSchedule, pickReminder, reminderDaysDue, reminderKindForDay,

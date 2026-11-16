@@ -162,6 +162,55 @@ export class StatementsService implements OnModuleInit {
         return out.join('\n');
     }
 
+    /**
+     * The statement as an e-mail block: inline styles and tables only (mail
+     * clients drop <style>), sized for the 600px e-mail card. Remittance text
+     * and footer are left to the e-mail layout.
+     */
+    renderStatementEmailHtml(st: Statement, accent = '#155dfc'): string {
+        const cur = st.currencyCode;
+        const f = (n: number) => formatMinor(n, cur);
+        const F = 'font-family:Arial, Helvetica, sans-serif;';
+        const th = `padding:6px 6px;${F}font-size:12px;line-height:16px;color:#6b7280;text-transform:uppercase;letter-spacing:0.5px;font-weight:bold;border-bottom:1px solid #e5e7eb;`;
+        const td = `padding:6px 6px;${F}font-size:13px;line-height:18px;color:#374151;border-bottom:1px solid #f3f4f6;vertical-align:top;`;
+        const num = 'text-align:right;white-space:nowrap;';
+        const mono = 'font-family:Consolas, Menlo, monospace;';
+        const label = `${F}font-size:12px;line-height:16px;color:#6b7280;text-transform:uppercase;letter-spacing:1px;font-weight:bold;padding:18px 0 6px 0;`;
+        const table = (head: string, body: string) =>
+            `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;"><tr>${head}</tr>${body}</table>`;
+        const lines = [
+            `<tr><td style="${td}">${esc(dateOnly(st.from))}</td><td style="${td}">Opening balance</td><td style="${td}${num}"></td><td style="${td}${num}"></td><td style="${td}${num}">${esc(f(st.openingBalanceMinor))}</td></tr>`,
+            ...st.lines.map(l => `<tr><td style="${td}white-space:nowrap;">${esc(dateOnly(l.date))}</td>`
+                + `<td style="${td}">${esc(l.description)}${l.reference && l.reference !== l.description ? `<br><span style="${mono}font-size:12px;color:#6b7280;">${esc(l.reference)}</span>` : ''}</td>`
+                + `<td style="${td}${num}">${l.debitMinor ? esc(f(l.debitMinor)) : ''}</td><td style="${td}${num}">${l.creditMinor ? esc(f(l.creditMinor)) : ''}</td>`
+                + `<td style="${td}${num}">${esc(f(l.balanceMinor))}</td></tr>`),
+            `<tr><td style="${td}font-weight:bold;color:#111827;">${esc(dateOnly(st.to))}</td><td style="${td}font-weight:bold;color:#111827;">Closing balance</td>`
+                + `<td style="${td}${num}">${esc(f(st.totals.debitMinor))}</td><td style="${td}${num}">${esc(f(st.totals.creditMinor))}</td>`
+                + `<td style="${td}${num}font-weight:bold;color:#111827;">${esc(f(st.closingBalanceMinor))}</td></tr>`,
+        ].join('');
+        const activity = table(
+            `<td style="${th}">Date</td><td style="${th}">Description</td><td style="${th}${num}">Debit</td><td style="${th}${num}">Credit</td><td style="${th}${num}">Balance</td>`,
+            lines);
+        const open = st.openInvoices.length
+            ? table(
+                `<td style="${th}">Invoice</td><td style="${th}">Due</td><td style="${th}${num}">Balance</td><td style="${th}">Status</td>`,
+                st.openInvoices.map(i => `<tr><td style="${td}${mono}">${esc(i.invoiceNumber)}</td><td style="${td}white-space:nowrap;">${esc(dateOnly(i.dueAt))}</td>`
+                    + `<td style="${td}${num}">${esc(f(i.balanceMinor))}</td>`
+                    + `<td style="${td}">${i.daysOverdue > 0 ? `<span style="color:#b42318;font-weight:bold;">${i.daysOverdue} days overdue</span>` : esc(i.status)}</td></tr>`).join(''))
+            : `<p style="margin:0;${F}font-size:14px;line-height:22px;color:#6b7280;">Nothing outstanding.</p>`;
+        const buckets: Array<[string, number]> = [
+            ['Current', st.aging.current], ['1–30 days', st.aging.d1_30], ['31–60 days', st.aging.d31_60],
+            ['61–90 days', st.aging.d61_90], ['90+ days', st.aging.d90plus],
+        ];
+        const aging = `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">`
+            + buckets.map(([k, v]) => `<tr><td style="padding:3px 0;${F}font-size:14px;color:#6b7280;">${esc(k)}</td><td align="right" style="padding:3px 0;${F}font-size:14px;color:#111827;">${esc(f(v))}</td></tr>`).join('')
+            + `<tr><td style="padding:6px 0 0 0;${F}font-size:14px;color:#111827;font-weight:bold;border-top:1px solid #e5e7eb;">Total due</td><td align="right" style="padding:6px 0 0 0;${F}font-size:15px;color:${esc(accent)};font-weight:bold;border-top:1px solid #e5e7eb;">${esc(f(st.aging.totalMinor))}</td></tr></table>`;
+        return `<div style="${label}">Account activity</div>${activity}`
+            + `<div style="${label}">Open invoices</div>${open}`
+            + `<div style="${label}">Aging</div>`
+            + `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:separate;margin:0 0 18px 0;"><tr><td style="padding:12px 16px;background-color:#f9fafb;border:1px solid #e5e7eb;border-radius:8px;">${aging}</td></tr></table>`;
+    }
+
     renderStatementHtml(st: Statement, config: StatementBranding | null | undefined = null): string {
         const cur = st.currencyCode;
         const f = (n: number) => formatMinor(n, cur);
