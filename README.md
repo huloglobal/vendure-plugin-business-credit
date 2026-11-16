@@ -93,6 +93,7 @@ export const config: VendureConfig = {
 | `smtp` | no | `{ host, port, user, pass, from }` for reminders, statements and decisions. Without it the `SMTP_SERVER / SMTP_PORT / SMTP_USER / SMTP_PASSWORD / SMTP_FROM` env vars are used; without either, emails are skipped and reported. |
 | `stripeWebhookSecret` | no | Signing secret of the Stripe webhook endpoint that delivers to `/business-credit/stripe-webhook`. A per-channel `BUSINESS_CREDIT_STRIPE_WEBHOOK_SECRET_<CHANNELCODE>` env var overrides it. |
 | `crons` | no | `{ enabled?, dailyAt? }`. The daily dunning pass runs at 07:00 server time on the **worker** process. `enabled: true` forces it onto the current process too (single-process installs); otherwise only the worker runs it. `dailyAt: 'HH:MM'` moves the time. The admin *Run now* button and `POST /business-credit/dunning/run` work on any process. The `@Cron` timers need `ScheduleModule.forRoot()` (from `@nestjs/schedule`) imported somewhere in the host; without it the plugin's own `setTimeout` fallback for `dailyAt` still fires. From 0.3.2 every run takes a database lock (`GET_LOCK` / `pg_try_advisory_lock`), so two processes or an overlapping *Run now* can never charge a fee or send a reminder twice. |
+| `email` | no | `{ accentColor?, logoUrl?, logoWidth?, supportEmail? }` — how the customer e-mails look. `accentColor` (`#rgb`/`#rrggbb`, default `#155dfc`) colours the header bar, buttons and links; `logoUrl` (absolute http(s) URL) replaces the business name at the top, `logoWidth` 40–300 px (default 140); `supportEmail` is shown under the sign-off (default: the channel's *Reply-to*). Business name, reply-to and footer are per channel (Settings). |
 
 **Admin UI:** add the extension to your `compileUiExtensions` call:
 
@@ -674,8 +675,17 @@ the product-page preview and the checkout.
 
 ## Emails and SMTP
 
-Seventeen kinds, all plain text wrapped in a small branded HTML shell
-(business name header, call-to-action button, footer):
+Eighteen kinds. Each is sent as plain text with an HTML alternative in one
+mail-client-safe layout (0.6.0): a 600px white card with your logo (the
+`email.logoUrl` option) or the channel's *Business name*, a 3px accent bar
+(`email.accentColor`, default `#155dfc`), a heading, the body, a button, the
+sign-off with your support address and a footer strip with the channel's
+*Email footer*. Label lines ("Amount: …") are shown as an info box, the
+channel's *Remittance text* as a "How to pay" box, overdue notices and
+suspension reasons in an amber box, and statements as an inline table.
+Inline styles and tables only; every value is escaped. Notices to your own
+notify address (`application_received` summary, `invitation_accepted`,
+`plan_requested`, `review_due`) use a compact version.
 
 | Kind | Sent when |
 |---|---|
@@ -898,8 +908,8 @@ accepts `all` on listings.
 | POST | `invitations/accept` | `{ token }` → 201 `{ invitation: { id, status, companyName, acceptedAt }, account, availability }` (400 `token_required`, 403 `email_mismatch`, 404 `invitation_not_found`, 409 `invitation_expired` / `invitation_not_pending` / `account_exists`) |
 | GET | `invoices?status&page&pageSize` | `{ items, total, page, pageSize, cardPayLinks }` (`{ account: null, items: [] }` without an account) |
 | GET | `invoices/:id` | `{ invoice, ledger, settlements, plan, cardPayLinks, planRequests }` — admin-only fields stripped; `plan` is the active or completed plan without its internal note; 404 for another customer's invoice |
-| POST | `invoices/:id/plan/request` | `{ instalments (2–60), message? }` → 202 `{ ok, invoiceId, invoiceNumber, instalments, message, requestedAt }` — emails the merchant, creates nothing (402 without a licence, 403 `plan_requests_disabled`, 404 `invoice_not_found`, 409 `invoice_not_open` / `plan_exists`, 400 `invalid_instalments`) |
-| POST | `invoices/pay-link` | `{ invoiceIds, successUrl, cancelUrl }` → `{ ok, url, sessionId, amountMinor, currencyCode, invoiceIds }` (one invoice: free; several: premium `card_pay_links`; viewers 403) |
+| POST | `invoices/:id/plan/request` | `{ instalments (2–60), message? }` → 202 `{ ok, invoiceId, invoiceNumber, instalments, message, requestedAt }` — e-mails the merchant, creates nothing; 5 an hour per account (429 `rate_limited`, 402 without a licence, 403 `plan_requests_disabled`, 404 `invoice_not_found`, 409 `invoice_not_open` / `plan_exists`, 400 `invalid_instalments`) |
+| POST | `invoices/pay-link` | `{ invoiceIds, successUrl?, cancelUrl? }` → `{ ok, url, sessionId, amountMinor, currencyCode, invoiceIds }` (one invoice: free; several: premium `card_pay_links`; viewers 403). Return URLs default to `<storefront>/account/credit?paid=1&session=…` / `?cancelled=1` and must be absolute http(s) URLs (400 `invalid_url`); 20 links or top-ups per 10 minutes per customer (429 `rate_limited`) |
 | POST | `top-up` | `{ amountMinor, successUrl?, cancelUrl? }` → `{ ok, url, sessionId, amountMinor, currencyCode }` — Stripe Checkout that adds prepaid funds (premium; 404 `no_account`, 409 `stripe_not_configured`) |
 | GET | `settlements?page&pageSize` | `{ items, total, page, pageSize, fundsHeldMinor }` — the customer's payments, deposits and top-ups (admin-only fields stripped) |
 | GET | `statement?from&to&format=html` | the statement (JSON, or the rendered page) |

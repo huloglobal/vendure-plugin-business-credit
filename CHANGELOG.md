@@ -5,6 +5,45 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and this project
 adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] — 2026-11-16
+
+### Changed — e-mails
+- **Every e-mail restyled** into one mail-client-safe layout: a 600px white card on a light grey background,
+  your logo or the channel's business name over a 3px accent bar, a heading per kind, the body, a button,
+  the sign-off (with your support address on customer e-mails) and a footer strip with the channel's e-mail
+  footer. Label lines become an info box, the remittance text a "How to pay" box, an overdue invoice and a
+  suspension reason an amber notice. Inline styles and tables only (no `<style>` block), every value
+  escaped. Applies to: application received / approved / rejected, invoice issued, payment received,
+  reminders (before due, due, overdue — late fees show in the amounts), suspension, statement, invitation,
+  member added, member invited, payment plan, loyalty tier change; the merchant notices (new application,
+  invitation accepted, plan requested, review due) use a compact version.
+- **Statement e-mails** carry the statement as an inline-styled table (account activity, open invoices,
+  aging). It used to be the web page's markup, whose styling mail clients stripped.
+- The plain-text part is unchanged and still sent with every e-mail; customer e-mails add the support
+  address under the sign-off when one is configured. Wording: "e-mail", "View and pay".
+
+### Added
+- Plugin option **`email`**: `{ accentColor?, logoUrl?, logoWidth?, supportEmail? }` (default accent
+  `#155dfc`; the support address defaults to the channel's reply-to). Existing settings — business name,
+  reply-to, footer, remittance text — keep working as before.
+- Exports `renderLayout`, `emailBranding`, `HEADINGS`, `renderHeading`, `MERCHANT_KINDS`.
+
+### Fixed
+- **CSV exports** (invoices, settlements, ledger, loyalty) prefix text cells that start with `=`, `+`, `-`,
+  `@`, tab or CR with an apostrophe, so a company name, purchase order or reference typed by a customer
+  cannot run as a spreadsheet formula. Numbers are unchanged.
+- **Storefront pay links and top-ups** are rate-limited (20 per 10 minutes per customer; each creates a
+  Stripe Checkout Session), and **payment-plan requests** (each e-mails you) to 5 an hour per account;
+  429 `rate_limited` with `retryAfterSeconds`.
+- `POST /business-credit/my/invoices/pay-link` no longer needs `successUrl`/`cancelUrl` (it answered 400
+  `missing_urls`); they default to the storefront's credit page, as the admin route does. Return URLs sent
+  by the storefront must be absolute http(s) URLs (400 `invalid_url`).
+
+### Dependencies
+- `mysql2` (dev) ^3.24.6. Held back (majors): `typescript` 7, `vitest` 5 (the monorepo harness pins 2.1.9),
+  `nodemailer` 10 / `@types/nodemailer` 8 (the peer range stays `>=6`), `@types/node` 26, `typeorm` 1.x
+  (Vendure 3.x ships TypeORM 0.3). Peer `@vendure/core >=3.5.0 <4.0.0` unchanged.
+
 ## [0.5.0] — 2026-11-13
 
 Parity with the WordPress editions (HULO Business Credit / Business Credit Pro): what is free on WordPress is
