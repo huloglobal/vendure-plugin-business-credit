@@ -97,7 +97,7 @@ export class BusinessCreditPlugin {
 
     static startEvaluation(): void {
         if (!BusinessCreditPlugin.evalClientInternal) {
-            BusinessCreditPlugin.evalClientInternal = new EvaluationClient({ packageName: PKG_NAME, packageVersion: PKG_VERSION });
+            BusinessCreditPlugin.evalClientInternal = new EvaluationClient({ packageName: PKG_NAME, packageVersion: PKG_VERSION, site: () => BusinessCreditPlugin.licenceHost || null });
             if (BusinessCreditPlugin.statsProvider) BusinessCreditPlugin.evalClientInternal.setStatsProvider(BusinessCreditPlugin.statsProvider);
             BusinessCreditPlugin.evalClientInternal.start();
         }
