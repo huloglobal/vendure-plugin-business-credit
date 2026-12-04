@@ -1207,19 +1207,33 @@ evaluation ping and, after purchase, the heartbeat, so renewal and
 win-back emails can say what the plugin did. `HULO_HEARTBEAT_DISABLED=true`
 stops the heartbeat as before.
 
-## Licence & billing
+## Licence and source code
 
-Without a key the plugin runs a 14-day evaluation with every feature on,
-then continues in the free tier. Buy a licence from *Sales → Business credit
-→ Licence & billing* (the key installs itself when the purchase completes
-and is stored in the database), paste a key you already have into the same
-card (`POST /business-credit/licence/activate`), or pass it as the
-`licenceKey` option. The card also opens the billing portal for
-subscription licences. Pricing is on the plugin page:
-https://huloglobal.com/vendure-plugins/business-credit/
+This package is free software under the
+[GNU Affero General Public License version 3](./LICENSE) (`AGPL-3.0-only`).
+You may run, copy, study, modify and redistribute it under that licence,
+whether you got it from the [public source](https://github.com/huloglobal/vendure-plugin-business-credit) or from npm.
 
-The plugin checks the npm registry daily and shows an update banner with a
-one-click update; it never phones home with customer data.
+- **Modified versions used over a network:** if you modify this plugin and
+  let other people use it over a network (for example shop staff in the
+  admin or shoppers on the storefront), section 13 of the AGPL requires you
+  to offer those users the complete source code of your modified version.
+- **What HULO sells:** licence keys that switch on the licensed features,
+  updates and security notices delivered through HULO's services,
+  HULO-hosted services and support. These are sold separately from the code
+  and buying them does not change your rights under the AGPL. See the
+  [Plugin Terms](https://huloglobal.com/legal/terms/) and
+  [Open source and licensing](https://huloglobal.com/legal/open-source/).
+- **Update and security notices:** the admin's update banner asks the HULO
+  licence server (`POST /licence/updates/check`) once a day, sending the plugin
+  name, its version and the licence key or evaluation token, and nothing
+  about the shop's customers. Installs without a key or active evaluation see
+  no update or security notices and the one-click updater is off; installing
+  any version with npm or yarn is unaffected.
+- **Names and logos:** the AGPL does not licence the "HULO" and
+  "HULO Global" names or logos. Please do not use them for a modified
+  version.
+- **Source for this version:** https://github.com/huloglobal/vendure-plugin-business-credit/tree/v0.7.0
 
 ## FAQ
 
@@ -1283,7 +1297,3 @@ straight away (free); the automatic schedule is licensed.
 **Can I send my own emails?** Leave SMTP unconfigured (the plugin then
 skips its emails and says so in the report) and subscribe to
 `BusinessCreditEvent` on the `EventBus`.
-
-## Licence
-
-AGPL-3.0-or-later. Commercial licences: https://huloglobal.com/vendure-plugins/business-credit/

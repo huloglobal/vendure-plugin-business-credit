@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 /**
  * Pure date/money logic of the daily dunning run. No DB, no Nest — unit
  * tested in `schedule.test.ts`. Everything works on whole calendar days

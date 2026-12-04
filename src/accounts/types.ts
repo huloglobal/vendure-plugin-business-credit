@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 import type { InvoiceLine } from './credit-math';
 import { AccountStatus, ApplicationStatus, InvitationStatus, InvoiceStatus, MemberRole } from '../schema';
 import { BUY_URL } from '../runtime';

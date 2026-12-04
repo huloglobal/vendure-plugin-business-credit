@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 import type { EvaluationState, LicenceStatus } from '@huloglobal/vendure-licence-sdk';
 
 import type { BusinessCreditEmailOptions } from './dunning/email-layout';

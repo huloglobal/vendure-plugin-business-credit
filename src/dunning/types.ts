@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 /**
  * Types of the dunning module (reminders, late fees, auto-suspend,
  * statement emails and the transactional customer emails).

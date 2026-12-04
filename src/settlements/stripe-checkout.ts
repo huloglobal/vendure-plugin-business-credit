@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 /**
  * Stripe Checkout Sessions over the platform `fetch` — no SDK. Bodies are
  * form-encoded the way the SDK does it (`a[b][0][c]=v`). The fetch

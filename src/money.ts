@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 /** Integer-minor-unit money helpers shared by every module. */
 
 const FORMATTERS = new Map<string, { fmt: Intl.NumberFormat; divisor: number }>();

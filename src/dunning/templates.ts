@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 /**
  * Default email copy per kind and the `{{var}}` renderer. Copy is plain text
  * with blank-line paragraphs; `renderHtml` puts the rendered text into the

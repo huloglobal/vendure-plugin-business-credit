@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 /**
  * The e-mail layout every Business Credit message is sent in: a 600px white
  * card on a light grey background, the merchant's logo (or business name)

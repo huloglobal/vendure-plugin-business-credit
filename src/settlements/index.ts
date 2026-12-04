@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 /**
  * Module B — settlements: money in, allocation, ledger, write-offs, fees,
  * refunds, Stripe pay links + webhook, statements, CSV exports, payment plans.

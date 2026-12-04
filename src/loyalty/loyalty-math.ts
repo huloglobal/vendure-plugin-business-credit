@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 /**
  * Pure loyalty maths — no DB, no Vendure. Unit-tested in `loyalty-math.test.ts`.
  *

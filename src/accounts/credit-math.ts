@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 import { AccountStatus, InvoiceStatus, MemberRole } from '../schema';
 import { addDays, clampNonNegative, daysBetween, formatMinor } from '../money';
 import { AgingBuckets, Availability, CreditDecision } from './types';

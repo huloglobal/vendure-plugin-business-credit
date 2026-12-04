@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 /**
  * Module L — loyalty points: per-channel programme config with tiers,
  * lazily created accounts, earning on settled orders, redemption at

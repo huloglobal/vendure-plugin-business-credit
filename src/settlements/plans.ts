@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 /**
  * Pure payment-plan maths (no DB, no Nest) — unit tested in `plans.test.ts`.
  *

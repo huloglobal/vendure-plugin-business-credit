@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 /**
  * Module C — reminders (instalment-aware for payment plans), late fees,
  * auto-suspend, statement emails, invitation expiry, review reminders and

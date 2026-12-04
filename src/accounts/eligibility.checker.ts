@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 import { CustomerService, Injector, LanguageCode, Logger, Order, PaymentMethodEligibilityChecker, RequestContext } from '@vendure/core';
 
 import { AccountsService } from './accounts.service';
