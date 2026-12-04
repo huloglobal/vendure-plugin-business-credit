@@ -5,6 +5,13 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and this project
 adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] — 2026-12-04
+
+### Fixed
+- E-mails no longer print a "Label:" line with nothing after it when an optional value is unknown. In particular the
+  "application received" e-mail said "Requested credit limit: £0.00" when the applicant left the limit blank (or applied
+  through a form without that field); the line is now left out, and the merchant notice says "Requested limit: not stated".
+
 ## [0.7.0] — 2026-12-04
 
 ### Changed

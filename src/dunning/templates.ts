@@ -248,10 +248,24 @@ export function tidyText(text: string): string {
     return text.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
+/**
+ * Drop "Label: {{var}}" lines whose only variable is empty, so an optional
+ * value that is not known (e.g. no credit limit requested) leaves no
+ * dangling "Requested credit limit:" line.
+ */
+export function dropEmptyLabelLines(text: string, vars: Partial<EmailVars>): string {
+    return String(text ?? '').split('\n').filter(line => {
+        const m = /^[^{}\n]*:[ \t]*\{\{\s*(\w+)\s*\}\}[ \t]*$/.exec(line);
+        if (!m) return true;
+        const v = (vars as any)[m[1]];
+        return !(v === null || v === undefined || String(v).trim() === '');
+    }).join('\n');
+}
+
 export function renderKind(kind: EmailKind, vars: Partial<EmailVars>, overrides?: Partial<EmailTemplate>): { subject: string; text: string } {
     const tpl = DEFAULT_TEMPLATES[kind];
     const subject = renderTemplate(overrides?.subject || tpl.subject, vars).replace(/\s+/g, ' ').trim();
-    const text = tidyText(renderTemplate(overrides?.body || tpl.body, vars));
+    const text = tidyText(renderTemplate(dropEmptyLabelLines(overrides?.body || tpl.body, vars), vars));
     return { subject, text };
 }
 

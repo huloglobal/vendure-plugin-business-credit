@@ -667,7 +667,8 @@ export class DunningService implements OnModuleInit {
         const cfg = await this.channelConfig(app.channelId);
         const vars = await this.baseVars(cfg, app.channelId, {
             customerName: app.contactName || app.companyName || 'there',
-            creditLimit: formatMinor(app.requestedLimitMinor, app.currencyCode || cfg.currencyCode),
+            // No limit requested (left blank, or a form without the field): leave the line out rather than say £0.00.
+            creditLimit: Number(app.requestedLimitMinor) > 0 ? formatMinor(app.requestedLimitMinor, app.currencyCode || cfg.currencyCode) : '',
             termsDays: String(app.requestedTermsDays ?? ''),
         });
         const result = await this.deliver('application_received', app.email, vars, cfg, app.channelId, {});
@@ -678,7 +679,7 @@ export class DunningService implements OnModuleInit {
                 `Company: ${app.companyName || '-'}`,
                 `Contact: ${app.contactName || '-'} <${app.email}>`,
                 `Phone: ${app.phone || '-'}`,
-                `Requested limit: ${formatMinor(app.requestedLimitMinor, app.currencyCode || cfg.currencyCode)} on ${app.requestedTermsDays ?? '-'} day terms`,
+                `Requested limit: ${Number(app.requestedLimitMinor) > 0 ? formatMinor(app.requestedLimitMinor, app.currencyCode || cfg.currencyCode) : 'not stated'} on ${app.requestedTermsDays ?? '-'} day terms`,
                 `Company number: ${app.companyNumber || '-'} · VAT: ${app.vatNumber || '-'}`,
             ];
             if (app.message) lines.push('', `Message:\n${app.message}`);
