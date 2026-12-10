@@ -12,6 +12,7 @@ import { AccountsService } from './accounts.service';
 import { ConfigService } from './config.service';
 import { BusinessCreditError } from './types';
 import { isAdminApiSession } from '@huloglobal/vendure-licence-sdk';
+import { mayUseChannel, scopedChannel, unrestricted } from '../channel-scope';
 
 /** Customer-level permissions: reads need ReadCustomer, writes UpdateCustomer. */
 function denyUnlessAdmin(ctx: RequestContext, res: Response, write: boolean): boolean {
@@ -90,11 +91,33 @@ export class AccountsController {
         return 'admin';
     }
 
-    /** `?channelId=` → that channel; `all` → undefined (every channel); omitted → the request's channel. */
-    private channelFrom(ctx: RequestContext, raw?: string, allowAll = true): number | undefined {
-        if (raw === 'all' && allowAll) return undefined;
-        const n = Number(raw);
-        return Number.isFinite(n) && n > 0 ? n : Number(ctx.channelId);
+    /**
+     * `?channelId=` → that channel; `all` → undefined (every channel); omitted → the request's channel.
+     * Channel-restricted administrators only get channels their roles cover (403 `forbidden_channel`
+     * otherwise; `all` becomes their active channel). Call it inside `respond`.
+     */
+    private channelFrom(ctx: RequestContext, raw?: string, allowAll = true, write = false): number | undefined {
+        const scoped = scopedChannel(ctx as any, raw, write ? Permission.UpdateCustomer : Permission.ReadCustomer, allowAll);
+        if (!scoped.ok) throw new BusinessCreditError(403, 'forbidden_channel', 'You do not have access to that channel');
+        return scoped.channelId;
+    }
+
+    /** `fn` after the channel check of `ensureChannel`. */
+    private scoped<R>(ctx: RequestContext, kind: 'account' | 'application' | 'invitation', id: string | number, write: boolean, fn: () => Promise<R>): () => Promise<R> {
+        return async () => {
+            await this.ensureChannel(ctx, kind, id, write);
+            return fn();
+        };
+    }
+
+    /** 404 (as if missing) when the record belongs to a channel the administrator's roles do not cover. */
+    private async ensureChannel(ctx: RequestContext, kind: 'account' | 'application' | 'invitation', id: string | number, write: boolean): Promise<void> {
+        const perm = write ? Permission.UpdateCustomer : Permission.ReadCustomer;
+        if (unrestricted(ctx as any, perm)) return; // every channel: no lookup
+        const channelId = await this.accounts.channelOfRecord(kind, Number(id));
+        if (channelId !== null && !mayUseChannel(ctx as any, channelId, perm)) {
+            throw new BusinessCreditError(404, `${kind}_not_found`, `${kind[0].toUpperCase()}${kind.slice(1)} not found`);
+        }
     }
 
     // ── Dashboard / config ──────────────────────────────────────────────
@@ -119,7 +142,10 @@ export class AccountsController {
     async getConfig(@Ctx() ctx: RequestContext, @Res() res: Response, @Query('channelId') channelId?: string) {
         if (denyUnlessAdmin(ctx, res, false)) return;
         if (channelId === 'all') {
-            await respond(res, async () => ({ premium: hasPremium(), configs: await this.config.listConfigs() }));
+            await respond(res, async () => ({
+                premium: hasPremium(),
+                configs: (await this.config.listConfigs()).filter(c => mayUseChannel(ctx as any, (c as any).channelId, Permission.ReadCustomer)),
+            }));
             return;
         }
         await respond(res, async () => ({ premium: hasPremium(), config: await this.config.getConfig(this.channelFrom(ctx, channelId, false) as number) }));
@@ -128,9 +154,11 @@ export class AccountsController {
     @Post('config')
     async updateConfig(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
-        const channelId = this.channelFrom(ctx, body?.channelId != null ? String(body.channelId) : undefined, false) as number;
         const actor = await this.actor(ctx);
-        await respond(res, async () => ({ config: await this.config.updateConfig(channelId, body || {}, actor) }));
+        await respond(res, async () => {
+            const channelId = this.channelFrom(ctx, body?.channelId != null ? String(body.channelId) : undefined, false, true) as number;
+            return { config: await this.config.updateConfig(channelId, body || {}, actor) };
+        });
     }
 
     // ── Accounts ────────────────────────────────────────────────────────
@@ -157,7 +185,7 @@ export class AccountsController {
         await respond(res, async () => ({
             account: await this.accounts.createAccount({
                 ...(body || {}),
-                channelId: this.channelFrom(ctx, body?.channelId != null ? String(body.channelId) : undefined, false) as number,
+                channelId: this.channelFrom(ctx, body?.channelId != null ? String(body.channelId) : undefined, false, true) as number,
                 customerId: Number(body?.customerId),
             }, actor),
         }), 201);
@@ -167,6 +195,7 @@ export class AccountsController {
     async getAccount(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
         if (denyUnlessAdmin(ctx, res, false)) return;
         await respond(res, async () => {
+            await this.ensureChannel(ctx, 'account', id, false);
             const account = await this.accounts.getAccount(Number(id));
             if (!account) throw new BusinessCreditError(404, 'account_not_found');
             const [events, limitHistory, members] = await Promise.all([
@@ -180,21 +209,21 @@ export class AccountsController {
     async markReviewed(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
         const actor = await this.actor(ctx);
-        await respond(res, async () => ({ account: await this.accounts.markReviewed(Number(id), body?.note ?? null, actor) }));
+        await respond(res, this.scoped(ctx, 'account', id, true, async () => ({ account: await this.accounts.markReviewed(Number(id), body?.note ?? null, actor) })));
     }
 
     // ── Invoices raised by hand (0.5.0, free) ───────────────────────────
     @Post('accounts/:id/invoices')
     async raiseInvoice(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
-        await respond(res, async () => this.accounts.raiseInvoice(Number(id), {
+        await respond(res, this.scoped(ctx, 'account', id, true, async () => this.accounts.raiseInvoice(Number(id), {
             lines: Array.isArray(body?.lines) ? body.lines : [],
             purchaseOrder: body?.purchaseOrder ?? null,
             termsDays: body?.termsDays === undefined || body?.termsDays === null || body?.termsDays === '' ? null : Number(body.termsDays),
             notes: body?.notes ?? null,
             overrideLimit: bool(body?.overrideLimit),
             sendEmail: body?.sendEmail === undefined ? true : bool(body.sendEmail),
-        }, await this.actor(ctx)), 201);
+        }, await this.actor(ctx))), 201);
     }
 
     // ── Members ─────────────────────────────────────────────────────────
@@ -202,6 +231,7 @@ export class AccountsController {
     async listMembers(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
         if (denyUnlessAdmin(ctx, res, false)) return;
         await respond(res, async () => {
+            await this.ensureChannel(ctx, 'account', id, false);
             const account = await this.accounts.getAccount(Number(id));
             if (!account) throw new BusinessCreditError(404, 'account_not_found');
             return {
@@ -216,63 +246,63 @@ export class AccountsController {
     async addMember(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
         const actor = await this.actor(ctx);
-        await respond(res, async () => ({
+        await respond(res, this.scoped(ctx, 'account', id, true, async () => ({
             member: await this.accounts.addMember(Number(id), {
                 customerId: body?.customerId ? Number(body.customerId) : null, email: body?.email ? String(body.email) : null, role: body?.role ?? 'buyer',
             }, actor),
-        }), 201);
+        })), 201);
     }
 
     @Post('accounts/:id/members/:memberId')
     async updateMember(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Param('memberId') memberId: string, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
         const actor = await this.actor(ctx);
-        await respond(res, async () => ({ member: await this.accounts.updateMemberRole(Number(id), Number(memberId), String(body?.role || ''), actor) }));
+        await respond(res, this.scoped(ctx, 'account', id, true, async () => ({ member: await this.accounts.updateMemberRole(Number(id), Number(memberId), String(body?.role || ''), actor) })));
     }
 
     @Delete('accounts/:id/members/:memberId')
     async removeMember(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Param('memberId') memberId: string) {
         if (denyUnlessAdmin(ctx, res, true)) return;
         const actor = await this.actor(ctx);
-        await respond(res, async () => ({ ok: true, member: await this.accounts.removeMember(Number(id), Number(memberId), actor) }));
+        await respond(res, this.scoped(ctx, 'account', id, true, async () => ({ ok: true, member: await this.accounts.removeMember(Number(id), Number(memberId), actor) })));
     }
 
     @Post('accounts/:id')
     async updateAccount(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
         const actor = await this.actor(ctx);
-        await respond(res, async () => ({ account: await this.accounts.updateAccount(Number(id), body || {}, actor) }));
+        await respond(res, this.scoped(ctx, 'account', id, true, async () => ({ account: await this.accounts.updateAccount(Number(id), body || {}, actor) })));
     }
 
     @Post('accounts/:id/status')
     async setStatus(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
         const actor = await this.actor(ctx);
-        await respond(res, async () => ({ account: await this.accounts.setStatus(Number(id), String(body?.status || '') as AccountStatus, body?.reason, actor) }));
+        await respond(res, this.scoped(ctx, 'account', id, true, async () => ({ account: await this.accounts.setStatus(Number(id), String(body?.status || '') as AccountStatus, body?.reason, actor) })));
     }
 
     @Post('accounts/:id/limit')
     async adjustLimit(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
         const actor = await this.actor(ctx);
-        await respond(res, async () => ({
+        await respond(res, this.scoped(ctx, 'account', id, true, async () => ({
             account: await this.accounts.adjustLimit(Number(id), {
                 newLimitMinor: Number(body?.newLimitMinor), kind: body?.kind === 'temporary' ? 'temporary' : 'permanent',
                 expiresAt: body?.expiresAt ?? null, reason: body?.reason ?? null,
             }, actor),
-        }));
+        })));
     }
 
     @Get('accounts/:id/limit-history')
     async limitHistory(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
         if (denyUnlessAdmin(ctx, res, false)) return;
-        await respond(res, async () => ({ items: await this.accounts.limitHistory(Number(id)) }));
+        await respond(res, this.scoped(ctx, 'account', id, false, async () => ({ items: await this.accounts.limitHistory(Number(id)) })));
     }
 
     @Get('accounts/:id/events')
     async events(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Query('limit') limit?: string) {
         if (denyUnlessAdmin(ctx, res, false)) return;
-        await respond(res, async () => ({ items: await this.accounts.listEvents(Number(id), Number(limit) || 50) }));
+        await respond(res, this.scoped(ctx, 'account', id, false, async () => ({ items: await this.accounts.listEvents(Number(id), Number(limit) || 50) })));
     }
 
     // ── Applications ────────────────────────────────────────────────────
@@ -292,9 +322,8 @@ export class AccountsController {
     async createApplication(@Ctx() ctx: RequestContext, @Res() res: Response, @Req() req: Request, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
         const actor = await this.actor(ctx);
-        const channelId = this.channelFrom(ctx, body?.channelId != null ? String(body.channelId) : undefined, false) as number;
         await respond(res, async () => ({
-            application: await this.accounts.submitApplication(channelId, body || {}, {
+            application: await this.accounts.submitApplication(this.channelFrom(ctx, body?.channelId != null ? String(body.channelId) : undefined, false, true) as number, body || {}, {
                 customerId: body?.customerId ? Number(body.customerId) : null, ip: req?.ip ?? null, byAdmin: true, actor,
             }),
         }), 201);
@@ -304,16 +333,16 @@ export class AccountsController {
     async approve(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
         const actor = await this.actor(ctx);
-        await respond(res, () => this.accounts.approveApplication(Number(id), {
+        await respond(res, this.scoped(ctx, 'application', id, true, () => this.accounts.approveApplication(Number(id), {
             creditLimitMinor: Number(body?.creditLimitMinor), termsDays: body?.termsDays != null ? Number(body.termsDays) : undefined, note: body?.note ?? null,
-        }, actor));
+        }, actor)));
     }
 
     @Post('applications/:id/reject')
     async reject(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
         const actor = await this.actor(ctx);
-        await respond(res, async () => ({ application: await this.accounts.rejectApplication(Number(id), body?.note, actor) }));
+        await respond(res, this.scoped(ctx, 'application', id, true, async () => ({ application: await this.accounts.rejectApplication(Number(id), body?.note, actor) })));
     }
 
     // ── Invitations ─────────────────────────────────────────────────────
@@ -337,9 +366,8 @@ export class AccountsController {
     async createInvitation(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
         const actor = await this.actor(ctx);
-        const channelId = this.channelFrom(ctx, body?.channelId != null ? String(body.channelId) : undefined, false) as number;
         await respond(res, async () => ({
-            invitation: await this.accounts.createInvitation(channelId, {
+            invitation: await this.accounts.createInvitation(this.channelFrom(ctx, body?.channelId != null ? String(body.channelId) : undefined, false, true) as number, {
                 email: String(body?.email || ''), creditLimitMinor: Number(body?.creditLimitMinor), termsDays: body?.termsDays != null ? Number(body.termsDays) : null,
                 companyName: body?.companyName ?? null, message: body?.message ?? null, currencyCode: body?.currencyCode ?? null,
             }, actor),
@@ -350,14 +378,14 @@ export class AccountsController {
     async revokeInvitation(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
         if (denyUnlessAdmin(ctx, res, true)) return;
         const actor = await this.actor(ctx);
-        await respond(res, async () => ({ invitation: await this.accounts.revokeInvitation(Number(id), actor) }));
+        await respond(res, this.scoped(ctx, 'invitation', id, true, async () => ({ invitation: await this.accounts.revokeInvitation(Number(id), actor) })));
     }
 
     @Post('invitations/:id/resend')
     async resendInvitation(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
         if (denyUnlessAdmin(ctx, res, true)) return;
         const actor = await this.actor(ctx);
-        await respond(res, async () => ({ invitation: await this.accounts.resendInvitation(Number(id), actor) }));
+        await respond(res, this.scoped(ctx, 'invitation', id, true, async () => ({ invitation: await this.accounts.resendInvitation(Number(id), actor) })));
     }
 
     /** PUBLIC (no session needed): what the storefront accept page shows before the invitee signs in. Unknown token → 404. */

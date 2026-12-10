@@ -894,6 +894,11 @@ export class DunningService implements OnModuleInit {
         return this.deliver('invitation_accepted', cfg.notifyEmail, vars, cfg, channelId, { ctaUrl: null });
     }
 
+    /** The invoice's channel (admin channel check); null when there is no such invoice. */
+    async channelOfInvoice(invoiceId: number): Promise<number | null> {
+        return this.accounts.channelOfRecord('invoice', invoiceId);
+    }
+
     /** Welcome note to a customer added to a company account (`member.added`). */
     async notifyMemberAdded(channelId: number, accountId: number | null, payload: any, kind: 'member_added' | 'member_invited' = 'member_added'): Promise<SendMailResult> {
         const to = payload?.customerEmail ? String(payload.customerEmail) : null;

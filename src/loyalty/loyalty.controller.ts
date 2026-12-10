@@ -12,6 +12,7 @@ import { DEFAULT_TIERS, redeemValueMinor } from './loyalty-math';
 import { LoyaltyService } from './loyalty.service';
 import { LoyaltyError, LoyaltyExportKind, LoyaltyTxStatus } from './types';
 import { isAdminApiSession } from '@huloglobal/vendure-licence-sdk';
+import { scopedChannel, unrestricted } from '../channel-scope';
 
 /** Customer-level permissions: reads need ReadCustomer, actions UpdateCustomer. */
 function denyUnlessAdmin(ctx: RequestContext, res: Response, write: boolean): boolean {
@@ -75,8 +76,11 @@ export class LoyaltyController {
         }
     }
 
-    private channel(ctx: RequestContext, q?: unknown): number {
-        return intOrUndefined(q) || Number(ctx.channelId);
+    /** The requested channel (else the active one); 403 `forbidden_channel` when the administrator's roles do not cover it. */
+    private channel(ctx: RequestContext, q?: unknown, write = false): number {
+        const scoped = scopedChannel(ctx as any, q, write ? Permission.UpdateCustomer : Permission.ReadCustomer, false);
+        if (!scoped.ok || scoped.channelId === undefined) throw new LoyaltyError(403, 'forbidden_channel', 'You do not have access to that channel');
+        return scoped.channelId;
     }
 
     // ── Public ──────────────────────────────────────────────────────
@@ -108,7 +112,7 @@ export class LoyaltyController {
         if (denyUnlessAdmin(ctx, res, true)) return;
         try {
             const { channelId, ...patch } = body || {};
-            const config = await this.loyalty.updateConfig(this.channel(ctx, channelId), patch, await this.actor(ctx));
+            const config = await this.loyalty.updateConfig(this.channel(ctx, channelId, true), patch, await this.actor(ctx));
             return res.status(200).json({ ok: true, config });
         } catch (e) { sendLoyaltyError(res, e); }
     }
@@ -145,7 +149,7 @@ export class LoyaltyController {
     async adjust(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('customerId') customerId: string, @Body() body?: { points?: number; note?: string; channelId?: number }) {
         if (denyUnlessAdmin(ctx, res, true)) return;
         try {
-            const r = await this.loyalty.adjust(this.channel(ctx, body?.channelId), Number(customerId), Number(body?.points), body?.note?.toString().slice(0, 500) ?? null, await this.actor(ctx));
+            const r = await this.loyalty.adjust(this.channel(ctx, body?.channelId, true), Number(customerId), Number(body?.points), body?.note?.toString().slice(0, 500) ?? null, await this.actor(ctx));
             return res.status(200).json({ ok: true, ...r });
         } catch (e) { sendLoyaltyError(res, e); }
     }
@@ -196,6 +200,8 @@ export class LoyaltyController {
     @Post('run')
     async run(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body?: { expire?: boolean }) {
         if (denyUnlessAdmin(ctx, res, true)) return;
+        // The sweep covers every channel: channel-restricted administrators may not start it.
+        if (!unrestricted(ctx as any, Permission.UpdateCustomer)) return res.status(403).json({ error: 'forbidden_channel' });
         try {
             const report = await this.cron.runNow(new Date(), { expire: !!body?.expire });
             if (!report) return res.status(409).json({ error: 'already_running' });

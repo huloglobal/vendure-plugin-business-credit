@@ -369,6 +369,21 @@ export class AccountsService implements OnModuleInit {
     }
 
     // ── Accounts: read ──────────────────────────────────────────────────
+    /**
+     * The channel a record belongs to, for the admin routes' channel check;
+     * `null` when there is no such record (the route then answers its usual 404).
+     */
+    async channelOfRecord(kind: 'account' | 'application' | 'invoice' | 'settlement' | 'invitation' | 'plan', id: number): Promise<number | null> {
+        const table = ({
+            account: T.account, application: T.application, invoice: T.invoice,
+            settlement: T.settlement, invitation: T.invitation, plan: T.plan,
+        } as const)[kind];
+        const n = Number(id);
+        if (!table || !Number.isInteger(n) || n <= 0) return null;
+        const rows: any[] = await this.db.query(`SELECT channelId FROM ${table} WHERE id = ?`, [n]);
+        return rows?.length ? Number(rows[0].channelId) : null;
+    }
+
     async getAccount(id: number): Promise<AccountRow | null> {
         const rows = await this.db.query(`SELECT ${ACCOUNT_SELECT} FROM ${ACCOUNT_FROM} WHERE a.id = ?`, [Number(id)]);
         if (!rows?.length) return null;

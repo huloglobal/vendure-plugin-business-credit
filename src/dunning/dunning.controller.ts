@@ -11,6 +11,7 @@ import { DunningService } from './dunning.service';
 import { MailerService } from './mailer.service';
 import { EMAIL_KINDS, isEmailKind } from './types';
 import { isAdminApiSession } from '@huloglobal/vendure-licence-sdk';
+import { mayUseChannel, scopedChannel, unrestricted } from '../channel-scope';
 
 /** Customer-level permissions: reads need ReadCustomer, actions need UpdateCustomer. */
 function denyUnlessAdmin(ctx: RequestContext, res: Response, write: boolean): boolean {
@@ -22,9 +23,10 @@ function denyUnlessAdmin(ctx: RequestContext, res: Response, write: boolean): bo
     return false;
 }
 
-function channelIdOf(raw: unknown, ctx: RequestContext): number {
-    const n = Number(raw);
-    return Number.isFinite(n) && n > 0 ? n : Number(ctx.channelId);
+/** The requested channel (else the active one); null when the administrator's roles do not cover it. */
+function channelIdOf(raw: unknown, ctx: RequestContext, write = false): number | null {
+    const scoped = scopedChannel(ctx as any, raw, write ? Permission.UpdateCustomer : Permission.ReadCustomer, false);
+    return scoped.ok && scoped.channelId !== undefined ? scoped.channelId : null;
 }
 
 /**
@@ -64,6 +66,12 @@ export class DunningController {
         const invoiceId = Number(id);
         if (!Number.isInteger(invoiceId) || invoiceId <= 0) return res.status(400).json({ error: 'bad_id' });
         try {
+            if (!unrestricted(ctx as any, Permission.UpdateCustomer)) {
+                const channelId = await this.service.channelOfInvoice(invoiceId);
+                if (channelId !== null && !mayUseChannel(ctx as any, channelId, Permission.UpdateCustomer)) {
+                    return res.status(404).json({ error: 'invoice_not_found', message: 'Invoice not found' });
+                }
+            }
             return res.status(200).json(await this.service.sendManualReminder(invoiceId, await this.actor(ctx)));
         } catch (e: any) {
             if (e instanceof BusinessCreditError) return res.status(e.status).json(e.toJSON());
@@ -96,6 +104,8 @@ export class DunningController {
     @Post('dunning/run')
     async run(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body?: { now?: string; wait?: boolean }) {
         if (denyUnlessAdmin(ctx, res, true)) return;
+        // The pass covers every channel (and `now` can move the clock): channel-restricted administrators may not start it.
+        if (!unrestricted(ctx as any, Permission.UpdateCustomer)) return res.status(403).json({ error: 'forbidden_channel' });
         let now = new Date();
         if (body?.now) {
             const d = new Date(body.now);
@@ -122,8 +132,10 @@ export class DunningController {
     ) {
         if (denyUnlessAdmin(ctx, res, false)) return;
         if (!isEmailKind(kind)) return res.status(400).json({ error: 'bad_kind', kinds: EMAIL_KINDS });
+        const chId = channelIdOf(channelId, ctx);
+        if (chId === null) return res.status(403).json({ error: 'forbidden_channel' });
         try {
-            return res.status(200).json(await this.service.previewEmail(kind, channelIdOf(channelId, ctx)));
+            return res.status(200).json(await this.service.previewEmail(kind, chId));
         } catch (e: any) {
             return res.status(500).json({ error: 'preview_failed', message: e?.message || String(e) });
         }
@@ -139,7 +151,9 @@ export class DunningController {
         const to = String(body?.to || '').trim();
         if (!isEmailKind(kind)) return res.status(400).json({ error: 'bad_kind', kinds: EMAIL_KINDS });
         if (!to || !/@/.test(to)) return res.status(400).json({ error: 'bad_recipient' });
-        const result = await this.service.sendTest(kind, to, channelIdOf(body?.channelId, ctx));
+        const chId = channelIdOf(body?.channelId, ctx, true);
+        if (chId === null) return res.status(403).json({ error: 'forbidden_channel' });
+        const result = await this.service.sendTest(kind, to, chId);
         return res.status(result.ok ? 200 : 400).json(result);
     }
 }

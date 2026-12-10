@@ -12,6 +12,7 @@ import { SettlementsService } from './settlements.service';
 import { MAX_STATEMENT_DAYS, StatementsService, clampStatementPeriod } from './statements.service';
 import { ExportKind, InvoiceFilters, PlanFilters, SettlementFilters, SettlementsError } from './types';
 import { isAdminApiSession } from '@huloglobal/vendure-licence-sdk';
+import { mayUseChannel, scopedChannel, unrestricted } from '../channel-scope';
 
 const loggerCtx = 'BusinessCredit:Settlements';
 
@@ -88,6 +89,31 @@ export class SettlementsController {
         }
     }
 
+    /**
+     * Channel check for one record (404 as if missing when the administrator's
+     * roles do not cover its channel). Unrestricted administrators skip the lookup.
+     */
+    private async ensureChannel(ctx: RequestContext, kind: 'account' | 'invoice' | 'settlement', id: unknown, write: boolean): Promise<void> {
+        const perm = write ? Permission.UpdateCustomer : Permission.ReadCustomer;
+        if (unrestricted(ctx as any, perm)) return;
+        const channelId = await this.settlements.channelOfRecord(kind, Number(id));
+        if (channelId !== null && !mayUseChannel(ctx as any, channelId, perm)) {
+            throw new SettlementsError(`${kind}_not_found`, `${kind[0].toUpperCase()}${kind.slice(1)} not found`, 404);
+        }
+    }
+
+    /**
+     * List filters' `channelId` for this administrator: unchanged (none = every
+     * channel) when unrestricted; otherwise the requested channel if their roles
+     * cover it (403 if not), or their active channel.
+     */
+    private listChannel(ctx: RequestContext, raw: unknown): number | undefined {
+        if (unrestricted(ctx as any, Permission.ReadCustomer)) return intOrUndefined(raw);
+        const scoped = scopedChannel(ctx as any, raw === undefined || raw === null || raw === '' ? 'all' : raw, Permission.ReadCustomer, true);
+        if (!scoped.ok) throw new SettlementsError('forbidden_channel', 'You do not have access to that channel', 403);
+        return scoped.channelId;
+    }
+
     private invoiceFilters(q: Record<string, any>): InvoiceFilters {
         return {
             accountId: intOrUndefined(q.accountId), channelId: intOrUndefined(q.channelId), customerId: intOrUndefined(q.customerId),
@@ -109,7 +135,7 @@ export class SettlementsController {
     async invoices(@Ctx() ctx: RequestContext, @Res() res: Response, @Query() q: Record<string, any>) {
         if (denyUnlessAdmin(ctx, res, false)) return;
         try {
-            return res.json({ ...(await this.settlements.listInvoices(this.invoiceFilters(q || {}))), premium: hasPremium() });
+            return res.json({ ...(await this.settlements.listInvoices({ ...this.invoiceFilters(q || {}), channelId: this.listChannel(ctx, q?.channelId) })), premium: hasPremium() });
         } catch (e) { sendError(res, e); }
     }
 
@@ -117,6 +143,7 @@ export class SettlementsController {
     async invoice(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
         if (denyUnlessAdmin(ctx, res, false)) return;
         try {
+            await this.ensureChannel(ctx, 'invoice', id, false);
             return res.json(await this.settlements.getInvoice(Number(id)));
         } catch (e) { sendError(res, e); }
     }
@@ -125,6 +152,7 @@ export class SettlementsController {
     async writeOff(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body?: { note?: string }) {
         if (denyUnlessAdmin(ctx, res, true)) return;
         try {
+            await this.ensureChannel(ctx, 'invoice', id, true);
             const invoice = await this.settlements.writeOffInvoice(Number(id), body?.note?.toString().slice(0, 500), await this.actor(ctx));
             return res.json({ ok: true, invoice });
         } catch (e) { sendError(res, e); }
@@ -134,6 +162,7 @@ export class SettlementsController {
     async voidInvoice(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body?: { note?: string }) {
         if (denyUnlessAdmin(ctx, res, true)) return;
         try {
+            await this.ensureChannel(ctx, 'invoice', id, true);
             const invoice = await this.settlements.voidInvoice(Number(id), body?.note?.toString().slice(0, 500), await this.actor(ctx));
             return res.json({ ok: true, invoice });
         } catch (e) { sendError(res, e); }
@@ -143,6 +172,7 @@ export class SettlementsController {
     async fee(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body?: { amountMinor?: number; note?: string }) {
         if (denyUnlessAdmin(ctx, res, true)) return;
         try {
+            await this.ensureChannel(ctx, 'invoice', id, true);
             const invoice = await this.settlements.addFee(Number(id), Number(body?.amountMinor), body?.note?.toString().slice(0, 500), await this.actor(ctx));
             return res.json({ ok: true, invoice });
         } catch (e) { sendError(res, e); }
@@ -153,6 +183,7 @@ export class SettlementsController {
     async payLink(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body?: { successUrl?: string; cancelUrl?: string; invoiceIds?: number[] }) {
         if (denyUnlessAdmin(ctx, res, true)) return;
         try {
+            await this.ensureChannel(ctx, 'invoice', id, true);
             const ids = [Number(id), ...((Array.isArray(body?.invoiceIds) ? body!.invoiceIds! : []).map(Number))];
             const { successUrl, cancelUrl } = await this.defaultUrls(ids[0], body?.successUrl, body?.cancelUrl);
             const link = await this.settlements.createPayLink(ids, { successUrl, cancelUrl, actor: await this.actor(ctx) });
@@ -177,6 +208,7 @@ export class SettlementsController {
     async plan(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
         if (denyUnlessAdmin(ctx, res, false)) return;
         try {
+            await this.ensureChannel(ctx, 'invoice', id, false);
             return res.json({ plan: await this.settlements.getPlanForInvoice(Number(id)), premium: hasPremium() });
         } catch (e) { sendError(res, e); }
     }
@@ -185,6 +217,7 @@ export class SettlementsController {
     async createPlan(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
         try {
+            await this.ensureChannel(ctx, 'invoice', id, true);
             const plan = await this.settlements.createPlan(Number(id), {
                 instalments: Array.isArray(body?.instalments) ? body.instalments : Number(body?.instalments),
                 startAt: body?.startAt ?? null, intervalDays: body?.intervalDays === undefined || body?.intervalDays === null || body?.intervalDays === '' ? null : Number(body.intervalDays),
@@ -199,6 +232,7 @@ export class SettlementsController {
     async cancelPlan(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body?: { note?: string }) {
         if (denyUnlessAdmin(ctx, res, true)) return;
         try {
+            await this.ensureChannel(ctx, 'invoice', id, true);
             const current = await this.settlements.getPlanForInvoice(Number(id));
             if (!current || current.status !== 'active') return res.status(404).json({ error: 'plan_not_found', message: 'No active plan on this invoice' });
             const plan = await this.settlements.cancelPlan(current.id, body?.note?.toString().slice(0, 500), await this.actor(ctx));
@@ -212,7 +246,7 @@ export class SettlementsController {
         if (denyUnlessAdmin(ctx, res, false)) return;
         try {
             const filters: PlanFilters = {
-                channelId: intOrUndefined(q?.channelId), accountId: intOrUndefined(q?.accountId), invoiceId: intOrUndefined(q?.invoiceId),
+                channelId: this.listChannel(ctx, q?.channelId), accountId: intOrUndefined(q?.accountId), invoiceId: intOrUndefined(q?.invoiceId),
                 status: q?.status || undefined, page: intOrUndefined(q?.page), pageSize: intOrUndefined(q?.pageSize),
             };
             return res.json({ ...(await this.settlements.listPlans(filters)), premium: hasPremium() });
@@ -224,7 +258,7 @@ export class SettlementsController {
     async settlementsList(@Ctx() ctx: RequestContext, @Res() res: Response, @Query() q: Record<string, any>) {
         if (denyUnlessAdmin(ctx, res, false)) return;
         try {
-            return res.json(await this.settlements.listSettlements(this.settlementFilters(q || {})));
+            return res.json(await this.settlements.listSettlements({ ...this.settlementFilters(q || {}), channelId: this.listChannel(ctx, q?.channelId) }));
         } catch (e) { sendError(res, e); }
     }
 
@@ -234,6 +268,7 @@ export class SettlementsController {
         try {
             const accountId = Number(body?.accountId);
             if (!Number.isInteger(accountId) || accountId <= 0) return res.status(400).json({ error: 'invalid_account', message: 'accountId is required' });
+            await this.ensureChannel(ctx, 'account', accountId, true);
             const result = await this.settlements.recordSettlement(accountId, {
                 method: body?.method, amountMinor: Number(body?.amountMinor), reference: body?.reference ?? null, providerRef: body?.providerRef ?? null,
                 receivedAt: body?.receivedAt ?? null, allocations: Array.isArray(body?.allocations) ? body.allocations : 'auto', note: body?.note ?? null,
@@ -246,6 +281,7 @@ export class SettlementsController {
     async refund(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body?: { amountMinor?: number; note?: string }) {
         if (denyUnlessAdmin(ctx, res, true)) return;
         try {
+            await this.ensureChannel(ctx, 'settlement', id, true);
             const settlement = await this.settlements.refundSettlement(Number(id), Number(body?.amountMinor), body?.note?.toString().slice(0, 500), await this.actor(ctx));
             return res.json({ ok: true, settlement });
         } catch (e) { sendError(res, e); }
@@ -255,6 +291,7 @@ export class SettlementsController {
     async applyCredit(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
         if (denyUnlessAdmin(ctx, res, true)) return;
         try {
+            await this.ensureChannel(ctx, 'account', id, true);
             return res.json({ ok: true, ...(await this.settlements.applyCreditBalance(Number(id), await this.actor(ctx))) });
         } catch (e) { sendError(res, e); }
     }
@@ -264,6 +301,7 @@ export class SettlementsController {
     async deposit(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
         try {
+            await this.ensureChannel(ctx, 'account', id, true);
             const r = await this.settlements.depositFunds(Number(id), {
                 method: body?.method || 'bank_transfer', amountMinor: Number(body?.amountMinor), reference: body?.reference ?? null,
                 receivedAt: body?.receivedAt ?? null, note: body?.note ?? null,
@@ -276,6 +314,7 @@ export class SettlementsController {
     async withdraw(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
         try {
+            await this.ensureChannel(ctx, 'account', id, true);
             return res.json({ ok: true, ...(await this.settlements.withdrawFunds(Number(id), Number(body?.amountMinor), body?.note?.toString().slice(0, 500), await this.actor(ctx))) });
         } catch (e) { sendError(res, e); }
     }
@@ -284,6 +323,7 @@ export class SettlementsController {
     async topUpLink(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
         try {
+            await this.ensureChannel(ctx, 'account', id, true);
             const accountId = Number(id);
             let base = '';
             try {
@@ -300,7 +340,10 @@ export class SettlementsController {
     @Get('accounts/:id/funds')
     async funds(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
         if (denyUnlessAdmin(ctx, res, false)) return;
-        try { return res.json({ accountId: Number(id), fundsHeldMinor: await this.settlements.fundsHeld(Number(id)) }); } catch (e) { sendError(res, e); }
+        try {
+            await this.ensureChannel(ctx, 'account', id, false);
+            return res.json({ accountId: Number(id), fundsHeldMinor: await this.settlements.fundsHeld(Number(id)) });
+        } catch (e) { sendError(res, e); }
     }
 
     // ── Ledger + statements ─────────────────────────────────────────
@@ -308,6 +351,7 @@ export class SettlementsController {
     async ledger(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Query('page') page?: string, @Query('pageSize') pageSize?: string) {
         if (denyUnlessAdmin(ctx, res, false)) return;
         try {
+            await this.ensureChannel(ctx, 'account', id, false);
             return res.json(await this.settlements.ledger(Number(id), Number(page) || 1, Number(pageSize) || 100));
         } catch (e) { sendError(res, e); }
     }
@@ -317,6 +361,7 @@ export class SettlementsController {
         if (denyUnlessAdmin(ctx, res, false)) return;
         try {
             // Periods longer than MAX_STATEMENT_DAYS are cut back (the response's `to` says where).
+            await this.ensureChannel(ctx, 'account', id, false);
             const period = clampStatementPeriod({ from, to });
             if (period.clamped) res.setHeader('X-Statement-Clamped', String(MAX_STATEMENT_DAYS));
             return res.json(await this.statements.statement(Number(id), period));
@@ -328,6 +373,7 @@ export class SettlementsController {
         noStore(res);
         if (denyUnlessAdmin(ctx, res, false)) return;
         try {
+            await this.ensureChannel(ctx, 'account', id, false);
             const period = clampStatementPeriod({ from, to });
             if (period.clamped) res.setHeader('X-Statement-Clamped', String(MAX_STATEMENT_DAYS));
             const st = await this.statements.statement(Number(id), period);
@@ -342,7 +388,9 @@ export class SettlementsController {
         noStore(res);
         if (denyUnlessAdmin(ctx, res, false)) return;
         try {
-            const csv = await this.settlements.exportCsv(kind as ExportKind, { ...this.invoiceFilters(q || {}), ...this.settlementFilters(q || {}), status: q?.status || undefined });
+            const channelId = this.listChannel(ctx, q?.channelId);
+            if (q?.accountId !== undefined && q?.accountId !== '') await this.ensureChannel(ctx, 'account', q.accountId, false);
+            const csv = await this.settlements.exportCsv(kind as ExportKind, { ...this.invoiceFilters(q || {}), ...this.settlementFilters(q || {}), status: q?.status || undefined, channelId });
             res.setHeader('Content-Type', 'text/csv; charset=utf-8');
             res.setHeader('Content-Disposition', `attachment; filename="business-credit-${kind}-${new Date().toISOString().slice(0, 10)}.csv"`);
             res.send(csv);

@@ -855,6 +855,11 @@ export class SettlementsService implements OnModuleInit {
     }
 
     /** Channel of an account (404 when the account does not exist). */
+    /** The channel of an account / invoice / settlement (admin channel check); null when there is none. */
+    async channelOfRecord(kind: 'account' | 'invoice' | 'settlement', id: number): Promise<number | null> {
+        return this.accounts.channelOfRecord(kind, id);
+    }
+
     async channelIdForAccount(accountId: number): Promise<number> {
         return (await this.loadAccount(accountId)).channelId;
     }

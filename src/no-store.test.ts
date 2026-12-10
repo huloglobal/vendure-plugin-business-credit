@@ -30,7 +30,10 @@ function fakeRes() {
 }
 
 /** An admin's request context; `allowed: false` is an administrator without ReadCustomer. */
-const ctx = (allowed = true): any => ({ channelId: 1, activeUserId: 1, userHasPermissions: () => allowed });
+const ctx = (allowed = true): any => ({
+    channelId: 1, activeUserId: 1, userHasPermissions: () => allowed,
+    session: { apiType: 'admin', user: { channelPermissions: [{ id: 1, code: '__default_channel__', permissions: allowed ? ['ReadCustomer', 'UpdateCustomer'] : [] }] } },
+});
 
 function settlementsController(exportCsv: () => Promise<string> = async () => 'id,invoiceNumber\r\n1,INV-000001') {
     return new SettlementsController(
