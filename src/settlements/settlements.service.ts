@@ -589,8 +589,17 @@ export class SettlementsService implements OnModuleInit {
         return result;
     }
 
-    /** Write off the open balance of an invoice (records a `write_off` settlement + ledger row). */
+    /**
+     * Write off the open balance of an invoice (records a `write_off` settlement + ledger row).
+     * Under the account lock, so a double click or a card payment landing at the same moment
+     * cannot book the same balance twice (two write-offs, or a payment plus a write-off).
+     */
     async writeOffInvoice(invoiceId: number, note: string | null | undefined, actor = 'admin'): Promise<InvoiceRow> {
+        const { accountId } = await this.loadInvoiceRaw(invoiceId);
+        return this.underAccountLock(accountId, () => this.writeOffInvoiceLocked(invoiceId, note, actor));
+    }
+
+    private async writeOffInvoiceLocked(invoiceId: number, note: string | null | undefined, actor: string): Promise<InvoiceRow> {
         const inv = await this.loadInvoiceRaw(invoiceId);
         if (!OPEN_INVOICE_STATUSES.includes(inv.status)) throw new SettlementsError('invoice_not_open', `Invoice ${inv.invoiceNumber} is ${inv.status}`, 409);
         const account = await this.loadAccount(inv.accountId);
@@ -621,8 +630,13 @@ export class SettlementsService implements OnModuleInit {
         return this.loadInvoiceRaw(inv.id);
     }
 
-    /** Void an invoice nothing has been paid against (reverses the charge + fees in the ledger). */
+    /** Void an invoice nothing has been paid against (reverses the charge + fees in the ledger). Under the account lock, like write-off. */
     async voidInvoice(invoiceId: number, note: string | null | undefined, actor = 'admin'): Promise<InvoiceRow> {
+        const { accountId } = await this.loadInvoiceRaw(invoiceId);
+        return this.underAccountLock(accountId, () => this.voidInvoiceLocked(invoiceId, note, actor));
+    }
+
+    private async voidInvoiceLocked(invoiceId: number, note: string | null | undefined, actor: string): Promise<InvoiceRow> {
         const inv = await this.loadInvoiceRaw(invoiceId);
         if (!OPEN_INVOICE_STATUSES.includes(inv.status)) throw new SettlementsError('invoice_not_open', `Invoice ${inv.invoiceNumber} is ${inv.status}`, 409);
         if (inv.paidMinor > 0) throw new SettlementsError('invoice_has_payments', `Invoice ${inv.invoiceNumber} has ${inv.paidMinor} paid against it — refund or write off instead`, 409);
