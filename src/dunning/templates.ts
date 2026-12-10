@@ -262,8 +262,36 @@ export function dropEmptyLabelLines(text: string, vars: Partial<EmailVars>): str
     }).join('\n');
 }
 
+/** Variables that hold names typed by customers (their own name, a company name, the inviting account holder). */
+const NAME_VARS = ['customerName', 'ownerName', 'companyName'] as const;
+
+/**
+ * A customer-typed name as it may appear in an e-mail: one line (no blank
+ * lines that would start a paragraph of their own), no angle brackets, no
+ * `scheme://` that would turn it into a link, at most 120 characters. The
+ * HTML is escaped anyway; this stops a name being used to write extra text or
+ * links into an e-mail sent in the merchant's name, e.g. the member
+ * invitation an account holder can send to any registered customer.
+ */
+export function safeNameVar(value: unknown): string {
+    return String(value ?? '')
+        .replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ')
+        .replace(/[<>]/g, '')
+        .replace(/\b[a-z][a-z0-9+.-]*:\/\//gi, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 120);
+}
+
+function withSafeNames(vars: Partial<EmailVars>): Partial<EmailVars> {
+    const named: Partial<EmailVars> = { ...vars };
+    for (const k of NAME_VARS) if ((named as any)[k] != null) (named as any)[k] = safeNameVar((named as any)[k]);
+    return named;
+}
+
 export function renderKind(kind: EmailKind, vars: Partial<EmailVars>, overrides?: Partial<EmailTemplate>): { subject: string; text: string } {
     const tpl = DEFAULT_TEMPLATES[kind];
+    vars = withSafeNames(vars);
     const subject = renderTemplate(overrides?.subject || tpl.subject, vars).replace(/\s+/g, ' ').trim();
     const text = tidyText(renderTemplate(dropEmptyLabelLines(overrides?.body || tpl.body, vars), vars));
     return { subject, text };
@@ -297,7 +325,7 @@ export const HEADINGS: Record<EmailKind, string> = {
 export const MERCHANT_KINDS: ReadonlySet<EmailKind> = new Set<EmailKind>(['invitation_accepted', 'plan_requested', 'review_due']);
 
 export function renderHeading(kind: EmailKind, vars: Partial<EmailVars>): string {
-    return renderTemplate(HEADINGS[kind] || '', vars).replace(/\s+/g, ' ').trim();
+    return renderTemplate(HEADINGS[kind] || '', withSafeNames(vars)).replace(/\s+/g, ' ').trim();
 }
 
 export interface RenderHtmlOptions {
