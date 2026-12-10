@@ -2,7 +2,7 @@
 // Copyright (C) 2026 HULO Global Limited
 import { Body, Controller, Delete, Get, Param, Post, Req, Res } from '@nestjs/common';
 import type { Request, Response } from 'express';
-import { Ctx, Customer, CustomerService, RequestContext } from '@vendure/core';
+import { Ctx, Customer, CustomerService, Logger, RequestContext } from '@vendure/core';
 
 import { MemberRole } from '../schema';
 import { hasPremium, noteLocked } from '../runtime';
@@ -44,7 +44,9 @@ async function respond(res: Response, fn: () => Promise<unknown>, okStatus = 200
             res.status(e.status).json(e.toJSON());
             return;
         }
-        res.status(500).json({ error: 'internal', message: String(e?.message || e) });
+        // Storefront callers get no internal detail (SQL, stack); the log has it.
+        Logger.error(`business-credit/my: ${e?.message || e}`, 'BusinessCredit', e?.stack);
+        res.status(500).json({ error: 'internal', message: 'Something went wrong — please try again' });
     }
 }
 
@@ -209,9 +211,18 @@ export class ShopAccountsController {
             limitOr429(rateLimiter.hitAll([[RATE_LIMITS.memberInviteHour, resolved.account.id], [RATE_LIMITS.memberInviteDay, resolved.account.id]]),
                 'Too many invitations — please try again later');
             // The colleague has to accept before they can see or use the account.
-            const member = await this.accounts.addMember(resolved.account.id, {
-                email: body?.email ? String(body.email) : null, role: (body?.role || 'buyer') as MemberRole,
-            }, `customer:${customer.emailAddress}`, { invite: true });
+            let member: MemberRow;
+            try {
+                member = await this.accounts.addMember(resolved.account.id, {
+                    email: body?.email ? String(body.email) : null, role: (body?.role || 'buyer') as MemberRole,
+                }, `customer:${customer.emailAddress}`, { invite: true });
+            } catch (e) {
+                // Another customer's credit account id is not the account holder's business.
+                if (e instanceof BusinessCreditError && e.code === 'owns_account') {
+                    throw new BusinessCreditError(409, 'owns_account', 'That customer holds their own credit account in this channel');
+                }
+                throw e;
+            }
             return { member: publicMember(member) };
         }, 201);
     }

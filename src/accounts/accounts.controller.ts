@@ -398,11 +398,18 @@ export class AccountsController {
             res.status(429).json({ error: 'rate_limited', message: 'Too many requests — please try again shortly', retryAfterSeconds: limited.retryAfterSeconds });
             return;
         }
-        await respond(res, async () => {
+        try {
             const invitation = await this.accounts.getInvitationByToken(String(token || ''));
             if (!invitation) throw new BusinessCreditError(404, 'invitation_not_found', 'Invitation not found');
-            return { invitation };
-        });
+            res.status(200).json({ invitation });
+        } catch (e: any) {
+            if (e instanceof BusinessCreditError) {
+                res.status(e.status).json(e.toJSON());
+                return;
+            }
+            // Public route: no internal detail in the answer.
+            res.status(500).json({ error: 'internal', message: 'Something went wrong — please try again' });
+        }
     }
 
     // ── Customer picker ─────────────────────────────────────────────────
