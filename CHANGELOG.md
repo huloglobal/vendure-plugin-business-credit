@@ -5,6 +5,14 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and this project
 adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.2] — 2026-12-10
+
+### Security
+- Admin REST routes are held to the administrator's channels: a single-channel admin can no longer read or change other channels' accounts, invoices, write-offs, refunds, credit limits, loyalty or settings; `dunning/run` and `loyalty/run` need an all-channel admin.
+- Write-off and void run under the per-account lock (no double booking from concurrent requests).
+- Customer, company and owner names put into e-mails are reduced to plain single-line text, so a typed name can no longer add paragraphs or links to an e-mail (for example a member invitation).
+- Storefront and public routes answer a 500 without internal error detail; the member-invite answer no longer reveals another customer's account id.
+
 ## [0.7.1] — 2026-12-04
 
 ### Fixed
