@@ -5,6 +5,16 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and this project
 adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.3] — 2026-12-14
+
+### Fixed
+- **MySQL 8.** The loyalty settings table declared `tiers TEXT … DEFAULT '[]'`, a literal default MySQL 8 does not allow on a TEXT column, so on MySQL 8 the start-up schema check stopped there and the tables and columns after it were not created. The column now has the expression default `('[]')`, which MySQL 8, MariaDB and PostgreSQL all accept. Existing tables are not changed.
+- The start-up schema check runs once per database connection instead of once per process, so a second Vendure app in the same process gets its tables too.
+- Needs `@huloglobal/vendure-licence-sdk` 0.16.1 or later (MySQL 8 support; ids as numbers on PostgreSQL).
+
+### Changed
+- Checked on MySQL 8.4, MariaDB 12 and PostgreSQL 17: the full end-to-end suite passes on each, as a fresh install and as an upgrade from 0.7.2 and 0.4.6.
+
 ## [0.7.2] — 2026-12-10
 
 ### Security
