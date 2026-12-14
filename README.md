@@ -733,7 +733,7 @@ invoice number, amounts and due date).
 
 ## Compatibility
 
-Vendure `>=3.5.0 <4.0.0` (tested on 3.5, 3.6, 3.7 and 3.8). MySQL, MariaDB and
+Vendure `>=3.5.0 <4.0.0` (tested on 3.5, 3.6, 3.7 and 3.8). MySQL 8, MariaDB and
 PostgreSQL through the licence SDK's dialect adapter. Node 20 LTS or newer.
 A boot-time check logs a non-fatal warning if `@vendure/core` is outside the
 declared range. The plugin exposes REST routes under `/business-credit`

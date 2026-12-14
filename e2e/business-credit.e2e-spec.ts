@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 HULO Global Limited
 import { mergeConfig, TransactionalConnection } from '@vendure/core';
-import { createTestEnvironment, registerInitializer, MysqlInitializer, testConfig } from '@vendure/testing';
+import { createTestEnvironment, testConfig } from '@vendure/testing';
 import gql from 'graphql-tag';
 import { initialData } from '../../../e2e-shared/initial-data';
+import { e2eDatabase } from '../../../e2e-shared/db';
+import { adapterFor } from '@huloglobal/vendure-licence-sdk';
 import { BusinessCreditPlugin } from '../src/plugin';
 import { configureBusinessCredit } from '../src/runtime';
 import { MailerService } from '../src/dunning';
@@ -14,14 +16,7 @@ import { buildStripeSignatureHeader } from '../src/stripe-signature';
  * creds are provided via env, so it never fails on a machine without a DB:
  *   FP_E2E_DB_HOST FP_E2E_DB_PORT FP_E2E_DB_USER FP_E2E_DB_PASS
  */
-const DB = process.env.FP_E2E_DB_HOST
-    ? {
-          host: process.env.FP_E2E_DB_HOST,
-          port: Number(process.env.FP_E2E_DB_PORT || 3306),
-          username: process.env.FP_E2E_DB_USER || 'root',
-          password: process.env.FP_E2E_DB_PASS || '',
-      }
-    : null;
+const DB = e2eDatabase({ legacyPrefix: 'FP' });
 
 const PORT = 3068;
 const BASE = `http://localhost:${PORT}`;
@@ -29,21 +24,14 @@ const WEBHOOK_SECRET = 'whsec_e2e';
 const CUSTOMER_EMAIL = 'buyer@acme-e2e.test';
 const CUSTOMER_PASSWORD = 'bc-e2e-pass-123';
 const SECOND_EMAIL = 'second@acme-e2e.test';
-const run = DB ? describe : describe.skip;
+const run = DB.describe;
 
 interface SentMail { from: string; to: string; replyTo?: string; subject: string; text: string; html?: string }
 
-run('@huloglobal/vendure-plugin-business-credit (MariaDB)', () => {
-    registerInitializer('mysql', new MysqlInitializer());
-
+run(`@huloglobal/vendure-plugin-business-credit (${DB.label})`, () => {
     const config = mergeConfig(testConfig, {
         apiOptions: { port: PORT },
-        dbConnectionOptions: {
-            type: 'mysql' as const,
-            host: DB!.host, port: DB!.port, username: DB!.username, password: DB!.password,
-            database: 'hulo_bc_e2e',
-            synchronize: true,
-        },
+        dbConnectionOptions: DB.dbConnectionOptions,
         plugins: [
             BusinessCreditPlugin.init({
                 publicBaseUrl: BASE,
@@ -54,7 +42,8 @@ run('@huloglobal/vendure-plugin-business-credit (MariaDB)', () => {
     });
     const { server, adminClient, shopClient } = createTestEnvironment(config);
 
-    const raw = () => (server as any).app.get(TransactionalConnection).rawConnection as { query(sql: string, params?: any[]): Promise<any> };
+    // Through the SDK's dialect adapter, like the plugins' own SQL: unchanged on MariaDB / MySQL, translated on Postgres.
+    const raw = () => adapterFor((server as any).app.get(TransactionalConnection).rawConnection) as { query(sql: string, params?: any[], opts?: any): Promise<any> };
     const num = (id: string | number) => Number(String(id).replace(/^T_/, ''));
     /** Every email the plugin tried to send (SMTP replaced by a stub). */
     const sent: SentMail[] = [];
@@ -1152,7 +1141,7 @@ run('@huloglobal/vendure-plugin-business-credit (MariaDB)', () => {
             const r = await raw().query(
                 `INSERT INTO business_credit_invoice (accountId, channelId, customerId, invoiceNumber, currencyCode, amountMinor, status, issuedAt, dueAt, createdAt, updatedAt)
                  VALUES (?, ?, ?, ?, ?, 8000, 'open', NOW(3), DATE_ADD(NOW(3), INTERVAL 30 DAY), NOW(3), NOW(3))`,
-                [prepaidAccountId, acc.channelId, acc.customerId, n, currency],
+                [prepaidAccountId, acc.channelId, acc.customerId, n, currency], { needInsertId: true },
             );
             ids.push(Number(r.insertId));
         }

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 HULO Global Limited
 import { dummyPaymentHandler, mergeConfig, TransactionalConnection } from '@vendure/core';
-import { createTestEnvironment, registerInitializer, MysqlInitializer, testConfig } from '@vendure/testing';
+import { createTestEnvironment, testConfig } from '@vendure/testing';
 import gql from 'graphql-tag';
 import { initialData } from '../../../e2e-shared/initial-data';
+import { e2eDatabase } from '../../../e2e-shared/db';
+import { adapterFor } from '@huloglobal/vendure-licence-sdk';
 import { BusinessCreditPlugin } from '../src/plugin';
 import { configureBusinessCredit } from '../src/runtime';
 import { rateLimiter } from '../src/rate-limit';
@@ -16,14 +18,7 @@ import { MailerService } from '../src/dunning';
  * on its own port and database so the two suites never share state.
  * SKIPPED unless FP_E2E_DB_HOST / PORT / USER / PASS are set.
  */
-const DB = process.env.FP_E2E_DB_HOST
-    ? {
-          host: process.env.FP_E2E_DB_HOST,
-          port: Number(process.env.FP_E2E_DB_PORT || 3306),
-          username: process.env.FP_E2E_DB_USER || 'root',
-          password: process.env.FP_E2E_DB_PASS || '',
-      }
-    : null;
+const DB = e2eDatabase({ legacyPrefix: 'FP' });
 
 const PORT = Number(process.env.BC2_E2E_PORT || 3069);
 const BASE = `http://localhost:${PORT}`;
@@ -37,21 +32,14 @@ const AUTO_EMAIL = 'auto@platform-e2e.test';
 const MANUAL_EMAIL = 'manual@platform-e2e.test';
 const LOYAL_EMAIL = 'loyal@platform-e2e.test';
 const NOTIFY_EMAIL = 'credit-desk@platform-e2e.test';
-const run = DB ? describe : describe.skip;
+const run = DB.describe;
 
 interface SentMail { from: string; to: string; replyTo?: string; subject: string; text: string; html?: string }
 
-run('@huloglobal/vendure-plugin-business-credit 0.3.0 platform (MariaDB)', () => {
-    registerInitializer('mysql', new MysqlInitializer());
-
+run(`@huloglobal/vendure-plugin-business-credit 0.3.0 platform (${DB.label})`, () => {
     const config = mergeConfig(testConfig, {
         apiOptions: { port: PORT },
-        dbConnectionOptions: {
-            type: 'mysql' as const,
-            host: DB!.host, port: DB!.port, username: DB!.username, password: DB!.password,
-            database: 'hulo_bc2_e2e',
-            synchronize: true,
-        },
+        dbConnectionOptions: DB.dbConnectionOptions,
         // A card-like method that settles at once, for orders that are not on account
         // (auto-approval facts, loyalty earning through the PaymentSettled transition).
         paymentOptions: { paymentMethodHandlers: [dummyPaymentHandler] },
@@ -64,7 +52,8 @@ run('@huloglobal/vendure-plugin-business-credit 0.3.0 platform (MariaDB)', () =>
     });
     const { server, adminClient, shopClient } = createTestEnvironment(config);
 
-    const raw = () => (server as any).app.get(TransactionalConnection).rawConnection as { query(sql: string, params?: any[]): Promise<any> };
+    // Through the SDK's dialect adapter, like the plugins' own SQL: unchanged on MariaDB / MySQL, translated on Postgres.
+    const raw = () => adapterFor((server as any).app.get(TransactionalConnection).rawConnection) as { query(sql: string, params?: any[], opts?: any): Promise<any> };
     const num = (id: string | number) => Number(String(id).replace(/^T_/, ''));
     /** Every email the plugin tried to send (SMTP replaced by a stub). */
     const sent: SentMail[] = [];
@@ -1196,10 +1185,14 @@ run('@huloglobal/vendure-plugin-business-credit 0.3.0 platform (MariaDB)', () =>
     it('an order paid on account earns exactly once, and not at all when earnOnAccountOrders is off', async () => {
         await signIn(OWNER_EMAIL);
         expect((await mine('GET', 'loyalty')).body.balancePoints).toBe(0);
+        const before = sent.length;
         await startOrder(variant12000);
         const paid = await shop('addPaymentToOrder', PAY_ON_ACCOUNT, { po: 'PO-POINTS' });
         expect(paid.addPaymentToOrder.state).toBe('PaymentSettled');
         const orderId = num(paid.addPaymentToOrder.id);
+        // As above, the earn and the tier recompute are separate writes: wait for the owner's tier e-mail
+        // (sent after the recompute) before reading the summary, or a read in between sees 120 points at Bronze.
+        await waitFor(() => sent.slice(before).find(m => /You are now Silver in HULO Rewards/.test(m.subject) && m.to === OWNER_EMAIL), "the owner's tier e-mail");
         const summary = await waitFor(async () => {
             const r = await mine('GET', 'loyalty');
             return r.body.balancePoints > 0 ? r.body : null;

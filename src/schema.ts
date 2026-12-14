@@ -57,10 +57,11 @@ export type SettlementMethod = (typeof SETTLEMENT_METHODS)[number];
 export const SETTLEMENT_STATUSES = ['pending', 'completed', 'failed', 'refunded'] as const;
 export type SettlementStatus = (typeof SETTLEMENT_STATUSES)[number];
 
-let ensured = false;
+/** Connections (their cached adapters) whose schema has been checked: once per database, not once per process. */
+let ensured = new WeakSet<DbAdapter>();
 
 export async function ensureBusinessCreditSchema(db: DbAdapter): Promise<void> {
-    if (ensured) return;
+    if (ensured.has(db)) return;
     await db.query(`
         CREATE TABLE IF NOT EXISTS ${T.config} (
             id INT AUTO_INCREMENT PRIMARY KEY,
@@ -323,7 +324,7 @@ export async function ensureBusinessCreditSchema(db: DbAdapter): Promise<void> {
             expiryMonths INT NULL DEFAULT 12,
             signupBonusPoints INT NOT NULL DEFAULT 0,
             earnOnAccountOrders TINYINT NOT NULL DEFAULT 1,
-            tiers TEXT NOT NULL DEFAULT '[]',
+            tiers TEXT NOT NULL DEFAULT ('[]'),
             createdAt DATETIME(3) NOT NULL,
             updatedAt DATETIME(3) NOT NULL,
             UNIQUE INDEX uq_bclc_channel (channelId)
@@ -403,7 +404,7 @@ export async function ensureBusinessCreditSchema(db: DbAdapter): Promise<void> {
     await addColumnIfMissing(db, T.invoice, 'lineItems', 'TEXT NULL');
     await addColumnIfMissing(db, T.loyaltyTx, 'invoiceId', 'INT NULL');
     await addIndexIfMissing(db, T.loyaltyTx, 'idx_bclt_invoice', '(invoiceId)');
-    ensured = true;
+    ensured.add(db);
 }
 
 /** Add an index when it does not exist yet. A unique index that cannot be
@@ -450,5 +451,5 @@ export async function addColumnIfMissing(db: DbAdapter, table: string, column: s
 
 /** For tests that recreate the database between runs. */
 export function resetSchemaFlag(): void {
-    ensured = false;
+    ensured = new WeakSet<DbAdapter>();
 }
