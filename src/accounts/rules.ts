@@ -183,3 +183,45 @@ export function isReviewDue(reviewAt: Date | string | null, status: string, now:
     const d = reviewAt instanceof Date ? reviewAt : new Date(String(reviewAt));
     return !Number.isNaN(d.getTime()) && d.getTime() <= now.getTime();
 }
+
+// ── Customers created by an approval ────────────────────────────────────
+const NAME_TITLES = /^(mr|mrs|ms|miss|mx|dr|prof|sir|dame|lord|lady)\.?$/i;
+
+/**
+ * First and last name for a customer created from a credit application: the
+ * contact name split at the first space ("Dave Jesse" → Dave / Jesse), a
+ * leading title moved out ("Mr Dave Jesse" → title Mr, Dave / Jesse), else the
+ * company name as the first name. One line, no control characters, at most
+ * 255 characters each (Vendure's columns).
+ */
+export function customerNameParts(contactName: unknown, companyName: unknown): { title: string | null; firstName: string; lastName: string } {
+    const clean = (v: unknown) => String(v ?? '').replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim();
+    let words = clean(contactName).split(' ').filter(Boolean);
+    let title: string | null = null;
+    if (words.length >= 3 && NAME_TITLES.test(words[0])) {
+        title = words[0].slice(0, 255);
+        words = words.slice(1);
+    }
+    if (!words.length) return { title: null, firstName: clean(companyName).slice(0, 255), lastName: '' };
+    return { title, firstName: words[0].slice(0, 255), lastName: words.slice(1).join(' ').slice(0, 255) };
+}
+
+/** A plain `local@domain.tld` address — what a customer login can be opened for. */
+export function isPlainEmailAddress(value: unknown): boolean {
+    const s = String(value ?? '').trim();
+    return s.length <= 191 && /^[^\s@<>()[\]\\,;:"]+@[^\s@<>()[\]\\,;:"]+\.[^\s@<>()[\]\\,;:"]+$/.test(s);
+}
+
+/**
+ * The storefront link where a customer created by an approval chooses their
+ * password: the host's password-reset page with Vendure's one-time reset
+ * token (`/password-reset?token=…` by default, as Vendure's storefronts and
+ * its e-mail plugin use). Null without a storefront base or token.
+ */
+export function buildSetPasswordUrl(storefrontBaseUrl: string, token: string | null | undefined, path = '/password-reset'): string | null {
+    const base = String(storefrontBaseUrl || '').replace(/\/+$/, '');
+    if (!base || !/^https?:\/\//i.test(base) || !token) return null;
+    const p = String(path || '/password-reset').trim();
+    const rel = p.startsWith('/') ? p : `/${p}`;
+    return `${base}${rel}${rel.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}`;
+}

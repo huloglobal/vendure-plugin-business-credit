@@ -5,6 +5,25 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and this project
 adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] — 2026-12-27
+
+### Added
+- **Approve a business that has not registered.** Approving a credit application no longer needs the applicant to have a customer account. Before, it failed with 409 `no_customer` ("ask them to register first").
+  - Nobody has registered with the application's e-mail address: the approval creates the customer in the application's channel. Names come from the contact name, the phone number from the application.
+  - A guest-checkout customer without a login: the approval gives them one.
+  - The approval e-mail then has a **Choose your password** link to the storefront's password-reset page, carrying Vendure's own one-time reset token. Completing it verifies the login.
+  - The token is made when the e-mail is sent, works once, expires with `authOptions.verificationTokenDuration` and is never written to the event log.
+  - No password is set for the customer and no `AccountRegistrationEvent` is published, so no "verify your e-mail" message goes out alongside the approval.
+  - The new customer gets a history note in Vendure, and `CustomerEvent('created')` is published.
+- The `passwordResetPath` plugin option (default `/password-reset`).
+- `POST applications/:id/approve` also returns `customerCreated` and `needsPassword`.
+- Admin UI: for an applicant without a customer account, the approve form explains what approving will do, and the result message says what was done.
+
+### Changed
+- The approval e-mail now says "Pay on account" works when the customer is signed in.
+- Auto-approval is unchanged: it never runs for an application without a signed-in customer, so only an admin's approval creates customers.
+- Tested on MariaDB 12 and PostgreSQL 17: the full end-to-end suite, including two new tests (a guest applicant, and a guest-checkout customer). No schema change.
+
 ## [0.7.3] — 2026-12-14
 
 ### Fixed

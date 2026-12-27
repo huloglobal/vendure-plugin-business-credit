@@ -78,7 +78,9 @@ export const DEFAULT_TEMPLATES: Record<EmailKind, EmailTemplate> = {
             'Good news — your credit account application has been approved.\n\n' +
             'Credit limit: {{creditLimit}}\n' +
             'Payment terms: {{termsDays}} days\n\n' +
-            'You can now choose "Pay on account" at checkout. Your invoices and statements are available here:\n{{statementUrl}}\n\n' +
+            // Only when the approval set up their login (they applied without registering): the set-password link.
+            '{{passwordSetup}}\n\n' +
+            'You can now choose "Pay on account" at checkout when you are signed in. Your invoices and statements are available here:\n{{statementUrl}}\n\n' +
             '{{note}}' + SIGN_OFF,
     },
     application_rejected: {

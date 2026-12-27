@@ -2,7 +2,10 @@
 // Copyright (C) 2026 HULO Global Limited
 import { adapterFor } from '@huloglobal/vendure-licence-sdk';
 import { Injectable, OnModuleInit } from '@nestjs/common';
-import { EventBus, Logger, Order, RequestContext, TransactionalConnection } from '@vendure/core';
+import {
+    ChannelService, Customer, CustomerEvent, EventBus, HistoryService, isGraphQlErrorResult, Logger, NativeAuthenticationMethod, Order, RequestContext,
+    RequestContextService, TransactionalConnection, User, UserService, VerificationTokenGenerator,
+} from '@vendure/core';
 
 import { withDbLock } from '../db-lock';
 import { addDays } from '../money';
@@ -18,8 +21,8 @@ import {
 } from './credit-math';
 import { BusinessCreditEvent, EventRowInput, PUBLISHED_EVENT_TYPES, writeEventRow, writeEventRows } from './events';
 import {
-    buildAcceptUrl, canAcceptInvitation, effectiveInvitationStatus, evaluateAutoApproval, generateInvitationToken, initialReviewAt,
-    invitationExpiry, isInvitationTokenShape, isReviewDue, maskEmail, nextReviewAt,
+    buildAcceptUrl, canAcceptInvitation, customerNameParts, effectiveInvitationStatus, evaluateAutoApproval, generateInvitationToken, initialReviewAt,
+    invitationExpiry, isInvitationTokenShape, isPlainEmailAddress, isReviewDue, maskEmail, nextReviewAt,
 } from './rules';
 import {
     AcceptInvitationInput, AccountRow, AddMemberInput, AdjustLimitInput, ApplicationRow, ApproveApplicationInput, Availability,
@@ -112,6 +115,12 @@ export class AccountsService implements OnModuleInit {
         private connection: TransactionalConnection,
         private configService: ConfigService,
         private eventBus: EventBus,
+        // Vendure core, for approvals of businesses that applied without registering (customerForApproval).
+        private userService: UserService,
+        private channelService: ChannelService,
+        private historyService: HistoryService,
+        private requestContextService: RequestContextService,
+        private verificationTokenGenerator: VerificationTokenGenerator,
     ) {}
 
     private get db() {
@@ -493,6 +502,133 @@ export class AccountsService implements OnModuleInit {
         return { id: Number(r.id), firstName: String(r.firstName || ''), lastName: String(r.lastName || ''), emailAddress: String(r.emailAddress || '') };
     }
 
+    // ── Customers for approvals (applied without registering) ──────────
+    /** An admin-API RequestContext bound to the channel (approvals and e-mails run outside a shop request). */
+    private async ctxForChannel(channelId: number): Promise<RequestContext> {
+        const [ch] = await this.db.query(`SELECT token FROM channel WHERE id = ?`, [Number(channelId)]);
+        return this.requestContextService.create({ apiType: 'admin', channelOrToken: ch?.token ? String(ch.token) : undefined });
+    }
+
+    /**
+     * The customer an approval opens the account for, with a login to use it.
+     *
+     * A business can apply without registering (a guest application on the
+     * storefront, or one an admin keys in). Then there is no customer with the
+     * application's e-mail address, or only a guest-checkout customer without
+     * a login. The approval creates what is missing: the customer (in the
+     * application's channel) and/or a login with no password. So the merchant
+     * no longer has to ask them to register first.
+     *
+     * `needsPassword` is true while that login has no password yet or is
+     * unverified. The approval e-mail then carries a one-time link to choose
+     * one (`setPasswordToken`); completing it also verifies the login. Nothing
+     * here sets a password or publishes an AccountRegistrationEvent, so no
+     * "verify your e-mail address" message goes out beside the approval.
+     * Using the account at checkout still needs the customer signed in.
+     */
+    private async customerForApproval(app: ApplicationRow): Promise<{ customer: CustomerLite; created: boolean; loginCreated: boolean; needsPassword: boolean }> {
+        if (app.customerId) {
+            const applicant = await this.customerById(app.customerId);
+            if (!applicant) throw new BusinessCreditError(409, 'no_customer', `The customer who applied (#${app.customerId}) no longer exists`);
+            return { customer: applicant, created: false, ...(await this.ensureLogin(app.channelId, applicant)) };
+        }
+        const existing = await this.customerByEmail(app.email);
+        if (existing) return { customer: existing, created: false, ...(await this.ensureLogin(app.channelId, existing)) };
+        return { customer: await this.createCustomerForApplication(app), created: true, loginCreated: true, needsPassword: true };
+    }
+
+    /** New customer + login (no password) for an application nobody has registered for. */
+    private async createCustomerForApplication(app: ApplicationRow): Promise<CustomerLite> {
+        const email = String(app.email || '').trim().toLowerCase();
+        if (!isPlainEmailAddress(email)) {
+            throw new BusinessCreditError(409, 'no_customer', `${app.email} is not an e-mail address a customer account can be opened for`);
+        }
+        const { title, firstName, lastName } = customerNameParts(app.contactName, app.companyName);
+        const ctx = await this.ctxForChannel(app.channelId);
+        const saved = await this.connection.withTransaction(ctx, async tx => {
+            if (await this.userService.getUserByEmailAddress(tx, email, 'customer')) {
+                throw new BusinessCreditError(409, 'login_conflict', `A customer login for ${email} already exists without a customer record; fix the customer in Vendure, then approve`);
+            }
+            const user = await this.userService.createCustomerUser(tx, email);
+            if (isGraphQlErrorResult(user)) throw new BusinessCreditError(409, 'login_failed', `Could not create a login for ${email}: ${user.message}`);
+            const customer = new Customer({ emailAddress: email, firstName, lastName, title: title ?? undefined, phoneNumber: app.phone || undefined });
+            customer.user = user;
+            await this.channelService.assignToCurrentChannel(customer, tx);
+            const row = await this.connection.getRepository(tx, Customer).save(customer);
+            await this.customerNote(tx, row.id, `Customer created by Business Credit when credit application #${app.id} (${app.companyName}) was approved — they applied without registering. The approval e-mail has a link to choose a password.`);
+            return row;
+        });
+        await this.eventBus.publish(new CustomerEvent(ctx, saved, 'created', { emailAddress: email, firstName, lastName, title, phoneNumber: app.phone || undefined } as any));
+        Logger.info(`Credit application #${app.id}: created customer #${saved.id} for ${email} (applied without registering)`, loggerCtx);
+        return { id: Number(saved.id), firstName, lastName, emailAddress: email };
+    }
+
+    /**
+     * Gives an existing customer a login if they have none (a guest-checkout
+     * customer), and reports whether their login still needs a password. A
+     * customer whose only login is not Vendure's native one (e.g. single sign-on)
+     * keeps signing in that way: no password link.
+     */
+    private async ensureLogin(channelId: number, customer: CustomerLite): Promise<{ loginCreated: boolean; needsPassword: boolean }> {
+        const ctx = await this.ctxForChannel(channelId);
+        return this.connection.withTransaction(ctx, async tx => {
+            const repo = this.connection.getRepository(tx, Customer);
+            const entity = await repo.findOne({ where: { id: customer.id }, relations: { user: true } });
+            if (!entity) throw new BusinessCreditError(409, 'no_customer', `Customer #${customer.id} no longer exists`);
+            if (!entity.user) {
+                const email = String(entity.emailAddress || '').trim().toLowerCase();
+                if (!isPlainEmailAddress(email)) throw new BusinessCreditError(409, 'no_customer', `Customer #${customer.id} has no usable e-mail address for a login`);
+                if (await this.userService.getUserByEmailAddress(tx, email, 'customer')) {
+                    throw new BusinessCreditError(409, 'login_conflict', `Another customer record already has a login for ${email}; merge the customers in Vendure, then approve`);
+                }
+                const user = await this.userService.createCustomerUser(tx, email);
+                if (isGraphQlErrorResult(user)) throw new BusinessCreditError(409, 'login_failed', `Could not create a login for ${email}: ${user.message}`);
+                entity.user = user;
+                await repo.save(entity, { reload: false });
+                await this.customerNote(tx, entity.id, 'Login created by Business Credit when their credit application was approved (they had only checked out as a guest). The approval e-mail has a link to choose a password.');
+                Logger.info(`Created a login for guest-checkout customer #${entity.id} (${email}) on credit approval`, loggerCtx);
+                return { loginCreated: true, needsPassword: true };
+            }
+            const user = await this.connection.getRepository(tx, User).createQueryBuilder('user')
+                .leftJoinAndSelect('user.authenticationMethods', 'aums')
+                .addSelect('aums.passwordHash')
+                .where('user.id = :id', { id: entity.user.id })
+                .getOne();
+            const native = user?.getNativeAuthenticationMethod(false);
+            return { loginCreated: false, needsPassword: !!native && (!native.passwordHash || user?.verified === false) };
+        });
+    }
+
+    /** A note in the customer's history in the Vendure admin. Never throws. */
+    private async customerNote(ctx: RequestContext, customerId: number | string, note: string): Promise<void> {
+        try {
+            await this.historyService.createHistoryEntryForCustomer({ ctx, customerId, type: 'CUSTOMER_NOTE' as any, data: { note } });
+        } catch (e: any) {
+            Logger.warn(`Could not add a history note to customer #${customerId}: ${e.message}`, loggerCtx);
+        }
+    }
+
+    /**
+     * A one-time token for the storefront's password-reset page, so a customer
+     * whose login has no password yet (see `customerForApproval`) can choose
+     * one. It is Vendure's own reset token, set on that customer's login by id:
+     * single use, expires after the host's `authOptions.verificationTokenDuration`,
+     * and completing the reset also verifies the login. Sends nothing. Null
+     * when the customer has no native login. Never stored outside Vendure's
+     * own column (not in events or logs).
+     */
+    async setPasswordToken(channelId: number, customerId: number): Promise<string | null> {
+        const ctx = await this.ctxForChannel(channelId);
+        const customer = await this.connection.getRepository(ctx, Customer).findOne({ where: { id: Number(customerId) }, relations: { user: true } });
+        if (!customer?.user) return null;
+        const user = await this.connection.getRepository(ctx, User).findOne({ where: { id: customer.user.id }, relations: { authenticationMethods: true } });
+        const native = user?.getNativeAuthenticationMethod(false);
+        if (!native) return null;
+        native.passwordResetToken = await this.verificationTokenGenerator.generateVerificationToken(ctx);
+        await this.connection.getRepository(ctx, NativeAuthenticationMethod).save(native, { reload: false });
+        return native.passwordResetToken;
+    }
+
     /** Manual creation by an admin for an existing customer. Status active unless told otherwise. */
     async createAccount(input: CreateAccountInput, actor: string | null): Promise<AccountRow> {
         const channelId = Number(input.channelId);
@@ -852,11 +988,13 @@ export class AccountsService implements OnModuleInit {
     }
 
     /** Approve: creates the account (or updates an existing one) and activates it. */
-    async approveApplication(id: number, input: ApproveApplicationInput, actor: string | null): Promise<{ application: ApplicationRow; account: AccountRow }> {
+    async approveApplication(
+        id: number, input: ApproveApplicationInput, actor: string | null,
+    ): Promise<{ application: ApplicationRow; account: AccountRow; customerCreated: boolean; needsPassword: boolean }> {
         const app = await this.requireApplication(id);
         if (app.status !== 'pending') throw new BusinessCreditError(409, 'not_pending', `Application is ${app.status}`);
-        const customer = app.customerId ? await this.customerById(app.customerId) : await this.customerByEmail(app.email);
-        if (!customer) throw new BusinessCreditError(409, 'no_customer', `No customer exists for ${app.email} — ask them to register first`);
+        // Creates the customer / login when the business applied without registering.
+        const { customer, created, loginCreated, needsPassword } = await this.customerForApproval(app);
         const cfg = await this.configService.getConfig(app.channelId);
         const limit = Math.max(0, money(input.creditLimitMinor ?? app.requestedLimitMinor));
         const terms = intIn(input.termsDays ?? app.requestedTermsDays ?? cfg.defaultTermsDays, 0, 365, cfg.defaultTermsDays);
@@ -889,13 +1027,15 @@ export class AccountsService implements OnModuleInit {
             `UPDATE ${T.application} SET status = 'approved', decisionNote = ?, decidedBy = ?, decidedAt = NOW(3), accountId = ?, customerId = ?, updatedAt = NOW(3) WHERE id = ?`,
             [note, actor, account.id, customer.id, app.id],
         );
+        // needsPassword makes the approval e-mail carry a set-password link; the token itself is made when the e-mail is sent, never stored here.
         await this.logEvent(app.channelId, account.id, 'application.approved', {
-            applicationId: app.id, accountId: account.id, accountRef: account.accountRef, email: app.email, customerEmail: customer.emailAddress,
+            applicationId: app.id, accountId: account.id, accountRef: account.accountRef, email: app.email, customerId: customer.id, customerEmail: customer.emailAddress,
             customerName: customerName(customer.firstName, customer.lastName, app.contactName || ''), companyName: app.companyName,
             creditLimitMinor: limit, termsDays: terms, currencyCode: account.currencyCode, note,
+            customerCreated: created, loginCreated, needsPassword,
         }, actor);
-        Logger.info(`Credit application #${app.id} approved → account ${account.accountRef} (limit ${limit})`, loggerCtx);
-        return { application: (await this.getApplication(app.id)) as ApplicationRow, account };
+        Logger.info(`Credit application #${app.id} approved → account ${account.accountRef} (limit ${limit})${created ? ', customer created' : loginCreated ? ', login created' : ''}`, loggerCtx);
+        return { application: (await this.getApplication(app.id)) as ApplicationRow, account, customerCreated: created, needsPassword };
     }
 
     async rejectApplication(id: number, note: string | null | undefined, actor: string | null): Promise<ApplicationRow> {

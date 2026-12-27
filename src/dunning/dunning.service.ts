@@ -6,6 +6,7 @@ import { EventBus, Logger, TransactionalConnection } from '@vendure/core';
 
 import { AccountsService, BusinessCreditError, BusinessCreditEvent, ConfigService } from '../accounts';
 import { InvoiceLine, parseInvoiceLines } from '../accounts/credit-math';
+import { buildSetPasswordUrl } from '../accounts/rules';
 import {
     Instalment, PlanRow, SettlementsService, StatementsService, describeSchedule, instalmentDaysOverdue, markOverdueInstalments, nextUnpaidInstalment,
 } from '../settlements';
@@ -545,7 +546,8 @@ export class DunningService implements OnModuleInit {
             case 'application.approved':
             case 'application.rejected': {
                 const id = await this.resolveApplicationId(payload, accountId, channelId);
-                if (id) await this.notifyApplicationDecision(id);
+                // needsPassword: the approval created the customer's login (they applied without registering) → set-password link.
+                if (id) await this.notifyApplicationDecision(id, { setPassword: type === 'application.approved' && payload?.needsPassword === true });
                 return;
             }
             case 'invoice.issued': {
@@ -694,8 +696,15 @@ export class DunningService implements OnModuleInit {
         return result;
     }
 
-    /** Approved / rejected email, based on the application's current status. */
-    async notifyApplicationDecision(applicationId: number): Promise<SendMailResult> {
+    /**
+     * Approved / rejected e-mail, based on the application's current status.
+     * With `setPassword` (the approval created the
+     * customer's login, or it has no password yet) the approval also carries a
+     * one-time link to the storefront's password-reset page to choose a
+     * password, as the button. The token is made here, at send time, and
+     * goes only into this e-mail.
+     */
+    async notifyApplicationDecision(applicationId: number, opts: { setPassword?: boolean } = {}): Promise<SendMailResult> {
         const app = await this.loadApplication(applicationId);
         if (!app) return { ok: false, reason: 'application_not_found' };
         if (app.status !== 'approved' && app.status !== 'rejected') return { ok: false, reason: `application_${app.status}` };
@@ -711,7 +720,28 @@ export class DunningService implements OnModuleInit {
             : await this.baseVars(cfg, app.channelId, { customerName: app.contactName || app.companyName || 'there', note });
         if (contact) vars.termsDays = String(contact.termsDays);
         const to = contact?.email || app.email;
-        return this.deliver('application_approved', to, vars, cfg, app.channelId, { ctaUrl: vars.statementUrl, ctaLabel: 'View your credit account' });
+        let cta: { ctaUrl?: string | null; ctaLabel?: string | null } = { ctaUrl: vars.statementUrl, ctaLabel: 'View your credit account' };
+        if (opts.setPassword && app.customerId) {
+            const setPasswordUrl = await this.setPasswordUrl(Number(app.channelId), Number(app.customerId), cfg);
+            vars.passwordSetup = setPasswordUrl
+                ? `We have set up an account for you on our website with this e-mail address. Choose a password here to sign in:\n${setPasswordUrl}\nIf the link has expired, use "Forgot password" on the sign-in page.`
+                : 'We have set up an account for you on our website with this e-mail address. To sign in, use "Forgot password" on the sign-in page to choose a password.';
+            if (setPasswordUrl) cta = { ctaUrl: setPasswordUrl, ctaLabel: 'Choose your password' };
+        }
+        return this.deliver('application_approved', to, vars, cfg, app.channelId, cta);
+    }
+
+    /** One-time set-password link for a customer created by an approval; null when there is no storefront URL or native login. */
+    private async setPasswordUrl(channelId: number, customerId: number, cfg: DunningConfig): Promise<string | null> {
+        try {
+            const base = await this.storefrontBase(channelId, cfg);
+            if (!/^https?:\/\//i.test(base)) return null;
+            const token = await this.accounts.setPasswordToken(channelId, customerId);
+            return buildSetPasswordUrl(base, token, getPluginOptions().passwordResetPath);
+        } catch (e: any) {
+            Logger.error(`Could not make a set-password link for customer #${customerId}: ${e?.message}`, loggerCtx);
+            return null;
+        }
     }
 
     async notifyInvoiceIssued(invoiceId: number): Promise<SendMailResult> {

@@ -47,7 +47,7 @@ export interface EmailVars {
     availableCredit: string;
     /** Extra per-kind variables (e.g. `reason`, `period`, `reference`, `instalmentLine`,
      *  `acceptUrl`, `expiresAt`, `message`, `companyName`, `role`, `accountUrl`, `scheduleLines`,
-     *  `programmeName`, `tier`, `points`, `email`, `reviewDate`). */
+     *  `programmeName`, `tier`, `points`, `email`, `reviewDate`, `passwordSetup`). */
     [key: string]: string;
 }
 

@@ -28,6 +28,10 @@ export interface BusinessCreditPluginOptions {
     /** Storefront base URL used in customer emails (pay links, statements).
      *  Per-channel overrides live in the channel config. */
     storefrontBaseUrl?: string;
+    /** Storefront page that takes Vendure's password-reset token (`?token=…` is appended).
+     *  The approval e-mail links to it when the approval created the customer's login, so a
+     *  business that applied without registering can choose a password. Default `/password-reset`. */
+    passwordResetPath?: string;
     /** JWT licence key from huloglobal.com. Without it the plugin runs in the
      *  FREE tier after the 14-day evaluation (see README → Tiers). */
     licenceKey?: string;

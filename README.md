@@ -89,6 +89,7 @@ export const config: VendureConfig = {
 |---|---|---|
 | `publicBaseUrl` | yes | Public host of the Vendure server. Used for licence domain matching and as the last fallback for links in emails. |
 | `storefrontBaseUrl` | no | Base URL of the storefront that the customer emails link to (`/account/credit`, `/account/credit/invoices/:id`). The per-channel setting *Storefront URL* overrides it. Falls back to `publicBaseUrl`. |
+| `passwordResetPath` | no | Storefront page that accepts Vendure's password-reset token, default `/password-reset` (`?token=…` is appended). The approval e-mail links there when the approval opened the customer's login, so that a business that applied without registering can choose a password. See [Approving a business that has not registered](#approving-a-business-that-has-not-registered). |
 | `licenceKey` | no | Your licence key from huloglobal.com. Without one the plugin runs the 14-day evaluation and then drops to the free tier (see [Tiers](#tiers)). A key activated in the admin is stored in the database and used whenever this option is missing or invalid. |
 | `smtp` | no | `{ host, port, user, pass, from }` for reminders, statements and decisions. Without it the `SMTP_SERVER / SMTP_PORT / SMTP_USER / SMTP_PASSWORD / SMTP_FROM` env vars are used; without either, emails are skipped and reported. |
 | `stripeWebhookSecret` | no | Signing secret of the Stripe webhook endpoint that delivers to `/business-credit/stripe-webhook`. A per-channel `BUSINESS_CREDIT_STRIPE_WEBHOOK_SECRET_<CHANNELCODE>` env var overrides it. |
@@ -378,6 +379,49 @@ an account on the terms you have already agreed with them:
 pending one. The daily pass marks pending invitations past their expiry
 `expired` (`invitationsExpired` in the report). Premium feature
 `invitations`.
+
+## Approving a business that has not registered
+
+A business can apply without a customer account: through a guest
+application form on the storefront (filed by the host with
+`submitApplication(…, { byAdmin: true })`), or keyed in by an admin
+with `POST applications { email, … }`. Since 0.8.0, approving such an
+application does not need them to register first. The approval sets up
+what is missing, in the application's channel:
+
+- **No customer with that e-mail address:** a customer is created. The
+  first and last name come from the contact name (else the company
+  name), and the phone number from the application.
+- **A guest-checkout customer with no login:** a login is added to that
+  customer.
+- **A login without a password, or not yet verified:** nothing is
+  created. The approval e-mail still carries the password link.
+
+In each case the approval e-mail adds a paragraph and a **Choose your
+password** button. The button links to the storefront's password-reset
+page with Vendure's own one-time reset token
+(`{storefront}/password-reset?token=…`; see the `passwordResetPath`
+option).
+
+The token:
+
+- is made when the e-mail is sent;
+- is single use and expires after `authOptions.verificationTokenDuration`;
+- verifies the login when the customer completes the reset;
+- is never written to the event log.
+
+If it has expired, the customer uses the storefront's normal "Forgot
+password". No password is set for them, and no `AccountRegistrationEvent`
+is published, so no "verify your e-mail address" message goes out
+alongside the approval. Each new customer gets a note in their Vendure
+history, and a `CustomerEvent('created')` is published.
+
+`POST applications/:id/approve` answers `customerCreated` and
+`needsPassword`, and the admin UI says what it did. *Pay on account*
+still needs the customer signed in at checkout. Only an admin's approval
+creates customers: auto-approval never runs for an application without a
+signed-in customer. Adding team members (`POST …/members`) and accepting
+invitations still need a registered customer.
 
 ## Auto-approval
 
@@ -817,7 +861,7 @@ accepts `all` on listings.
 | GET | `accounts/:id/events?limit=` | `{ items: [{ type, payload, actorName, createdAt }] }` |
 | GET | `applications?channelId&status&page&pageSize` | `{ items: ApplicationRow[], total, page, pageSize }` (pending first) |
 | POST | `applications` | `{ customerId? \| email, companyName, companyNumber?, vatNumber?, contactName?, phone?, website?, requestedLimitMinor?, requestedTermsDays?, tradingSince?, tradeReferences?, message? }` → 201 `{ application }` |
-| POST | `applications/:id/approve` | `{ creditLimitMinor, termsDays?, note? }` → `{ application, account }` (409 `no_customer` if nobody has registered with that email yet) |
+| POST | `applications/:id/approve` | `{ creditLimitMinor, termsDays?, note? }` → `{ application, account, customerCreated, needsPassword }`. Creates the customer or login when they applied without registering (see above). 409 `no_customer` if the customer who applied has since been deleted or the address can't take a login; 409 `login_conflict` if a login for the address exists without a customer record. |
 | POST | `applications/:id/reject` | `{ note? }` → `{ application }` |
 | GET | `customers/search?q=&channelId=` | `{ items: [{ id, name, emailAddress, hasAccount, accountId, accountStatus }] }` |
 

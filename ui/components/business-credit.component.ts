@@ -968,6 +968,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                                 <div class="form-row"><label>Terms (days)</label><input class="form-input" type="number" min="0" [(ngModel)]="approveForm.termsDays"><div class="hint">Requested net {{ approveTarget.requestedTermsDays }}</div></div>
                                 <div class="form-row wide"><label>Note to the applicant <small>(optional, included in the approval email)</small></label><input class="form-input" type="text" [(ngModel)]="approveForm.note"></div>
                             </div>
+                            <p class="hint" *ngIf="!approveTarget.customerId">They applied without registering. Approving opens a customer account for {{ approveTarget.email }} (if there is none yet) and the approval email gives them a link to choose a password, so they can sign in and pay on account.</p>
                             <div class="picker">
                                 <button class="gbtn gbtn-primary" (click)="submitApprove()" [disabled]="busyKey === 'app:' + approveTarget.id || approveForm.limit === ''">{{ busyKey === 'app:' + approveTarget.id ? 'Approving…' : 'Approve and open account' }}</button>
                                 <button class="gbtn gbtn-ghost" (click)="cancelAppAction()">Cancel</button>
@@ -3008,10 +3009,13 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
             this.loadApplications();
             this.loadDashboard();
             const id = r?.accountId ?? r?.account?.id;
-            if (id) this.notification.info('Open the Accounts tab to review the new account.');
+            if (r?.customerCreated) this.notification.info(`A customer account was opened for ${a.email}; the approval email has a link to choose a password.`);
+            else if (r?.needsPassword) this.notification.info(`${a.email} had no password yet; the approval email has a link to choose one.`);
+            else if (id) this.notification.info('Open the Accounts tab to review the new account.');
         }, e => {
-            if (e?.status === 409 && e?.error?.error === 'no_customer') {
-                this.notification.error(`No customer with the email ${a.email} exists yet — ask them to register on the storefront first, then approve.`);
+            const code = e?.error?.error;
+            if (e?.status === 409 && (code === 'no_customer' || code === 'login_conflict' || code === 'login_failed')) {
+                this.notification.error(e?.error?.message || `Could not open a customer account for ${a.email}.`);
                 return true;
             }
             return false;

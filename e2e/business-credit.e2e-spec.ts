@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 HULO Global Limited
-import { mergeConfig, TransactionalConnection } from '@vendure/core';
+import { AccountRegistrationEvent, EventBus, mergeConfig, TransactionalConnection } from '@vendure/core';
 import { createTestEnvironment, testConfig } from '@vendure/testing';
 import gql from 'graphql-tag';
 import { initialData } from '../../../e2e-shared/initial-data';
@@ -8,6 +8,7 @@ import { e2eDatabase } from '../../../e2e-shared/db';
 import { adapterFor } from '@huloglobal/vendure-licence-sdk';
 import { BusinessCreditPlugin } from '../src/plugin';
 import { configureBusinessCredit } from '../src/runtime';
+import { AccountsService } from '../src/accounts';
 import { MailerService } from '../src/dunning';
 import { buildStripeSignatureHeader } from '../src/stripe-signature';
 
@@ -299,6 +300,8 @@ run(`@huloglobal/vendure-plugin-business-credit (${DB.label})`, () => {
 
         const approved = await admin('POST', `applications/${applicationId}/approve`, { creditLimitMinor: 50000, termsDays: 30, note: 'Trade references checked.' });
         expect(approved.status).toBe(200);
+        expect(approved.body.customerCreated).toBe(false);
+        expect(approved.body.needsPassword).toBe(false);
         expect(approved.body.application.status).toBe('approved');
         expect(approved.body.account.status).toBe('active');
         expect(approved.body.account.creditLimitMinor).toBe(50000);
@@ -325,6 +328,7 @@ run(`@huloglobal/vendure-plugin-business-credit (${DB.label})`, () => {
         expect(decision.to).toBe(CUSTOMER_EMAIL);
         expect(decision.text).toMatch(/Credit limit: \S*500\.00/);
         expect(decision.text).toMatch(/30 days/);
+        expect(decision.text).not.toMatch(/password-reset|Choose a password/); // a registered customer already has a password
 
         const detail = await admin('GET', `accounts/${accountId}`);
         expect(detail.status).toBe(200);
@@ -1154,5 +1158,127 @@ run(`@huloglobal/vendure-plugin-business-credit (${DB.label})`, () => {
         expect((await admin('GET', `accounts/${prepaidAccountId}/funds`)).body.fundsHeldMinor).toBe(0);
         const [led] = await raw().query(`SELECT COALESCE(SUM(amountMinor), 0) AS bal FROM business_credit_ledger WHERE accountId = ? AND kind = 'payment' AND invoiceId IN (?, ?)`, [prepaidAccountId, ...ids]);
         expect(Number(led.bal)).toBe(-8000);
+    });
+
+    // ── Approval without registration (0.8.0) ─────────────────────────
+    /** Every AccountRegistrationEvent (what makes a host send "verify your e-mail address"), by login. */
+    const registrations: string[] = [];
+    const resetPassword = (token: string, password: string) => shopClient.query(gql`mutation ($t: String!, $p: String!) {
+        resetPassword(token: $t, password: $p) { __typename ... on CurrentUser { identifier } ... on ErrorResult { errorCode message } }
+    }`, { t: token, p: password });
+    const customerByEmail = async (email: string) => (await adminClient.query(gql`query ($e: String!) {
+        customers(options: { filter: { emailAddress: { eq: $e } } }) { items { id title firstName lastName phoneNumber user { identifier verified } } }
+    }`, { e: email })).customers.items as any[];
+    /** The one-time token in the set-password link of the approval e-mail to `to`. */
+    async function setPasswordToken(to: string): Promise<{ token: string; text: string; html: string }> {
+        const m = await waitFor(() => sent.find(x => x.to === to && /has been approved/i.test(x.subject)), `approval e-mail to ${to}`);
+        const link = /https?:\/\/\S+\/password-reset\?token=(\S+)/.exec(m.text);
+        if (!link) throw new Error(`no set-password link in: ${m.text}`);
+        return { token: decodeURIComponent(link[1]), text: m.text, html: m.html || '' };
+    }
+
+    it('a business that applied without registering is approved: a customer is created and e-mailed a link to choose a password', async () => {
+        const GUEST = 'dana.guest@guest-e2e.test';
+        const GUEST_PASSWORD = 'guest-e2e-pass-456';
+        const sub = ((server as any).app.get(EventBus) as EventBus).ofType(AccountRegistrationEvent)
+            .subscribe(e => registrations.push(String(e.user?.identifier)));
+        try {
+            // As a host's guest form files it (e.g. ELITE's public /business/credit-application): no customer, no session.
+            const accounts = (server as any).app.get(AccountsService) as AccountsService;
+            const app = await accounts.submitApplication(1, {
+                email: GUEST, companyName: 'Guest Trading Ltd', companyNumber: '07654321', contactName: 'Mrs Dana Q Guest', phone: '020 7946 0001',
+                requestedLimitMinor: 30000, requestedTermsDays: 30,
+            } as any, { byAdmin: true, actor: 'storefront form (guest)' });
+            expect(app.customerId).toBeNull();
+            expect(await customerByEmail(GUEST)).toHaveLength(0);
+
+            const approved = await admin('POST', `applications/${app.id}/approve`, { creditLimitMinor: 30000, termsDays: 30 });
+            expect(approved.status).toBe(200);
+            expect(approved.body.customerCreated).toBe(true);
+            expect(approved.body.needsPassword).toBe(true);
+            expect(approved.body.application.status).toBe('approved');
+            expect(approved.body.account.status).toBe('active');
+            expect(approved.body.account.creditLimitMinor).toBe(30000);
+            const guestAccountId = approved.body.account.id;
+
+            const [c] = await customerByEmail(GUEST);
+            expect([c.title, c.firstName, c.lastName, c.phoneNumber]).toEqual(['Mrs', 'Dana', 'Q Guest', '020 7946 0001']);
+            expect(c.user).toEqual({ identifier: GUEST, verified: false });
+            expect(approved.body.application.customerId).toBe(num(c.id));
+
+            // The approval e-mail has the set-password link, as text and as the button; no registration event, so no "verify your e-mail".
+            const { token, text, html } = await setPasswordToken(GUEST);
+            expect(text).toMatch(/We have set up an account for you on our website with this e-mail address/);
+            expect(html).toContain('Choose your password');
+            expect(registrations).not.toContain(GUEST);
+
+            // The token is not kept in the audit trail.
+            const detail = await admin('GET', `accounts/${guestAccountId}`);
+            expect(detail.body.events.map((e: any) => e.type)).toContain('application.approved');
+            expect(JSON.stringify(detail.body.events)).not.toContain(token);
+
+            // No password yet: nobody can sign in.
+            const blocked = await shopClient.query(gql`mutation ($u: String!, $p: String!) { login(username: $u, password: $p) { __typename } }`, { u: GUEST, p: '' })
+                .catch((e: any) => ({ login: { __typename: `refused: ${e?.message}` } }));
+            expect(blocked.login.__typename).not.toBe('CurrentUser');
+
+            // Choosing a password through the link verifies the login; signed in, the account is theirs.
+            await shopClient.asAnonymousUser();
+            expect((await resetPassword(token, GUEST_PASSWORD)).resetPassword.__typename).toBe('CurrentUser');
+            await shopClient.asUserWithCredentials(GUEST, GUEST_PASSWORD);
+            const my = await mine('GET', 'account');
+            expect(my.status).toBe(200);
+            expect(my.body.account?.id).toBe(guestAccountId);
+            expect(my.body.account?.status).toBe('active');
+            expect((await customerByEmail(GUEST))[0].user.verified).toBe(true);
+
+            // The link works once.
+            expect((await resetPassword(token, 'another-pass-789')).resetPassword.__typename).toBe('PasswordResetTokenInvalidError');
+        } finally {
+            sub.unsubscribe();
+            await shopClient.asUserWithCredentials(CUSTOMER_EMAIL, CUSTOMER_PASSWORD);
+        }
+    });
+
+    it('a guest-checkout customer (no login) is given one on approval, with the set-password link', async () => {
+        const SHOPPER = 'guest.shopper@guest-e2e.test';
+        // A guest checkout: a customer record without a login.
+        await shopClient.asAnonymousUser();
+        const add = await shop('addItemToOrder', gql`mutation ($id: ID!) {
+            addItemToOrder(productVariantId: $id, quantity: 1) { ... on Order { id } ... on ErrorResult { errorCode message } }
+        }`, { id: variant12000 });
+        expect(add.addItemToOrder.id).toBeTruthy();
+        const guest = await shop('setCustomerForOrder', gql`mutation ($input: CreateCustomerInput!) {
+            setCustomerForOrder(input: $input) { ... on Order { customer { id } } ... on ErrorResult { errorCode message } }
+        }`, { input: { emailAddress: SHOPPER, firstName: 'Gus', lastName: 'Shopper' } });
+        const shopperId = num(guest.setCustomerForOrder.customer.id);
+        expect((await customerByEmail(SHOPPER))[0].user).toBeNull();
+
+        const accounts = (server as any).app.get(AccountsService) as AccountsService;
+        const app = await accounts.submitApplication(1, { email: SHOPPER, companyName: 'Shopper Supplies Ltd', requestedLimitMinor: 10000 } as any,
+            { byAdmin: true, actor: 'storefront form (guest)' });
+        expect(app.customerId).toBe(shopperId);
+
+        const sub = ((server as any).app.get(EventBus) as EventBus).ofType(AccountRegistrationEvent)
+            .subscribe(e => registrations.push(String(e.user?.identifier)));
+        const approved = await admin('POST', `applications/${app.id}/approve`, { creditLimitMinor: 10000 });
+        expect(approved.status).toBe(200);
+        expect(approved.body.customerCreated).toBe(false);
+        expect(approved.body.needsPassword).toBe(true);
+        const after = await customerByEmail(SHOPPER);
+        expect(after).toHaveLength(1);
+        expect(num(after[0].id)).toBe(shopperId);
+        expect(after[0].user).toEqual({ identifier: SHOPPER, verified: false });
+
+        const { token } = await setPasswordToken(SHOPPER);
+        sub.unsubscribe();
+        expect(registrations).not.toContain(SHOPPER);
+        try {
+            expect((await resetPassword(token, 'shopper-pass-321')).resetPassword.__typename).toBe('CurrentUser');
+            await shopClient.asUserWithCredentials(SHOPPER, 'shopper-pass-321');
+            expect((await mine('GET', 'account')).body.account?.id).toBe(approved.body.account.id);
+        } finally {
+            await shopClient.asUserWithCredentials(CUSTOMER_EMAIL, CUSTOMER_PASSWORD);
+        }
     });
 });
