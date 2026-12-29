@@ -4,6 +4,7 @@ import { adapterFor } from '@huloglobal/vendure-licence-sdk';
 import { Injectable, OnModuleInit } from '@nestjs/common';
 import { Logger, TransactionalConnection } from '@vendure/core';
 
+import { effectiveLimit, isNoLimit } from '../accounts/credit-math';
 import { formatMinor } from '../money';
 import { T, ensureBusinessCreditSchema } from '../schema';
 import { agingBuckets, statementLines } from './aging';
@@ -96,7 +97,8 @@ export class StatementsService implements OnModuleInit {
 
     private async loadAccount(accountId: number): Promise<StatementAccount> {
         const [r] = await this.db.query(
-            `SELECT a.id, a.channelId, a.customerId, a.accountRef, a.companyName, a.billingEmail, a.status, a.creditLimitMinor, a.termsDays, a.currencyCode,
+            `SELECT a.id, a.channelId, a.customerId, a.accountRef, a.companyName, a.billingEmail, a.status, a.creditLimitMinor, a.tempLimitMinor, a.tempLimitExpiresAt,
+                    a.termsDays, a.currencyCode,
                     c.\`firstName\`, c.\`lastName\`, c.\`emailAddress\`
              FROM ${T.account} a LEFT JOIN customer c ON c.id = a.customerId WHERE a.id = ?`, [accountId],
         );
@@ -106,7 +108,9 @@ export class StatementsService implements OnModuleInit {
             id: Number(r.id), channelId: Number(r.channelId), customerId: Number(r.customerId),
             accountRef: r.accountRef ?? null, companyName: r.companyName ?? null,
             customerName: name || null, customerEmail: r.emailAddress ?? null, billingEmail: r.billingEmail ?? null,
-            status: String(r.status), creditLimitMinor: Number(r.creditLimitMinor) || 0, termsDays: Number(r.termsDays) || 0,
+            status: String(r.status), creditLimitMinor: Number(r.creditLimitMinor) || 0,
+            tempLimitMinor: r.tempLimitMinor == null ? null : Number(r.tempLimitMinor), tempLimitExpiresAt: r.tempLimitExpiresAt ?? null,
+            termsDays: Number(r.termsDays) || 0,
             currencyCode: String(r.currencyCode || 'GBP'),
         };
     }
@@ -250,7 +254,7 @@ export class StatementsService implements OnModuleInit {
 <h1>${esc(config?.businessName || 'Statement of account')}</h1>
 <div class="muted">${config?.businessName ? 'Statement of account · ' : ''}${esc(dateOnly(st.from))} to ${esc(dateOnly(st.to))} · generated ${esc(dateOnly(st.generatedAt))}</div>
 <h2>${esc(who)}${st.account.accountRef ? ` <span class="muted">(${esc(st.account.accountRef)})</span>` : ''}</h2>
-<div class="muted">${esc(st.account.billingEmail || st.account.customerEmail || '')} · terms ${st.account.termsDays} days · credit limit ${esc(f(st.account.creditLimitMinor))} · status ${esc(st.account.status)}</div>
+<div class="muted">${esc(st.account.billingEmail || st.account.customerEmail || '')} · terms ${st.account.termsDays} days · credit limit ${isNoLimit(effectiveLimit(st.account.creditLimitMinor, st.account.tempLimitMinor, st.account.tempLimitExpiresAt), config?.zeroLimitNoLimit) ? 'no fixed limit' : esc(f(st.account.creditLimitMinor))} · status ${esc(st.account.status)}</div>
 <table>
  <thead><tr><th>Date</th><th>Description</th><th>Reference</th><th class="num">Debit</th><th class="num">Credit</th><th class="num">Balance</th></tr></thead>
  <tbody>

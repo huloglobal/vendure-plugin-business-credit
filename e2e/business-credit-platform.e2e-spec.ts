@@ -337,7 +337,7 @@ run(`@huloglobal/vendure-plugin-business-credit 0.3.0 platform (${DB.label})`, (
         const pub = await rest(undefined, 'GET', `invitations/${inv.token}`);
         expect(pub.status).toBe(200);
         expect(pub.body.invitation).toEqual(expect.objectContaining({
-            status: 'pending', email: 'in***@platform-e2e.test', companyName: 'Invited Co', creditLimitMinor: 30000, termsDays: 14, businessName: 'HULO Test Ltd',
+            status: 'pending', email: 'in***@platform-e2e.test', companyName: 'Invited Co', creditLimitMinor: 30000, noLimit: false, termsDays: 14, businessName: 'HULO Test Ltd',
         }));
         expect(pub.body.invitation.token).toBeUndefined();
         expect(pub.body.invitation.message).toMatch(/Welcome aboard/);

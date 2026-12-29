@@ -202,6 +202,9 @@ export interface StatementAccount {
     billingEmail: string | null;
     status: string;
     creditLimitMinor: number;
+    /** 0.9.0: so the statement can tell a £0.00 "no fixed limit" account from one with a temporary limit. */
+    tempLimitMinor?: number | null;
+    tempLimitExpiresAt?: Date | string | null;
     termsDays: number;
     currencyCode: string;
 }
@@ -226,6 +229,8 @@ export interface StatementBranding {
     remittanceText?: string | null;
     emailFooter?: string | null;
     currencyCode?: string | null;
+    /** A £0.00 limit means no fixed limit in this channel (shown as such on the statement). */
+    zeroLimitNoLimit?: boolean | null;
 }
 
 // ── Payment plans ───────────────────────────────────────────────────

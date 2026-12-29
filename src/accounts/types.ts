@@ -67,6 +67,11 @@ export interface ChannelConfig {
     allowCustomerPlanRequests: boolean;
     /** Account owners may add/remove members from the storefront (premium `members`). */
     allowMemberManagement: boolean;
+    // ── 0.9.0 ──
+    /** What a £0.00 credit limit means in this channel. Off (default): prepaid funds only. On: no fixed
+     *  limit — the account pays on account on its agreed terms with no cap; overdue invoices, suspension
+     *  and the PO rule still hold orders back. */
+    zeroLimitNoLimit: boolean;
     createdAt: string;
     updatedAt: string;
 }
@@ -115,6 +120,8 @@ export interface AccountRow {
     creditBalanceMinor: number;
     effectiveLimitMinor: number;
     availableMinor: number;
+    /** Effective limit is 0 in a channel where that means no fixed limit (config `zeroLimitNoLimit`). */
+    noLimit: boolean;
     overdueMinor: number;
     oldestOverdueDays: number;
     openInvoiceCount: number;
@@ -133,7 +140,11 @@ export interface Availability {
     tempLimitExpiresAt: string | null;
     exposureMinor: number;
     creditBalanceMinor: number;
+    /** Limit − exposure + funds, never negative. Not a cap when `noLimit` is true. */
     availableMinor: number;
+    /** No fixed limit: the effective limit is 0 in a channel where a £0.00 limit means no limit
+     *  (config `zeroLimitNoLimit`). Orders on account are not capped; everything else still applies. */
+    noLimit: boolean;
     overdueMinor: number;
     oldestOverdueDays: number;
     /** True when any invoice is past due + grace (credit is on hold). */
@@ -358,7 +369,10 @@ export interface Dashboard {
     aging: AgingBuckets;
     topExposures: Array<{
         accountId: number; accountRef: string | null; companyName: string | null; customerName: string;
-        customerEmail: string | null; exposureMinor: number; overdueMinor: number; creditLimitMinor: number; status: AccountStatus;
+        customerEmail: string | null; exposureMinor: number; overdueMinor: number; creditLimitMinor: number;
+        /** 0.9.0: £0.00 effective limit in a channel where that means no fixed limit. */
+        noLimit: boolean;
+        status: AccountStatus;
     }>;
     currencyCode: string;
     /** Loyalty programme figures for the channel (added by the controller; `null` when they could not be read). */
@@ -455,6 +469,8 @@ export interface PublicInvitation {
     email: string;
     companyName: string | null;
     creditLimitMinor: number;
+    /** 0.9.0: a £0.00 limit in a channel where that means no fixed limit. */
+    noLimit: boolean;
     termsDays: number;
     currencyCode: string;
     message: string | null;

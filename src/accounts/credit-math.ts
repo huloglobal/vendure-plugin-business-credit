@@ -51,6 +51,8 @@ export interface AvailabilityInput {
     requirePurchaseOrder: boolean;
     invoices: InvoiceLike[];
     creditBalanceMinor: number;
+    /** Channel config: a £0.00 (effective) limit means no fixed limit rather than prepaid funds only. */
+    zeroLimitNoLimit?: boolean;
 }
 
 export interface DecideCreditOptions {
@@ -132,6 +134,15 @@ export function effectiveLimit(
     return Number(creditLimitMinor) || 0;
 }
 
+/**
+ * A £0.00 effective limit means "no fixed limit" in a channel that says so
+ * (`zeroLimitNoLimit`); elsewhere it means prepaid funds only. A temporary
+ * limit above 0 caps the account while it lasts.
+ */
+export function isNoLimit(effectiveLimitMinor: number, zeroLimitNoLimit: boolean | null | undefined): boolean {
+    return !!zeroLimitNoLimit && (Number(effectiveLimitMinor) || 0) === 0;
+}
+
 export function computeAvailability(input: AvailabilityInput, now: Date = new Date()): Availability {
     const summary = summariseInvoices(input.invoices, input.graceDays, now);
     const creditLimitMinor = Number(input.creditLimitMinor) || 0;
@@ -150,6 +161,7 @@ export function computeAvailability(input: AvailabilityInput, now: Date = new Da
         exposureMinor: summary.exposureMinor,
         creditBalanceMinor,
         availableMinor: clampNonNegative(eff - summary.exposureMinor + creditBalanceMinor),
+        noLimit: isNoLimit(eff, input.zeroLimitNoLimit),
         overdueMinor: summary.overdueMinor,
         oldestOverdueDays: summary.oldestOverdueDays,
         overdueHold: summary.overdueMinor > 0,
@@ -195,7 +207,8 @@ export function decideCredit(availability: Availability | null | undefined, amou
         };
     }
     const amount = Math.max(0, Math.round(Number(amountMinor) || 0));
-    if (amount > availability.availableMinor) {
+    // No fixed limit: the account trades on its agreed terms without a cap (status, currency, PO and overdue checks above still apply).
+    if (!availability.noLimit && amount > availability.availableMinor) {
         return {
             ok: false, reason: 'over_limit',
             message: `This order (${formatMinor(amount, cur)}) exceeds your available credit of ${formatMinor(availability.availableMinor, cur)}.`,

@@ -1281,4 +1281,81 @@ run(`@huloglobal/vendure-plugin-business-credit (${DB.label})`, () => {
             await shopClient.asUserWithCredentials(CUSTOMER_EMAIL, CUSTOMER_PASSWORD);
         }
     });
+
+    // ── A £0.00 limit on agreed terms (0.9.0) ─────────────────────────
+    it('with "a £0.00 limit means no fixed limit" on, a £0.00 account pays on account on its terms; switched off it is prepaid only again', async () => {
+        await adminClient.asSuperAdmin();
+        const on = await admin('POST', 'config', { zeroLimitNoLimit: true });
+        expect(on.status).toBe(200);
+        expect(on.body.config.zeroLimitNoLimit).toBe(true);
+        try {
+            const detail = await admin('GET', `accounts/${prepaidAccountId}`);
+            expect(detail.body.account.creditLimitMinor).toBe(0);
+            expect(detail.body.account.noLimit).toBe(true);
+            expect(detail.body.availability.noLimit).toBe(true);
+            const graceDays = Number(detail.body.account.graceDays) || 0;
+
+            await shopClient.asUserWithCredentials(SECOND_EMAIL, CUSTOMER_PASSWORD);
+            await clearCart();
+            const my = await mine('GET', 'account');
+            expect(my.body.account.noLimit).toBe(true);
+            expect(my.body.availability.noLimit).toBe(true);
+            expect(my.body.availability.availableMinor).toBe(0);
+            const exposureBefore = my.body.availability.exposureMinor;
+
+            // Nothing held, nothing available — and a £400.00 order still goes on account, due in 30 days.
+            const order = await startOrder(variant40000);
+            expect(order.totalWithTax).toBe(40000);
+            expect((await eligibility())?.isEligible).toBe(true);
+            const paid = await shop('addPaymentToOrder', PAY_ON_ACCOUNT, { po: null });
+            expect(paid.addPaymentToOrder.state).toBe('PaymentSettled');
+            const payment = paid.addPaymentToOrder.payments[0];
+            const pub = payment.metadata?.public;
+            expect(pub.amountMinor).toBe(40000);
+            expect(pub.termsDays).toBe(30);
+            const due = new Date(pub.dueAt).getTime();
+            expect(due).toBeGreaterThan(Date.now() + 29 * 86_400_000);
+            expect(due).toBeLessThan(Date.now() + 31 * 86_400_000);
+            const after = await mine('GET', 'account');
+            expect(after.body.availability.exposureMinor).toBe(exposureBefore + 40000);
+            expect(after.body.availability.noLimit).toBe(true);
+            const dash = await admin('GET', 'dashboard');
+            const top = (dash.body.topExposures || []).find((t: any) => t.accountId === prepaidAccountId);
+            expect(top?.noLimit).toBe(true);
+            expect((dash.body.topExposures || []).filter((t: any) => t.noLimit).map((t: any) => t.accountId)).toEqual([prepaidAccountId]);
+            const issued = await mail(new RegExp(`Invoice ${payment.transactionId} from HULO Test Ltd`));
+            expect(issued.to).toBe(SECOND_EMAIL);
+            expect(issued.text).toMatch(/Available credit now: No fixed limit\n/);
+            expect(issued.text).not.toMatch(/\(limit /);
+
+            // No fixed limit is not a blank cheque: an overdue invoice still holds new orders back.
+            const invoices = await admin('GET', `invoices?accountId=${prepaidAccountId}`);
+            const row = (invoices.body.items || []).find((i: any) => i.invoiceNumber === payment.transactionId);
+            expect(row).toBeTruthy();
+            await raw().query('UPDATE business_credit_invoice SET dueAt = ? WHERE id = ?', [sqlDate(daysAgo(graceDays + 3)), row.id]);
+            try {
+                await startOrder(variant12000, { arrange: false });
+                const held = await eligibility();
+                expect(held?.isEligible).toBe(false);
+                expect(held?.eligibilityMessage).toMatch(/overdue/i);
+            } finally {
+                await raw().query('UPDATE business_credit_invoice SET dueAt = ? WHERE id = ?', [sqlDate(new Date(due)), row.id]);
+            }
+            expect((await eligibility())?.isEligible).toBe(true);
+        } finally {
+            await adminClient.asSuperAdmin();
+            const off = await admin('POST', 'config', { zeroLimitNoLimit: false });
+            expect(off.body.config.zeroLimitNoLimit).toBe(false);
+        }
+        try {
+            // Switched off, £0.00 means prepaid funds only: the same cart no longer fits.
+            const refused = await eligibility();
+            expect(refused?.isEligible).toBe(false);
+            expect(refused?.eligibilityMessage).toMatch(/exceeds your available credit of \S*0\.00/);
+            expect((await mine('GET', 'account')).body.account.noLimit).toBe(false);
+            await clearCart();
+        } finally {
+            await shopClient.asUserWithCredentials(CUSTOMER_EMAIL, CUSTOMER_PASSWORD);
+        }
+    });
 });

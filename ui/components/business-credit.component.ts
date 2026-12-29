@@ -408,7 +408,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                                         <td><a href="javascript:void(0)" (click)="openAccount(t.accountId || t.id)">{{ accountLabel(t) }}</a><div class="small muted" *ngIf="(t.customerEmail || t.emailAddress)">{{ (t.customerEmail || t.emailAddress) }}</div></td>
                                         <td><span class="level-pill" [ngClass]="statusClass(t.status)">{{ t.status || '—' }}</span></td>
                                         <td class="num-col">{{ fmt(t.exposureMinor, t.currencyCode || dashCurrency()) }}</td>
-                                        <td class="num-col">{{ fmt(t.creditLimitMinor, t.currencyCode || dashCurrency()) }}</td>
+                                        <td class="num-col">{{ t.noLimit ? 'No limit' : fmt(t.creditLimitMinor, t.currencyCode || dashCurrency()) }}</td>
                                         <td class="num-col" [class.exp-soon]="num(t.overdueMinor) > 0">{{ fmt(t.overdueMinor, t.currencyCode || dashCurrency()) }}</td>
                                     </tr>
                                 </tbody>
@@ -485,9 +485,9 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                                     <td><a href="javascript:void(0)" (click)="openAccount(a.id)">{{ a.companyName || a.accountRef || ('#' + a.id) }}</a><div class="small muted mono" *ngIf="a.accountRef && a.companyName">{{ a.accountRef }}</div></td>
                                     <td>{{ customerName(a) }}<div class="small muted" *ngIf="a.emailAddress">{{ a.emailAddress }}</div></td>
                                     <td><span class="level-pill" [ngClass]="statusClass(a.status)">{{ a.status }}</span><span class="level-pill lvl-warn" *ngIf="a.reviewDue" style="margin-left:4px" title="Periodic review is due">Review due</span><div class="small muted" *ngIf="a.status === 'suspended' && a.holdReason">{{ a.holdReason }}</div></td>
-                                    <td class="num-col">{{ fmt(a.creditLimitMinor, a.currencyCode) }}<div class="small muted" *ngIf="tempActive(a)">temp {{ fmt(a.tempLimitMinor, a.currencyCode) }}</div></td>
+                                    <td class="num-col">{{ a.noLimit ? 'No limit' : fmt(a.creditLimitMinor, a.currencyCode) }}<div class="small muted" *ngIf="tempActive(a)">temp {{ fmt(a.tempLimitMinor, a.currencyCode) }}</div></td>
                                     <td class="num-col">{{ fmt(a.exposureMinor, a.currencyCode) }}</td>
-                                    <td class="num-col">{{ fmt(a.availableMinor, a.currencyCode) }}</td>
+                                    <td class="num-col">{{ a.noLimit ? 'No limit' : fmt(a.availableMinor, a.currencyCode) }}</td>
                                     <td class="num-col" [class.exp-soon]="num(a.overdueMinor) > 0">{{ num(a.overdueMinor) > 0 ? fmt(a.overdueMinor, a.currencyCode) : '—' }}<div class="small" *ngIf="num(a.oldestOverdueDays) > 0">{{ a.oldestOverdueDays }} days</div></td>
                                     <td class="nowrap">Net {{ a.termsDays }}<span class="mini-chip" *ngIf="a.requirePurchaseOrder">PO</span></td>
                                     <td><div class="case-actions"><button class="gbtn gbtn-outline gbtn-sm" (click)="openAccount(a.id)">Open</button></div></td>
@@ -533,12 +533,12 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                                 </div>
                                 <div class="gauge-wrap">
                                     <div class="gauge-labels">
-                                        <span><strong>{{ fmt(avail().exposureMinor, acct().currencyCode) }}</strong> used of <strong>{{ fmt(avail().effectiveLimitMinor, acct().currencyCode) }}</strong><span *ngIf="tempActive(acct())" class="mini-chip">temporary limit until {{ acct().tempLimitExpiresAt | date: 'd MMM y' }}</span></span>
-                                        <span><strong>{{ fmt(avail().availableMinor, acct().currencyCode) }}</strong> available<span *ngIf="num(avail().creditBalanceMinor) > 0"> · {{ fmt(avail().creditBalanceMinor, acct().currencyCode) }} funds held</span></span>
+                                        <span><strong>{{ fmt(avail().exposureMinor, acct().currencyCode) }}</strong> used<ng-container *ngIf="!avail().noLimit"> of <strong>{{ fmt(avail().effectiveLimitMinor, acct().currencyCode) }}</strong></ng-container><span *ngIf="avail().noLimit" class="mini-chip">no fixed limit</span><span *ngIf="tempActive(acct())" class="mini-chip">temporary limit until {{ acct().tempLimitExpiresAt | date: 'd MMM y' }}</span></span>
+                                        <span><strong>{{ avail().noLimit ? 'No limit' : fmt(avail().availableMinor, acct().currencyCode) }}</strong> available<span *ngIf="num(avail().creditBalanceMinor) > 0"> · {{ fmt(avail().creditBalanceMinor, acct().currencyCode) }} funds held</span></span>
                                     </div>
                                     <div class="gauge"><div class="gauge-fill" [class.gauge-warn]="usedPct() >= 80" [class.gauge-bad]="usedPct() >= 100" [style.width.%]="usedPct()"></div></div>
                                     <div class="gauge-labels small muted">
-                                        <span>{{ usedPct() | number: '1.0-0' }}% of limit</span>
+                                        <span>{{ avail().noLimit ? 'No fixed limit: orders on terms' : (usedPct() | number: '1.0-0') + '% of limit' }}</span>
                                         <span [class.exp-soon]="num(avail().overdueMinor) > 0">{{ num(avail().overdueMinor) > 0 ? fmt(avail().overdueMinor, acct().currencyCode) + ' overdue · oldest ' + avail().oldestOverdueDays + ' days' : 'Nothing overdue' }}</span>
                                     </div>
                                 </div>
@@ -721,7 +721,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                                         <span class="gb-switch-group"><button class="gb-switch" role="switch" [attr.aria-checked]="raiseForm.overrideLimit" [class.on]="raiseForm.overrideLimit" (click)="raiseForm.overrideLimit = !raiseForm.overrideLimit"><span class="gb-switch-knob"></span></button><span class="gb-switch-label">{{ raiseForm.overrideLimit ? 'Raise it anyway (recorded in the audit trail)' : 'Refuse, as for an order' }}</span></span>
                                     </div>
                                 </div>
-                                <p class="hint">Available credit now: <strong>{{ fmt(acct()?.availableMinor, acct()?.currencyCode) }}</strong>. A suspended or closed account cannot be invoiced. Held funds are applied to the new invoice straight away.</p>
+                                <p class="hint">Available credit now: <strong>{{ acct()?.noLimit ? 'no fixed limit' : fmt(acct()?.availableMinor, acct()?.currencyCode) }}</strong>. A suspended or closed account cannot be invoiced. Held funds are applied to the new invoice straight away.</p>
                                 <div class="picker"><button class="gbtn gbtn-primary gbtn-sm" (click)="submitRaiseInvoice()" [disabled]="busyKey === 'invoice:raise' || raiseTotal() <= 0">{{ busyKey === 'invoice:raise' ? 'Raising…' : 'Raise invoice for ' + fmt(raiseTotal(), acct()?.currencyCode) }}</button></div>
                             </div>
                             <ng-container *ngTemplateOutlet="invoiceTable; context: { rows: acctInvoices, loading: acctInvoicesLoading, showAccount: false }"></ng-container>
@@ -820,7 +820,7 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                             </div>
                             <div class="kpi-row" style="margin-bottom:12px">
                                 <div class="kpi"><div class="kpi-label">Funds held</div><div class="kpi-num">{{ fmt(fundsHeld(), acct().currencyCode) }}</div><div class="kpi-sub">settles the next invoice automatically</div></div>
-                                <div class="kpi"><div class="kpi-label">Available to spend</div><div class="kpi-num">{{ fmt(avail().availableMinor, acct().currencyCode) }}</div><div class="kpi-sub">limit − exposure + funds</div></div>
+                                <div class="kpi"><div class="kpi-label">Available to spend</div><div class="kpi-num">{{ avail().noLimit ? 'No limit' : fmt(avail().availableMinor, acct().currencyCode) }}</div><div class="kpi-sub">{{ avail().noLimit ? 'no fixed limit on this account' : 'limit − exposure + funds' }}</div></div>
                                 <div class="kpi"><div class="kpi-label">Open balance</div><div class="kpi-num">{{ fmt(avail().exposureMinor, acct().currencyCode) }}</div><div class="kpi-sub">a deposit is applied to this first</div></div>
                             </div>
                             <p class="hint">Funds are settlement money not yet allocated to an invoice. A deposit or card top-up pays any open invoice at once (oldest first); whatever remains is held, and every new invoice — including orders placed on account — is settled from it the moment it is issued. An account with a zero credit limit can trade on prepaid funds alone.</p>
@@ -968,6 +968,9 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                                 <div class="form-row"><label>Terms (days)</label><input class="form-input" type="number" min="0" [(ngModel)]="approveForm.termsDays"><div class="hint">Requested net {{ approveTarget.requestedTermsDays }}</div></div>
                                 <div class="form-row wide"><label>Note to the applicant <small>(optional, included in the approval email)</small></label><input class="form-input" type="text" [(ngModel)]="approveForm.note"></div>
                             </div>
+                            <p class="hint" *ngIf="isZeroAmount(approveForm.limit) && approveZeroLimitNoLimit !== null">{{ approveZeroLimitNoLimit
+                                ? 'A ' + fmt(0, approveTarget.currencyCode || cfgCurrency()) + ' limit means no fixed limit in this channel: they can pay on account on net ' + (approveForm.termsDays || 30) + ' terms with no cap. Overdue invoices still stop new orders.'
+                                : 'A ' + fmt(0, approveTarget.currencyCode || cfgCurrency()) + ' limit means prepaid funds only in this channel: they cannot order on account until they pay money in. To give them terms with no cap, turn on Settings → Credit terms → "A ' + fmt(0, cfgCurrency()) + ' credit limit means: No fixed limit".' }}</p>
                             <p class="hint" *ngIf="!approveTarget.customerId">They applied without registering. Approving opens a customer account for {{ approveTarget.email }} (if there is none yet) and the approval email gives them a link to choose a password, so they can sign in and pay on account.</p>
                             <div class="picker">
                                 <button class="gbtn gbtn-primary" (click)="submitApprove()" [disabled]="busyKey === 'app:' + approveTarget.id || approveForm.limit === ''">{{ busyKey === 'app:' + approveTarget.id ? 'Approving…' : 'Approve and open account' }}</button>
@@ -1527,6 +1530,13 @@ const AGING_BUCKETS: Array<{ key: string; label: string }> = [
                                 <div class="form-row"><label>Currency</label><input class="form-input" type="text" maxlength="8" [(ngModel)]="cfg.currencyCode" placeholder="GBP"></div>
                                 <div class="form-row"><label>Default terms (days)</label><input class="form-input" type="number" min="0" [(ngModel)]="cfg.defaultTermsDays"></div>
                                 <div class="form-row"><label>Default credit limit ({{ cfgCurrency() }})</label><input class="form-input" type="number" step="0.01" min="0" [(ngModel)]="cfgDefaultLimit"></div>
+                                <div class="form-row"><label>A {{ fmt(0, cfgCurrency()) }} credit limit means</label>
+                                    <span class="gb-switch-group">
+                                        <button class="gb-switch" role="switch" [attr.aria-checked]="!!cfg.zeroLimitNoLimit" [class.on]="!!cfg.zeroLimitNoLimit" (click)="cfg.zeroLimitNoLimit = !cfg.zeroLimitNoLimit"><span class="gb-switch-knob"></span></button>
+                                        <span class="gb-switch-label">{{ cfg.zeroLimitNoLimit ? 'No fixed limit: they pay on account on their agreed terms, with no cap' : 'Prepaid funds only: they can spend only money paid in ahead' }}</span>
+                                    </span>
+                                    <div class="hint">Either way, overdue invoices, a suspended account and a purchase-order requirement still stop new orders on account.</div>
+                                </div>
                                 <div class="form-row"><label>Grace days <small>(after due date before an invoice is overdue)</small></label><input class="form-input" type="number" min="0" [(ngModel)]="cfg.graceDays"></div>
                                 <div class="form-row"><label>Invoice prefix</label><input class="form-input" type="text" maxlength="16" [(ngModel)]="cfg.invoicePrefix" placeholder="INV-"><div class="hint">Next number: <span class="mono">{{ cfg.invoicePrefix }}{{ padSeq(cfg.invoiceSequence) }}</span></div></div>
                                 <div class="form-row"><label>Purchase orders</label>
@@ -2653,6 +2663,7 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
             creditLimitMinor: this.num(a.creditLimitMinor), effectiveLimitMinor: effective, exposureMinor: this.num(a.exposureMinor),
             creditBalanceMinor: this.num(a.creditBalanceMinor), availableMinor: a.availableMinor != null ? this.num(a.availableMinor) : Math.max(0, effective - this.num(a.exposureMinor) + this.num(a.creditBalanceMinor)),
             overdueMinor: this.num(a.overdueMinor), oldestOverdueDays: this.num(a.oldestOverdueDays), status: a.status, termsDays: a.termsDays,
+            noLimit: !!a.noLimit,
         };
     }
 
@@ -2988,7 +2999,22 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
         this.rejectTarget = null;
         this.approveTarget = a;
         this.approveForm = { limit: this.major(a.requestedLimitMinor), termsDays: this.num(a.requestedTermsDays) || 30, note: '' };
+        // What a £0.00 limit means in the application's channel (Settings → Credit terms), for the hint under the form.
+        this.approveZeroLimitNoLimit = null;
+        const params: Record<string, string> = a?.channelId != null ? { channelId: String(a.channelId) } : {};
+        this.http.get<any>(`${API}/config`, { params }).subscribe({
+            next: c => { if (this.approveTarget === a) { this.approveZeroLimitNoLimit = !!this.num((c?.config || c || {}).zeroLimitNoLimit); this.cdr.markForCheck(); } },
+            error: () => { /* no hint */ },
+        });
         this.cdr.markForCheck();
+    }
+
+    /** What a £0.00 limit means in the channel of the application being approved; null until known. */
+    approveZeroLimitNoLimit: boolean | null = null;
+
+    /** A blank limit box is £0.00 too (toMinor('') = 0). */
+    isZeroAmount(v: unknown): boolean {
+        return v == null || String(v).trim() === '' || Number(v) === 0;
     }
 
     startReject(a: any) {
@@ -3647,6 +3673,7 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
                     invitationDays: cfg.invitationDays == null ? 14 : this.num(cfg.invitationDays),
                     allowCustomerPlanRequests: cfg.allowCustomerPlanRequests == null ? true : !!this.num(cfg.allowCustomerPlanRequests),
                     allowMemberManagement: cfg.allowMemberManagement == null ? true : !!this.num(cfg.allowMemberManagement),
+                    zeroLimitNoLimit: !!this.num(cfg.zeroLimitNoLimit),
                 };
                 this.cfgDefaultLimit = this.major(cfg.defaultLimitMinor);
                 this.cfgAutoApproveMaxLimit = this.major(cfg.autoApproveMaxLimitMinor);
@@ -3694,6 +3721,7 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
             autoApproveRequireCompanyNumber: !!c.autoApproveRequireCompanyNumber,
             reviewEveryMonths: Math.max(1, this.num(c.reviewEveryMonths) || 12), invitationDays: Math.max(1, this.num(c.invitationDays) || 14),
             allowCustomerPlanRequests: !!c.allowCustomerPlanRequests, allowMemberManagement: !!c.allowMemberManagement,
+            zeroLimitNoLimit: !!c.zeroLimitNoLimit,
         };
         if (this.settingsChannelId != null) body.channelId = this.settingsChannelId;
         this.cfgSaving = true;
@@ -4043,6 +4071,7 @@ export class BusinessCreditComponent implements OnInit, OnDestroy {
 
     usedPct(): number {
         const a = this.avail();
+        if (a.noLimit) return 0;
         const limit = this.num(a.effectiveLimitMinor) || this.num(a.creditLimitMinor);
         if (limit <= 0) return this.num(a.exposureMinor) > 0 ? 100 : 0;
         return Math.max(0, Math.min(100, (this.num(a.exposureMinor) / limit) * 100));

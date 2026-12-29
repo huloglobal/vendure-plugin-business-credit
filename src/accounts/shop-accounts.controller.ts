@@ -16,6 +16,7 @@ function publicAccount(a: AccountRow) {
     return {
         id: a.id, accountRef: a.accountRef, status: a.status, currencyCode: a.currencyCode,
         creditLimitMinor: a.creditLimitMinor, effectiveLimitMinor: a.effectiveLimitMinor, tempLimitExpiresAt: a.tempLimitExpiresAt,
+        noLimit: !!a.noLimit,
         termsDays: a.termsDays, requirePurchaseOrder: a.requirePurchaseOrder,
         companyName: a.companyName, companyNumber: a.companyNumber, vatNumber: a.vatNumber, billingEmail: a.billingEmail,
         holdReason: a.status === 'suspended' ? a.holdReason : null, approvedAt: a.approvedAt, suspendedAt: a.suspendedAt, createdAt: a.createdAt,

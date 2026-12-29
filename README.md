@@ -150,7 +150,28 @@ eligibility message or the declined payment's `errorMessage`):
 5. `currency_mismatch` — the order is not in the account's currency.
 6. `po_required` — the account (or the channel) requires a purchase-order number and none was sent.
 7. `overdue_hold` — any invoice is past due + grace (or, under a payment plan, an instalment is); nothing further can be placed on account until it is settled.
-8. `over_limit` — `order.totalWithTax` is more than `available`.
+8. `over_limit` — `order.totalWithTax` is more than `available`. Skipped for an account with **no fixed limit** (below).
+
+**A £0.00 credit limit (0.9.0).** What a limit of 0 means is a channel
+setting, *Settings → Credit terms → "A £0.00 credit limit means"*
+(`zeroLimitNoLimit`):
+
+- **Prepaid funds only** (off, the default and the behaviour before 0.9.0):
+  `available` is just the money paid in ahead, so the account can order on
+  account only up to its held funds. See [Prepaid funds](#prepaid-funds).
+- **No fixed limit** (on): the account pays on account on its agreed terms
+  (net 30 or whatever was set on the account) with no cap. The over-limit
+  check is skipped; every other check still applies, so an overdue invoice
+  stops new orders until it is paid, and suspension, the purchase-order rule
+  and the viewer role work as usual.
+
+It goes by the *effective* limit: a temporary limit above 0 caps the account
+until it expires. Availability (`GET my/account`, the account detail, the
+eligibility checker) carries `noLimit: true` for such accounts, and the
+account rows carry `noLimit` too; `availableMinor` is then not a cap. E-mails
+say "No fixed limit" instead of £0.00, and statements say "no fixed limit".
+Auto-approval never grants a £0.00 limit, so only an admin can open an
+account without one.
 
 **Statuses.** `pending` (created but not yet approved), `active`,
 `suspended` (manual, or automatic when an invoice is `autoSuspendAfterDays`
@@ -273,6 +294,8 @@ first-class feature:
   towards Pay-on-Account eligibility. An account with `creditLimitMinor: 0`
   and 200.00 of funds can place a 120.00 order (settled from the funds) but
   not a 300.00 one — a pure **prepaid** account, with no credit extended.
+  (Unless the channel says a £0.00 limit means no fixed limit; see
+  [How credit works](#how-credit-works).)
 - **Withdraw** — `POST /business-credit/accounts/:id/withdraw { amountMinor,
   note? }` → `{ ok, withdrawnMinor, settlements }` books the return of funds
   on the ledger (as a settlement refund, most recent deposit first) and
@@ -983,7 +1006,9 @@ comma list), `autoSuspendAfterDays` (null = never), `lateFeePercentMonthly`
 `autoApproveMaxLimitMinor` (0), `autoApproveMinOrders` (1),
 `autoApproveMinSpendMinor` (0), `autoApproveRequireCompanyNumber` (on),
 `reviewEveryMonths` (12; 0 = off), `invitationDays` (14),
-`allowCustomerPlanRequests` (on), `allowMemberManagement` (on).
+`allowCustomerPlanRequests` (on), `allowMemberManagement` (on); 0.9.0:
+`zeroLimitNoLimit` (off: a £0.00 limit means prepaid funds only; on: no
+fixed limit, the account pays on its agreed terms with no cap).
 
 ## Storefront integration
 
@@ -1000,6 +1025,7 @@ const { account, availability, funds, canApply, pendingApplication } = await res
 if (account) {
     // "Credit available: £3,800.00 of £5,000.00 · 30-day terms"
     // availability.availableMinor / availability.effectiveLimitMinor / account.termsDays
+    // availability.noLimit → "No fixed limit · 30-day terms" (availableMinor is not a cap then)
     // funds.heldMinor → "Funds on account: £200.00" (counts towards availableMinor)
     // account.status === 'suspended' → show account.holdReason
     // availability.overdueHold → "settle your overdue invoices to order on account"

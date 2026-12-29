@@ -59,7 +59,7 @@ export const DEFAULT_TEMPLATES: Record<EmailKind, EmailTemplate> = {
             'Hi {{customerName}},\n\n' +
             'Please find below your statement of account for {{period}}.\n\n' +
             'Closing balance: {{amount}}\n' +
-            'Credit limit: {{creditLimit}} · Available credit: {{availableCredit}}\n\n' +
+            'Available credit: {{availableCredit}}{{limitSuffix}}\n\n' +
             'You can view your invoices and pay online at any time here:\n{{statementUrl}}\n\n' +
             '{{remittanceText}}' + SIGN_OFF,
     },
@@ -101,7 +101,7 @@ export const DEFAULT_TEMPLATES: Record<EmailKind, EmailTemplate> = {
             'Amount: {{amount}}\n' +
             'Due date: {{dueDate}}\n' +
             '{{purchaseOrderLine}}\n' +
-            'Available credit now: {{availableCredit}} (limit {{creditLimit}})\n\n' +
+            'Available credit now: {{availableCredit}}{{limitSuffix}}\n\n' +
             'View and pay online:\n{{payUrl}}\n\n' +
             '{{remittanceText}}' + SIGN_OFF,
     },
@@ -111,7 +111,7 @@ export const DEFAULT_TEMPLATES: Record<EmailKind, EmailTemplate> = {
             'Hi {{customerName}},\n\n' +
             'We have received your payment of {{amount}}{{reference}} and applied it to your account.\n\n' +
             '{{allocationLines}}\n' +
-            'Available credit: {{availableCredit}} (limit {{creditLimit}})\n\n' +
+            'Available credit: {{availableCredit}}{{limitSuffix}}\n\n' +
             'Your up-to-date statement is here:\n{{statementUrl}}' + SIGN_OFF,
     },
     // ── 0.3.0 ──────────────────────────────────────────────────────────
@@ -209,6 +209,7 @@ export function sampleVars(config: Pick<DunningConfig, 'businessName' | 'remitta
         remittanceText: config.remittanceText || 'Please pay by bank transfer quoting the invoice number.',
         creditLimit: '£10,000.00',
         availableCredit: '£6,500.00',
+        limitSuffix: ' (limit £10,000.00)',
         reason: 'Invoice INV-000123 is 45 days overdue',
         period: 'August 2026',
         termsDays: '30',

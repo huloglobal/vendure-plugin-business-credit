@@ -5,7 +5,7 @@ import { Injectable, OnModuleInit } from '@nestjs/common';
 import { EventBus, Logger, TransactionalConnection } from '@vendure/core';
 
 import { AccountsService, BusinessCreditError, BusinessCreditEvent, ConfigService } from '../accounts';
-import { InvoiceLine, parseInvoiceLines } from '../accounts/credit-math';
+import { InvoiceLine, isNoLimit, parseInvoiceLines } from '../accounts/credit-math';
 import { buildSetPasswordUrl } from '../accounts/rules';
 import {
     Instalment, PlanRow, SettlementsService, StatementsService, describeSchedule, instalmentDaysOverdue, markOverdueInstalments, nextUnpaidInstalment,
@@ -900,7 +900,7 @@ export class DunningService implements OnModuleInit {
         const vars = await this.baseVars(cfg, channelId, {
             customerName: String(payload?.contactName || payload?.customerName || 'there'),
             companyName: String(payload?.companyName || 'your company'),
-            creditLimit: formatMinor(Number(payload?.creditLimitMinor) || 0, currency),
+            creditLimit: limitText(Number(payload?.creditLimitMinor) || 0, currency, cfg),
             termsDays: String(payload?.termsDays ?? ''),
             message: payload?.message ? String(payload.message) : '',
             acceptUrl, expiresAt: expires ? longDate(expires) : 'soon',
@@ -918,7 +918,7 @@ export class DunningService implements OnModuleInit {
             customerName: contact?.name || String(payload?.customerName || payload?.contactName || 'A customer'),
             email: String(payload?.email || payload?.customerEmail || contact?.email || ''),
             companyName: String(payload?.companyName || contact?.companyName || ''),
-            creditLimit: formatMinor(Number(payload?.creditLimitMinor ?? contact?.creditLimitMinor) || 0, currency),
+            creditLimit: limitText(Number(payload?.creditLimitMinor ?? contact?.creditLimitMinor) || 0, currency, cfg),
             termsDays: String(payload?.termsDays ?? contact?.termsDays ?? ''),
         });
         return this.deliver('invitation_accepted', cfg.notifyEmail, vars, cfg, channelId, { ctaUrl: null });
@@ -1062,7 +1062,7 @@ export class DunningService implements OnModuleInit {
         return {
             customerName: 'there', businessName: cfg.businessName || 'our team', invoiceNumber: '', amount: '', dueDate: '',
             daysOverdue: '', payUrl: `${base}${STOREFRONT_PATHS.account}`, statementUrl: `${base}${STOREFRONT_PATHS.account}`,
-            remittanceText: cfg.remittanceText || '', creditLimit: '', availableCredit: '',
+            remittanceText: cfg.remittanceText || '', creditLimit: '', availableCredit: '', limitSuffix: '',
             reason: '', period: '', termsDays: '', note: '', orderRef: '', purchaseOrderLine: '', reference: '', allocationLines: '',
             ...stripUndefined(extra),
         };
@@ -1070,10 +1070,14 @@ export class DunningService implements OnModuleInit {
 
     private async accountVars(contact: Contact, cfg: DunningConfig, extra: Partial<EmailVars> = {}, sums?: Map<number, AvailabilitySums>): Promise<EmailVars> {
         const avail = await this.availability(contact, sums);
+        const currency = contact.currencyCode || cfg.currencyCode;
+        const noLimit = isNoLimit(avail.effectiveLimitMinor, cfg.zeroLimitNoLimit);
         return this.baseVars(cfg, contact.channelId, {
             customerName: contact.name,
-            creditLimit: formatMinor(avail.effectiveLimitMinor, contact.currencyCode || cfg.currencyCode),
-            availableCredit: formatMinor(avail.availableMinor, contact.currencyCode || cfg.currencyCode),
+            creditLimit: limitText(avail.effectiveLimitMinor, currency, cfg),
+            availableCredit: noLimit ? NO_FIXED_LIMIT : formatMinor(avail.availableMinor, currency),
+            // "Available credit: £380.00 (limit £500.00)"; with no fixed limit just "Available credit: No fixed limit".
+            limitSuffix: noLimit ? '' : ` (limit ${formatMinor(avail.effectiveLimitMinor, currency)})`,
             termsDays: String(contact.termsDays),
             ...extra,
         });
@@ -1312,7 +1316,14 @@ export function toDunningConfig(raw: any, channelId: number): DunningConfig {
         emailFooter: str(raw?.emailFooter),
         remittanceText: str(raw?.remittanceText),
         storefrontBaseUrl: str(raw?.storefrontBaseUrl),
+        zeroLimitNoLimit: bool(raw?.zeroLimitNoLimit),
     };
+}
+
+/** How e-mails show a credit limit: "No fixed limit" for £0.00 where the channel says so, else the amount. */
+export const NO_FIXED_LIMIT = 'No fixed limit';
+function limitText(limitMinor: number, currency: string, cfg: Pick<DunningConfig, 'zeroLimitNoLimit'>): string {
+    return isNoLimit(limitMinor, cfg.zeroLimitNoLimit) ? NO_FIXED_LIMIT : formatMinor(limitMinor, currency);
 }
 
 function balanceOf(inv: { amountMinor: number; lateFeeMinor: number; paidMinor: number }): number {

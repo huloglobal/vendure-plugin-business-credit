@@ -105,6 +105,7 @@ export class ConfigService implements OnModuleInit {
             invitationDays: Number(row.invitationDays ?? 14),
             allowCustomerPlanRequests: row.allowCustomerPlanRequests == null ? true : !!Number(row.allowCustomerPlanRequests),
             allowMemberManagement: row.allowMemberManagement == null ? true : !!Number(row.allowMemberManagement),
+            zeroLimitNoLimit: !!Number(row.zeroLimitNoLimit || 0),
             createdAt: toIso(row.createdAt),
             updatedAt: toIso(row.updatedAt),
         };
@@ -208,6 +209,8 @@ export class ConfigService implements OnModuleInit {
         if (p.invitationDays !== undefined) set('invitationDays', intIn(p.invitationDays, 1, 365, before.invitationDays));
         if (p.allowCustomerPlanRequests !== undefined) set('allowCustomerPlanRequests', p.allowCustomerPlanRequests ? 1 : 0);
         if (p.allowMemberManagement !== undefined) set('allowMemberManagement', p.allowMemberManagement ? 1 : 0);
+        // 0.9.0
+        if (p.zeroLimitNoLimit !== undefined) set('zeroLimitNoLimit', p.zeroLimitNoLimit ? 1 : 0);
 
         if (!sets.length) return before;
         sets.push('updatedAt = NOW(3)');

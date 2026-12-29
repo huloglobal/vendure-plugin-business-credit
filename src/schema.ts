@@ -392,6 +392,8 @@ export async function ensureBusinessCreditSchema(db: DbAdapter): Promise<void> {
     await addColumnIfMissing(db, T.config, 'invitationDays', 'INT NOT NULL DEFAULT 14');
     await addColumnIfMissing(db, T.config, 'allowCustomerPlanRequests', 'TINYINT NOT NULL DEFAULT 1');
     await addColumnIfMissing(db, T.config, 'allowMemberManagement', 'TINYINT NOT NULL DEFAULT 1');
+    // 0.9.0: what a £0.00 credit limit means (0 = prepaid funds only, 1 = no fixed limit)
+    await addColumnIfMissing(db, T.config, 'zeroLimitNoLimit', 'TINYINT NOT NULL DEFAULT 0');
     // 0.3.2
     await addColumnIfMissing(db, T.account, 'lastStatementPeriod', 'VARCHAR(7) NULL');
     await addIndexIfMissing(db, T.invoice, 'idx_bci_channel_issued', '(channelId, issuedAt)');

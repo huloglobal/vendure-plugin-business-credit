@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
     agingBuckets, computeAvailability, decideCredit, effectiveLimit, formatInvoiceNumber, invoiceBalance, invoiceDueDate,
-    isInvoiceOverdue, parseReminderSchedule, summariseInvoices,
+    isInvoiceOverdue, isNoLimit, parseReminderSchedule, summariseInvoices,
 } from './credit-math';
 import { Availability } from './types';
 
@@ -21,6 +21,7 @@ function baseAvailability(over: Partial<Availability> = {}): Availability {
         accountId: 1, status: 'active', currencyCode: 'GBP', creditLimitMinor: 50000, effectiveLimitMinor: 50000,
         tempLimitMinor: null, tempLimitExpiresAt: null, exposureMinor: 0, creditBalanceMinor: 0, availableMinor: 50000,
         overdueMinor: 0, oldestOverdueDays: 0, overdueHold: false, termsDays: 30, graceDays: 0, requirePurchaseOrder: false,
+        noLimit: false,
         ...over,
     };
 }
@@ -152,6 +153,49 @@ describe('decideCredit', () => {
         expect(over.message).toContain('£380.00');
         expect(decideCredit(baseAvailability({ availableMinor: 38000 }), 38000, { requirePo: false, poProvided: false })).toEqual({ ok: true });
         expect(decideCredit(baseAvailability({ availableMinor: 38000 }), 12000, { requirePo: false, poProvided: false })).toEqual({ ok: true });
+    });
+});
+
+describe('a £0.00 limit (0.9.0)', () => {
+    const zeroLimit = (over: Record<string, unknown> = {}) => ({
+        accountId: 6, status: 'active' as const, currencyCode: 'GBP', creditLimitMinor: 0, tempLimitMinor: null, tempLimitExpiresAt: null,
+        termsDays: 30, graceDays: 0, requirePurchaseOrder: false, creditBalanceMinor: 0, invoices: [] as ReturnType<typeof inv>[],
+        ...over,
+    });
+
+    it('means no fixed limit only where the channel says so, and only while the effective limit is 0', () => {
+        expect(isNoLimit(0, true)).toBe(true);
+        expect(isNoLimit(0, false)).toBe(false);
+        expect(isNoLimit(0, undefined)).toBe(false);
+        expect(isNoLimit(50000, true)).toBe(false);
+        expect(computeAvailability(zeroLimit(), NOW).noLimit).toBe(false);
+        expect(computeAvailability(zeroLimit({ zeroLimitNoLimit: true }), NOW).noLimit).toBe(true);
+        expect(computeAvailability({ ...zeroLimit({ zeroLimitNoLimit: true }), creditLimitMinor: 50000 }, NOW).noLimit).toBe(false);
+        // An active temporary limit caps the account while it lasts; once it expires the £0.00 limit is "no fixed limit" again.
+        expect(computeAvailability(zeroLimit({ zeroLimitNoLimit: true, tempLimitMinor: 20000, tempLimitExpiresAt: daysAhead(3) }), NOW).noLimit).toBe(false);
+        expect(computeAvailability(zeroLimit({ zeroLimitNoLimit: true, tempLimitMinor: 20000, tempLimitExpiresAt: daysAgo(1) }), NOW).noLimit).toBe(true);
+    });
+
+    it('with no fixed limit, orders of any size go on account on the agreed terms', () => {
+        const av = computeAvailability(zeroLimit({ zeroLimitNoLimit: true, invoices: [inv({ amount: 120000, due: daysAhead(20) })] }), NOW);
+        expect(av.availableMinor).toBe(0);
+        expect(av.termsDays).toBe(30);
+        expect(decideCredit(av, 250000, { requirePo: false, poProvided: false })).toEqual({ ok: true });
+        // Prepaid-only (the setting off) still refuses the same order.
+        const prepaid = computeAvailability(zeroLimit({ invoices: [inv({ amount: 120000, due: daysAhead(20) })] }), NOW);
+        expect(decideCredit(prepaid, 250000, { requirePo: false, poProvided: false })).toMatchObject({ ok: false, reason: 'over_limit' });
+    });
+
+    it('with no fixed limit, overdue invoices, suspension, viewers, currency and the PO rule still stop the order', () => {
+        const overdue = computeAvailability(zeroLimit({ zeroLimitNoLimit: true, invoices: [inv({ amount: 5000, due: daysAgo(2) })] }), NOW);
+        expect(overdue.noLimit).toBe(true);
+        expect(decideCredit(overdue, 100, { requirePo: false, poProvided: false })).toMatchObject({ ok: false, reason: 'overdue_hold' });
+        const ok = baseAvailability({ creditLimitMinor: 0, effectiveLimitMinor: 0, availableMinor: 0, noLimit: true });
+        expect(decideCredit({ ...ok, status: 'suspended' }, 100, { requirePo: false, poProvided: false })).toMatchObject({ ok: false, reason: 'suspended' });
+        expect(decideCredit(ok, 100, { requirePo: false, poProvided: false, role: 'viewer' })).toMatchObject({ ok: false, reason: 'member_viewer' });
+        expect(decideCredit(ok, 100, { requirePo: false, poProvided: false, orderCurrencyCode: 'EUR' })).toMatchObject({ ok: false, reason: 'currency_mismatch' });
+        expect(decideCredit(ok, 100, { requirePo: true, poProvided: false })).toMatchObject({ ok: false, reason: 'po_required' });
+        expect(decideCredit(ok, 100, { requirePo: true, poProvided: true })).toEqual({ ok: true });
     });
 });
 

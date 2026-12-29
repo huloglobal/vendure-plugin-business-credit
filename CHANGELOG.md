@@ -5,6 +5,21 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and this project
 adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] — 2026-12-29
+
+### Added
+- **A £0.00 credit limit can mean "no fixed limit".** New channel setting *Settings → Credit terms → "A £0.00 credit limit means"* (`zeroLimitNoLimit`, off by default).
+  - Off: a £0.00 limit means prepaid funds only, as before.
+  - On: an account whose effective limit is £0.00 pays on account on its agreed terms (net 30 or whatever was set) with no cap. The over-limit check is skipped. Overdue invoices, suspension, the purchase-order rule, viewer members and the currency check still stop orders.
+  - A temporary limit above £0.00 caps the account until it expires.
+- `noLimit` on availability (`GET my/account`, account detail, eligibility), on account rows (the storefront's account too) and on the public invitation lookup (`GET invitations/:token`).
+- E-mails say "No fixed limit" instead of £0.00 for such accounts (approval, invitation, invoice, payment, statement and review e-mails), without the "(limit …)" tail. Statements say "no fixed limit".
+- Admin UI: the setting, "No limit" in the account list, dashboard and account page, and a hint on the approve form that says what a £0.00 limit will mean in the application's channel.
+
+### Changed
+- The statement e-mail's credit line now reads "Available credit: £3,800.00 (limit £5,000.00)", like the invoice and payment e-mails.
+- Auto-approval is unchanged: it never grants a £0.00 limit.
+
 ## [0.8.0] — 2026-12-27
 
 ### Added

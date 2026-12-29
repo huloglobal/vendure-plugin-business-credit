@@ -47,7 +47,7 @@ export interface EmailVars {
     availableCredit: string;
     /** Extra per-kind variables (e.g. `reason`, `period`, `reference`, `instalmentLine`,
      *  `acceptUrl`, `expiresAt`, `message`, `companyName`, `role`, `accountUrl`, `scheduleLines`,
-     *  `programmeName`, `tier`, `points`, `email`, `reviewDate`, `passwordSetup`). */
+     *  `programmeName`, `tier`, `points`, `email`, `reviewDate`, `passwordSetup`, `limitSuffix`). */
     [key: string]: string;
 }
 
@@ -77,6 +77,8 @@ export interface DunningConfig {
     emailFooter: string | null;
     remittanceText: string | null;
     storefrontBaseUrl: string | null;
+    /** A £0.00 limit means no fixed limit in this channel (e-mails say so instead of £0.00). */
+    zeroLimitNoLimit?: boolean;
 }
 
 export interface SendMailInput {

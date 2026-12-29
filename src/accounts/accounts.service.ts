@@ -16,7 +16,7 @@ import {
 import { hasPremium, noteLocked } from '../runtime';
 import { ConfigService } from './config.service';
 import {
-    computeAvailability, daysPastDue, decideCredit, effectiveLimit, invoiceBalance, invoiceDueDate, InvoiceLike, InvoiceLineError, isInvoiceOverdue,
+    computeAvailability, daysPastDue, decideCredit, effectiveLimit, invoiceBalance, invoiceDueDate, InvoiceLike, InvoiceLineError, isInvoiceOverdue, isNoLimit,
     normaliseInvoiceLines, OPEN_INVOICE_STATUSES, OVERRIDABLE_CREDIT_REASONS, parseInvoiceLines, summariseInvoices,
 } from './credit-math';
 import { BusinessCreditEvent, EventRowInput, PUBLISHED_EVENT_TYPES, writeEventRow, writeEventRows } from './events';
@@ -148,7 +148,7 @@ export class AccountsService implements OnModuleInit {
     }
 
     // ── Mapping ─────────────────────────────────────────────────────────
-    private baseAccount(row: any): Omit<AccountRow, 'exposureMinor' | 'creditBalanceMinor' | 'effectiveLimitMinor' | 'availableMinor' | 'overdueMinor' | 'oldestOverdueDays' | 'openInvoiceCount' | 'reviewDue'> {
+    private baseAccount(row: any): Omit<AccountRow, 'exposureMinor' | 'creditBalanceMinor' | 'effectiveLimitMinor' | 'availableMinor' | 'noLimit' | 'overdueMinor' | 'oldestOverdueDays' | 'openInvoiceCount' | 'reviewDue'> {
         return {
             id: Number(row.id),
             channelId: Number(row.channelId),
@@ -299,6 +299,19 @@ export class AccountsService implements OnModuleInit {
         return map;
     }
 
+    /** Per channel of the rows: does a £0.00 limit mean no fixed limit there (config `zeroLimitNoLimit`, cached 15 s)? */
+    private async zeroLimitRules(rows: any[]): Promise<Map<number, boolean>> {
+        const map = new Map<number, boolean>();
+        for (const channelId of new Set(rows.map(r => Number(r.channelId)).filter(Boolean))) {
+            try {
+                map.set(channelId, !!(await this.configService.getConfig(channelId)).zeroLimitNoLimit);
+            } catch {
+                map.set(channelId, false);
+            }
+        }
+        return map;
+    }
+
     /** Unallocated money from completed settlements, per account. */
     private async creditBalancesFor(accountIds: number[]): Promise<Map<number, number>> {
         const map = new Map<number, number>();
@@ -315,7 +328,7 @@ export class AccountsService implements OnModuleInit {
 
     private async enrich(rows: any[], now: Date = new Date()): Promise<AccountRow[]> {
         const ids = rows.map(r => Number(r.id));
-        const [invoices, credits] = await Promise.all([this.openInvoicesFor(ids), this.creditBalancesFor(ids)]);
+        const [invoices, credits, zeroMeansNoLimit] = await Promise.all([this.openInvoicesFor(ids), this.creditBalancesFor(ids), this.zeroLimitRules(rows)]);
         return rows.map(r => {
             const base = this.baseAccount(r);
             const summary = summariseInvoices(invoices.get(base.id) || [], base.graceDays, now);
@@ -327,6 +340,7 @@ export class AccountsService implements OnModuleInit {
                 creditBalanceMinor,
                 effectiveLimitMinor: eff,
                 availableMinor: Math.max(0, eff - summary.exposureMinor + creditBalanceMinor),
+                noLimit: isNoLimit(eff, zeroMeansNoLimit.get(base.channelId)),
                 overdueMinor: summary.overdueMinor,
                 oldestOverdueDays: summary.oldestOverdueDays,
                 openInvoiceCount: summary.openCount,
@@ -478,6 +492,7 @@ export class AccountsService implements OnModuleInit {
             oldestOverdueDays: acc.oldestOverdueDays,
             overdueHold: acc.overdueMinor > 0,
             availableMinor: acc.availableMinor,
+            noLimit: !!acc.noLimit,
         };
     }
 
@@ -1351,21 +1366,28 @@ export class AccountsService implements OnModuleInit {
         const topOverdue = () => { topParams.push(nowSql); return `(i.status = 'overdue' OR ${this.dueWithGraceSql('i.dueAt', 'a.graceDays')} < ?)`; };
         const topWhere = () => { if (channelId) topParams.push(Number(channelId)); return `WHERE i.status IN ('open', 'part_paid', 'overdue') AND ${bal} > 0${channelId ? ' AND i.channelId = ?' : ''}`; };
         const topRows: any[] = await this.db.query(
-            `SELECT i.accountId, a.accountRef, a.companyName, a.creditLimitMinor, a.status AS accountStatus, a.currencyCode,
+            `SELECT i.accountId, a.accountRef, a.companyName, a.creditLimitMinor, a.tempLimitMinor, a.tempLimitExpiresAt, a.channelId AS accountChannelId,
+                    a.status AS accountStatus, a.currencyCode,
                     c.\`firstName\`, c.\`lastName\`, c.\`emailAddress\`,
                     SUM(${bal}) AS exposureMinor,
                     SUM(CASE WHEN ${topOverdue()} THEN ${bal} ELSE 0 END) AS overdueMinor
              ${invoiceFrom} LEFT JOIN customer c ON c.id = a.customerId
              ${topWhere()}
-             GROUP BY i.accountId, a.accountRef, a.companyName, a.creditLimitMinor, a.status, a.currencyCode, c.\`firstName\`, c.\`lastName\`, c.\`emailAddress\`
+             GROUP BY i.accountId, a.accountRef, a.companyName, a.creditLimitMinor, a.tempLimitMinor, a.tempLimitExpiresAt, a.channelId, a.status, a.currencyCode,
+                      c.\`firstName\`, c.\`lastName\`, c.\`emailAddress\`
              ORDER BY exposureMinor DESC, i.accountId ASC
              LIMIT 10`,
             topParams,
         );
+        const topZeroMeansNoLimit = await this.zeroLimitRules((topRows ?? []).map(r => ({ channelId: r.accountChannelId })));
         const topExposures = (topRows ?? []).map(r => ({
             accountId: Number(r.accountId), accountRef: r.accountRef ?? null, companyName: r.companyName ?? null,
             customerName: customerName(r.firstName, r.lastName, r.emailAddress || ''), customerEmail: r.emailAddress ?? null,
             exposureMinor: money(r.exposureMinor), overdueMinor: money(r.overdueMinor), creditLimitMinor: money(r.creditLimitMinor),
+            noLimit: isNoLimit(
+                effectiveLimit(money(r.creditLimitMinor), r.tempLimitMinor == null ? null : money(r.tempLimitMinor), r.tempLimitExpiresAt ?? null, now),
+                topZeroMeansNoLimit.get(Number(r.accountChannelId)),
+            ),
             status: String(r.accountStatus) as AccountStatus,
         }));
 
@@ -1772,9 +1794,15 @@ export class AccountsService implements OnModuleInit {
         if (!row) return null;
         const inv = this.rowToInvitation(row, '');
         let businessName: string | null = null;
-        try { businessName = (await this.configService.getConfig(inv.channelId)).businessName; } catch { /* optional */ }
+        let zeroLimitNoLimit = false;
+        try {
+            const cfg = await this.configService.getConfig(inv.channelId);
+            businessName = cfg.businessName;
+            zeroLimitNoLimit = !!cfg.zeroLimitNoLimit;
+        } catch { /* optional */ }
         return {
             status: inv.status, email: maskEmail(inv.email), companyName: inv.companyName, creditLimitMinor: inv.creditLimitMinor,
+            noLimit: isNoLimit(inv.creditLimitMinor, zeroLimitNoLimit),
             termsDays: inv.termsDays, currencyCode: inv.currencyCode, message: inv.message, expiresAt: inv.expiresAt, businessName, channelId: inv.channelId,
         };
     }
